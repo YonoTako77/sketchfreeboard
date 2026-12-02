@@ -14,6 +14,7 @@ export type ToolType =
   | 'oil'
   | 'spray'
   | 'fill'
+  | 'select'
   | 'eyedropper'
   | 'eraser'
   | 'hand';
@@ -21,6 +22,8 @@ export type ToolType =
 export type PenVariant = 'pencil' | 'ink';
 
 export type FillMode = 'bucket' | 'rect' | 'lasso' | 'all';
+
+export type SelectionShape = 'lasso' | 'rect' | 'ellipse';
 
 export type EyedropperSource = 'all' | 'active';
 
@@ -33,6 +36,7 @@ export interface BrushSettings {
   oilLoad: number; // 0.1 to 1 (paint stretch / reservoir length)
   fillMode: FillMode;
   fillTolerance: number; // 0 to 100
+  selectionShape: SelectionShape;
   eyedropperSource: EyedropperSource;
   pressureEnabled: boolean;
 }
@@ -75,7 +79,13 @@ export interface CropRectScreen {
 export type ExportScope = 'viewport' | 'selection';
 export type ExportFormat = 'png' | 'jpeg';
 
-export type CreativeToolType = 'pen' | 'watercolor' | 'oil' | 'spray' | 'fill';
+export type CreativeToolType =
+  | 'pen'
+  | 'watercolor'
+  | 'oil'
+  | 'spray'
+  | 'fill'
+  | 'select';
 export type DockPosition = 'top' | 'bottom' | 'left' | 'right';
 export type DockPopover = 'tool' | 'layers' | 'more' | null;
 
@@ -138,6 +148,7 @@ export const DEFAULT_TOOL_SIZES: Record<ToolType, number> = {
   oil: 22,
   spray: 36,
   fill: 10,
+  select: 10,
   eyedropper: 10,
   eraser: 24,
   hand: 10,
@@ -149,6 +160,7 @@ export const DEFAULT_TOOL_OPACITIES: Record<ToolType, number> = {
   oil: 0.92,
   spray: 0.65,
   fill: 1,
+  select: 1,
   eyedropper: 1,
   eraser: 1,
   hand: 1,

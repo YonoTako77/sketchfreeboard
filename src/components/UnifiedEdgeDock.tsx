@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  CircleDashed,
   Compass,
   Download,
   Droplets,
@@ -48,6 +49,7 @@ import {
   LayerId,
   PRESET_SWATCHES,
   PenVariant,
+  SelectionShape,
   ToolType,
 } from '../types/board';
 import {radToDeg} from '../engine/cameraMath';
@@ -112,6 +114,33 @@ const CREATIVE_TOOLS: Array<{
   {id: 'oil', label: '油彩', icon: Brush},
   {id: 'spray', label: 'スプレー', icon: SprayCan},
   {id: 'fill', label: '塗り', icon: PaintBucket},
+  {id: 'select', label: '選択', icon: SquareDashed},
+];
+
+const SELECTION_SHAPES: Array<{
+  id: SelectionShape;
+  label: string;
+  desc: string;
+  icon: React.FC<{className?: string}>;
+}> = [
+  {
+    id: 'lasso',
+    label: '自由',
+    desc: 'なぞって自由に選択範囲を作成',
+    icon: Lasso,
+  },
+  {
+    id: 'rect',
+    label: '矩形',
+    desc: 'ドラッグで四角形を選択（Shiftで正方形）',
+    icon: SquareDashed,
+  },
+  {
+    id: 'ellipse',
+    label: '円・楕円',
+    desc: 'ドラッグで楕円を選択（Shiftで真円）',
+    icon: CircleDashed,
+  },
 ];
 
 const PEN_VARIANTS: Array<{
@@ -189,7 +218,8 @@ function isCreativeTool(tool: ToolType): tool is CreativeToolType {
     tool === 'watercolor' ||
     tool === 'oil' ||
     tool === 'spray' ||
-    tool === 'fill'
+    tool === 'fill' ||
+    tool === 'select'
   );
 }
 
@@ -248,11 +278,19 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
   const isEyedropper = activeTool === 'eyedropper';
   const isEraser = activeTool === 'eraser';
+  const isSelectTool = activeTool === 'select';
   const showBrushSize =
-    activeTool !== 'fill' && activeTool !== 'hand' && !isEyedropper;
-  const showOpacity = activeTool !== 'hand' && !isEyedropper;
+    activeTool !== 'fill' &&
+    activeTool !== 'hand' &&
+    !isEyedropper &&
+    !isSelectTool;
+  const showOpacity =
+    activeTool !== 'hand' && !isEyedropper && !isSelectTool;
   const showColor =
-    activeTool !== 'eraser' && activeTool !== 'hand' && !isEyedropper;
+    activeTool !== 'eraser' &&
+    activeTool !== 'hand' &&
+    !isEyedropper &&
+    !isSelectTool;
 
   const fadeClass = isActivelyDrawing
     ? 'opacity-20 pointer-events-none'
@@ -373,9 +411,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               </div>
 
               <div className="mt-3 space-y-3.5">
-                {/* 5 Creative Mediums Selector inside unified Brush popover */}
+                {/* 6 Creative & Selection Tools inside unified Tool popover (3x2 grid) */}
                 {creativeIsActive && (
-                  <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-zinc-100">
+                  <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100">
                     {CREATIVE_TOOLS.map((tool) => {
                       const Icon = tool.icon;
                       const active = activeTool === tool.id;
@@ -506,6 +544,47 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                         現在の表示範囲を今すぐ塗りつぶす
                       </button>
                     )}
+                  </div>
+                )}
+
+                {isSelectTool && (
+                  <div className="space-y-2.5">
+                    <span className="block text-[11px] font-medium text-zinc-500">
+                      選択範囲の形状
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-zinc-100">
+                      {SELECTION_SHAPES.map((shape) => {
+                        const Icon = shape.icon;
+                        const active = brushSettings.selectionShape === shape.id;
+                        return (
+                          <button
+                            key={shape.id}
+                            type="button"
+                            onClick={() =>
+                              onUpdateBrushSettings({selectionShape: shape.id})
+                            }
+                            className={`min-h-[42px] flex flex-col items-center justify-center gap-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                              active
+                                ? 'bg-white text-zinc-900 shadow-xs'
+                                : 'text-zinc-600 hover:text-zinc-900'
+                            }`}
+                          >
+                            <Icon className="w-4 h-4 shrink-0" />
+                            <span>{shape.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[11px] text-zinc-500 leading-relaxed">
+                      {
+                        SELECTION_SHAPES.find(
+                          (s) => s.id === brushSettings.selectionShape
+                        )?.desc
+                      }
+                    </p>
+                    <p className="text-[11px] text-zinc-400 leading-relaxed">
+                      選択後は範囲内ドラッグで移動・変形、ペン等へ切り替えると範囲内のみ描画できます。
+                    </p>
                   </div>
                 )}
 

@@ -102,3 +102,20 @@ input[type="range"].studio-slider::-moz-range-thumb {
   background-size: 12px 12px;
   background-position: 0 0, 0 6px, 6px -6px, -6px 0px;
 }
+
+@keyframes marching-ants-dash {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+
+.marching-ants {
+  animation: marching-ants-dash 0.65s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .marching-ants {
+    animation: none;
+  }
+}
+

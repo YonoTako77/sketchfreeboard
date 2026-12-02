@@ -5,6 +5,7 @@ export type ShortcutActionId =
   | 'toolOil'
   | 'toolSpray'
   | 'toolFill'
+  | 'toolSelect'
   | 'toolEraser'
   | 'toolHand'
   | 'brushSmaller'
@@ -22,6 +23,7 @@ export type ShortcutActionId =
   | 'resetView'
   | 'undo'
   | 'redo'
+  | 'deselect'
   | 'exportImage'
   | 'toggleShortcuts';
 
@@ -228,6 +230,12 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     defaultBinding: {code: 'KeyG', key: 'G', mod: false, shift: false, alt: false},
   },
   {
+    id: 'toolSelect',
+    category: '描画ツール',
+    label: '選択範囲',
+    defaultBinding: {code: 'KeyM', key: 'M', mod: false, shift: false, alt: false},
+  },
+  {
     id: 'toolEraser',
     category: '描画ツール',
     label: '消しゴム',
@@ -316,6 +324,12 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     category: '編集・保存',
     label: 'やり直す',
     defaultBinding: {code: 'KeyZ', key: 'Z', mod: true, shift: true, alt: false},
+  },
+  {
+    id: 'deselect',
+    category: '編集・保存',
+    label: '選択範囲を解除',
+    defaultBinding: {code: 'KeyD', key: 'D', mod: true, shift: false, alt: false},
   },
   {
     id: 'exportImage',

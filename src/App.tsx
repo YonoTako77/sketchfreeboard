@@ -52,11 +52,27 @@ import {
   normalizeAngleRad,
   screenToWorld,
 } from './engine/cameraMath';
+import {
+  SelectionRegion,
+  SelectionTransform,
+  TransformHandleId,
+  buildEllipseWorldPolygon,
+  buildRectWorldPolygon,
+  createIdentityTransform,
+  createSelectionRegion,
+  getConstrainedScreenRect,
+  pointInPolygon,
+  worldDeltaToLocalAxes,
+} from './engine/selectionMath';
 import {BoardLibraryDrawer} from './components/BoardLibraryDrawer';
 import {CropSelectionOverlay} from './components/CropSelectionOverlay';
 import {DataTransferModal} from './components/DataTransferModal';
 import {ExportModal} from './components/ExportModal';
 import {OfflineIndicator} from './components/PWAInstallButton';
+import {
+  ActiveTransformSession,
+  SelectionOverlay,
+} from './components/SelectionOverlay';
 import {ShortcutSettingsModal} from './components/ShortcutSettingsModal';
 import {UnifiedEdgeDock} from './components/UnifiedEdgeDock';
 import {
@@ -193,6 +209,10 @@ export default function App() {
       opacity: DEFAULT_TOOL_OPACITIES.spray,
     },
     fill: {size: DEFAULT_TOOL_SIZES.fill, opacity: DEFAULT_TOOL_OPACITIES.fill},
+    select: {
+      size: DEFAULT_TOOL_SIZES.select,
+      opacity: DEFAULT_TOOL_OPACITIES.select,
+    },
     eyedropper: {
       size: DEFAULT_TOOL_SIZES.eyedropper,
       opacity: DEFAULT_TOOL_OPACITIES.eyedropper,
@@ -213,6 +233,7 @@ export default function App() {
     oilLoad: 0.72,
     fillMode: 'bucket',
     fillTolerance: 28,
+    selectionShape: 'lasso',
     eyedropperSource: 'all',
     pressureEnabled: true,
   });
@@ -259,6 +280,17 @@ export default function App() {
   const [spacePressed, setSpacePressed] = useState(false);
   const [isCanvasHoverPointer, setIsCanvasHoverPointer] = useState(false);
 
+  // Selection & Non-Destructive Floating Transform state
+  const [activeSelection, setActiveSelection] =
+    useState<SelectionRegion | null>(null);
+  const [selectionDraftScreenPoints, setSelectionDraftScreenPoints] = useState<
+    Point2D[] | null
+  >(null);
+  const [transformSession, setTransformSession] =
+    useState<ActiveTransformSession | null>(null);
+  const [activeTransformHandle, setActiveTransformHandle] =
+    useState<TransformHandleId | null>(null);
+
   const isOverlayBlocking =
     isSelectingCrop ||
     showExportModal ||
@@ -291,6 +323,10 @@ export default function App() {
   showShortcutModalRef.current = showShortcutModal;
   const showDataTransferModalRef = useRef(showDataTransferModal);
   showDataTransferModalRef.current = showDataTransferModal;
+  const activeSelectionRef = useRef(activeSelection);
+  activeSelectionRef.current = activeSelection;
+  const transformSessionRef = useRef(transformSession);
+  transformSessionRef.current = transformSession;
   const isTouchDeviceRef = useRef(isTouchDevice);
   isTouchDeviceRef.current = isTouchDevice;
   const stylusOnlyModeRef = useRef(stylusOnlyMode);
@@ -324,7 +360,8 @@ export default function App() {
       cursor.pointerType !== 'touch' &&
       isSizedBrushTool(tool) &&
       !spacePressedRef.current &&
-      !isOverlayBlockingRef.current;
+      !isOverlayBlockingRef.current &&
+      !transformSessionRef.current;
 
     if (!shouldShow) {
       el.style.opacity = '0';
@@ -359,6 +396,7 @@ export default function App() {
     activeTool,
     spacePressed,
     isOverlayBlocking,
+    transformSession,
     viewport.vw,
     viewport.vh,
   ]);
@@ -597,10 +635,57 @@ export default function App() {
     requestRender,
   ]);
 
+  // Selection & Non-Destructive Transform Helpers
+  const applySelectionState = useCallback((region: SelectionRegion | null) => {
+    activeSelectionRef.current = region;
+    setActiveSelection(region);
+    engineRef.current?.setSelectionMask(region);
+  }, []);
+
+  const commitActiveTransform = useCallback((): SelectionRegion | null => {
+    if (!transformSessionRef.current) return activeSelectionRef.current;
+    const committed = engineRef.current?.commitSelectionTransform() ?? null;
+    transformSessionRef.current = null;
+    setTransformSession(null);
+    setActiveTransformHandle(null);
+    applySelectionState(committed);
+    requestRender();
+    return committed;
+  }, [applySelectionState, requestRender]);
+
+  const cancelActiveTransform = useCallback(() => {
+    if (!transformSessionRef.current) return;
+    const restored = engineRef.current?.cancelSelectionTransform() ?? null;
+    transformSessionRef.current = null;
+    setTransformSession(null);
+    setActiveTransformHandle(null);
+    applySelectionState(restored);
+    requestRender();
+  }, [applySelectionState, requestRender]);
+
+  const clearActiveSelection = useCallback(() => {
+    if (transformSessionRef.current) {
+      commitActiveTransform();
+    }
+    setSelectionDraftScreenPoints(null);
+    applySelectionState(null);
+  }, [applySelectionState, commitActiveTransform]);
+
+  const handleSelectLayer = useCallback(
+    (id: LayerId) => {
+      if (id !== activeLayerIdRef.current && transformSessionRef.current) {
+        commitActiveTransform();
+      }
+      setActiveLayerId(id);
+    },
+    [commitActiveTransform]
+  );
+
   // Board Switching & Management
   const handleSelectBoard = useCallback(
     async (boardId: string) => {
       if (activeBoardRef.current?.id === boardId) return;
+      clearActiveSelection();
       const engine = engineRef.current;
       if (engine && activeBoardRef.current) {
         await engine.flushDirtyTiles();
@@ -618,10 +703,11 @@ export default function App() {
       await engine?.loadBoard(target.id);
       requestRender();
     },
-    [boards, persistBoardMetadata, requestRender]
+    [boards, clearActiveSelection, persistBoardMetadata, requestRender]
   );
 
   const handleCreateBoard = useCallback(async () => {
+    clearActiveSelection();
     const engine = engineRef.current;
     if (engine && activeBoardRef.current) {
       await engine.flushDirtyTiles();
@@ -641,7 +727,13 @@ export default function App() {
     await engine?.loadBoard(fresh.id);
     requestRender();
     showToast(`${fresh.title} を作成しました`);
-  }, [boards.length, persistBoardMetadata, requestRender, showToast]);
+  }, [
+    boards.length,
+    clearActiveSelection,
+    persistBoardMetadata,
+    requestRender,
+    showToast,
+  ]);
 
   const handleRenameBoard = useCallback(
     (boardId: string, title: string) => {
@@ -672,6 +764,9 @@ export default function App() {
 
   const handleDeleteBoard = useCallback(
     async (boardId: string) => {
+      if (activeBoardRef.current?.id === boardId) {
+        clearActiveSelection();
+      }
       await deleteBoard(boardId);
       const remaining = boards.filter((b) => b.id !== boardId);
       if (remaining.length === 0) {
@@ -696,7 +791,7 @@ export default function App() {
       }
       showToast('ボードを削除しました');
     },
-    [boards, requestRender, showToast]
+    [boards, clearActiveSelection, requestRender, showToast]
   );
 
   // Offline Device-to-Device Backup Export & Import (.shiroboard)
@@ -712,6 +807,9 @@ export default function App() {
   }, []);
 
   const flushActiveBoardSnapshot = useCallback(async () => {
+    if (transformSessionRef.current) {
+      commitActiveTransform();
+    }
     const engine = engineRef.current;
     const current = activeBoardRef.current;
     if (!engine || !current) return;
@@ -737,7 +835,7 @@ export default function App() {
         .map((b) => (b.id === updated.id ? updated : b))
         .sort((a, b) => b.updatedAt - a.updatedAt)
     );
-  }, []);
+  }, [commitActiveTransform]);
 
   const handleExportAllBackup = useCallback(async () => {
     setIsExportingBackup(true);
@@ -854,6 +952,7 @@ export default function App() {
 
       setBoards(refreshedBoards);
       if (targetBoard) {
+        clearActiveSelection();
         setActiveBoard(targetBoard);
         setCamera(targetBoard.camera);
         setActiveLayerId('layer-1');
@@ -869,7 +968,7 @@ export default function App() {
           : `${importedBoards.length} 件のボードを追加取り込みしました${settingsSuffix}`
       );
     },
-    [flushActiveBoardSnapshot, requestRender, showToast]
+    [clearActiveSelection, flushActiveBoardSnapshot, requestRender, showToast]
   );
 
   // Fixed 4-Layer mutations (no add or delete!)
@@ -912,11 +1011,319 @@ export default function App() {
 
   const handleClearLayer = useCallback(
     (id: LayerId) => {
+      if (transformSessionRef.current) {
+        cancelActiveTransform();
+      }
       engineRef.current?.clearLayer(id);
       requestRender();
       showToast('レイヤーの描画をクリアしました');
     },
-    [requestRender, showToast]
+    [cancelActiveTransform, requestRender, showToast]
+  );
+
+  // Selection Action Bar Operations
+  const ensureActiveLayerEditable = useCallback((): boolean => {
+    const board = activeBoardRef.current;
+    if (!board) return false;
+    const layer = board.layers.find((l) => l.id === activeLayerIdRef.current);
+    if (layer && !layer.visible) {
+      showToast(`${layer.name} は非表示です（表示ONで編集できます）`);
+      return false;
+    }
+    return true;
+  }, [showToast]);
+
+  const handleEnterTransform = useCallback(
+    (mode: 'move' | 'duplicate' = 'move'): ActiveTransformSession | null => {
+      if (!ensureActiveLayerEditable()) return null;
+      const engine = engineRef.current;
+      const region = activeSelectionRef.current;
+      if (!engine || !region) return null;
+
+      const initialOffset =
+        mode === 'duplicate'
+          ? {
+              x: 16 / Math.max(0.25, cameraRef.current.zoom),
+              y: 16 / Math.max(0.25, cameraRef.current.zoom),
+            }
+          : undefined;
+
+      const started = engine.beginSelectionTransform(
+        activeLayerIdRef.current,
+        region,
+        mode,
+        initialOffset
+      );
+      if (!started) return null;
+
+      const session: ActiveTransformSession = {
+        sourceBounds: started.sourceBounds,
+        originCenter: started.originCenter,
+        transform: started.transform,
+        mode,
+      };
+      transformSessionRef.current = session;
+      setTransformSession(session);
+      requestRender();
+
+      if (mode === 'duplicate') {
+        showToast('選択範囲を複製しました（ドラッグで配置・確定）');
+      }
+      return session;
+    },
+    [ensureActiveLayerEditable, requestRender, showToast]
+  );
+
+  const handleFillSelection = useCallback(() => {
+    if (!ensureActiveLayerEditable()) return;
+    const engine = engineRef.current;
+    const region = activeSelectionRef.current;
+    if (!engine || !region) return;
+    engine.fillSelection(
+      activeLayerIdRef.current,
+      region,
+      brushSettingsRef.current.color,
+      brushSettingsRef.current.opacity
+    );
+    requestRender();
+    showToast('選択範囲を塗りつぶしました');
+  }, [ensureActiveLayerEditable, requestRender, showToast]);
+
+  const handleClearSelectionPixels = useCallback(() => {
+    if (!ensureActiveLayerEditable()) return;
+    const engine = engineRef.current;
+    const region = activeSelectionRef.current;
+    if (!engine || !region) return;
+    if (transformSessionRef.current) {
+      cancelActiveTransform();
+    }
+    engine.clearSelection(activeLayerIdRef.current, region);
+    requestRender();
+    showToast('選択範囲内を消去しました');
+  }, [cancelActiveTransform, ensureActiveLayerEditable, requestRender, showToast]);
+
+  const handleFlipHorizontalInstant = useCallback(() => {
+    if (!ensureActiveLayerEditable()) return;
+    const engine = engineRef.current;
+    const region = activeSelectionRef.current;
+    if (!engine || !region) return;
+    const nextRegion = engine.flipSelectionInstant(
+      activeLayerIdRef.current,
+      region,
+      'horizontal'
+    );
+    if (nextRegion) {
+      applySelectionState(nextRegion);
+      requestRender();
+      showToast('選択範囲を左右反転しました');
+    }
+  }, [applySelectionState, ensureActiveLayerEditable, requestRender, showToast]);
+
+  const handleFlipTransformAxis = useCallback(
+    (axis: 'x' | 'y') => {
+      const session = transformSessionRef.current;
+      const engine = engineRef.current;
+      if (!session || !engine) return;
+      const nextTransform: SelectionTransform = {
+        ...session.transform,
+        flipX: axis === 'x' ? !session.transform.flipX : session.transform.flipX,
+        flipY: axis === 'y' ? !session.transform.flipY : session.transform.flipY,
+      };
+      const nextSession: ActiveTransformSession = {
+        ...session,
+        transform: nextTransform,
+      };
+      transformSessionRef.current = nextSession;
+      setTransformSession(nextSession);
+      engine.updateSelectionTransform(nextTransform);
+      requestRender();
+    },
+    [requestRender]
+  );
+
+  const handleResetTransform = useCallback(() => {
+    const session = transformSessionRef.current;
+    const engine = engineRef.current;
+    if (!session || !engine) return;
+    const identity = createIdentityTransform(session.sourceBounds);
+    const nextSession: ActiveTransformSession = {
+      ...session,
+      transform: identity,
+    };
+    transformSessionRef.current = nextSession;
+    setTransformSession(nextSession);
+    engine.updateSelectionTransform(identity);
+    requestRender();
+  }, [requestRender]);
+
+  // Interactive Transform Gizmo Drag (window-level tracking for smooth corner/edge/rotate/move)
+  const handleStartTransformHandle = useCallback(
+    (
+      handle: TransformHandleId,
+      e: React.PointerEvent,
+      explicitSession?: ActiveTransformSession
+    ) => {
+      e.stopPropagation();
+      e.preventDefault();
+      const session = explicitSession ?? transformSessionRef.current;
+      if (!session) return;
+
+      const pointerId = e.pointerId;
+      const startWorld = screenToWorld(
+        e.clientX,
+        e.clientY,
+        viewportRef.current.vw,
+        viewportRef.current.vh,
+        cameraRef.current
+      );
+      const initialTransform: SelectionTransform = {...session.transform};
+      const originHalfW = Math.max(
+        1,
+        (session.sourceBounds.maxX - session.sourceBounds.minX) * 0.5
+      );
+      const originHalfH = Math.max(
+        1,
+        (session.sourceBounds.maxY - session.sourceBounds.minY) * 0.5
+      );
+      const startAngle = Math.atan2(
+        startWorld.y - initialTransform.centerY,
+        startWorld.x - initialTransform.centerX
+      );
+
+      setActiveTransformHandle(handle);
+      setIsActivelyDrawing(true);
+
+      const onWindowMove = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        const curSession = transformSessionRef.current;
+        const engine = engineRef.current;
+        if (!curSession || !engine) return;
+
+        const curWorld = screenToWorld(
+          ev.clientX,
+          ev.clientY,
+          viewportRef.current.vw,
+          viewportRef.current.vh,
+          cameraRef.current
+        );
+
+        let nextTransform: SelectionTransform = {...initialTransform};
+
+        if (handle === 'move') {
+          nextTransform.centerX =
+            initialTransform.centerX + (curWorld.x - startWorld.x);
+          nextTransform.centerY =
+            initialTransform.centerY + (curWorld.y - startWorld.y);
+        } else if (handle === 'rotate') {
+          const curAngle = Math.atan2(
+            curWorld.y - initialTransform.centerY,
+            curWorld.x - initialTransform.centerX
+          );
+          let nextRot = normalizeAngleRad(
+            initialTransform.rotation + (curAngle - startAngle)
+          );
+          if (ev.shiftKey) {
+            const snap = degToRad(15);
+            nextRot = normalizeAngleRad(Math.round(nextRot / snap) * snap);
+          }
+          nextTransform.rotation = nextRot;
+        } else {
+          // Opposite-corner / opposite-edge anchored scaling in rotated local space
+          const signX =
+            handle === 'w' || handle === 'nw' || handle === 'sw'
+              ? -1
+              : handle === 'e' || handle === 'ne' || handle === 'se'
+                ? 1
+                : 0;
+          const signY =
+            handle === 'n' || handle === 'nw' || handle === 'ne'
+              ? -1
+              : handle === 's' || handle === 'sw' || handle === 'se'
+                ? 1
+                : 0;
+
+          const halfW0 = originHalfW * initialTransform.scaleX;
+          const halfH0 = originHalfH * initialTransform.scaleY;
+          const anchorLocalX = -signX * halfW0;
+          const anchorLocalY = -signY * halfH0;
+
+          const pLocal = worldDeltaToLocalAxes(
+            {
+              x: curWorld.x - initialTransform.centerX,
+              y: curWorld.y - initialTransform.centerY,
+            },
+            initialTransform.rotation
+          );
+
+          let nextScaleX = initialTransform.scaleX;
+          let nextScaleY = initialTransform.scaleY;
+
+          if (signX !== 0) {
+            const newW = Math.max(4, (pLocal.x - anchorLocalX) * signX);
+            nextScaleX = clamp(newW / (originHalfW * 2), 0.05, 16);
+          }
+          if (signY !== 0) {
+            const newH = Math.max(4, (pLocal.y - anchorLocalY) * signY);
+            nextScaleY = clamp(newH / (originHalfH * 2), 0.05, 16);
+          }
+
+          // Corner handles preserve aspect ratio by default; hold Shift for free stretch
+          if (signX !== 0 && signY !== 0 && !ev.shiftKey) {
+            const ratioX = nextScaleX / Math.max(0.01, initialTransform.scaleX);
+            const ratioY = nextScaleY / Math.max(0.01, initialTransform.scaleY);
+            const uniformRatio =
+              Math.abs(ratioX - 1) >= Math.abs(ratioY - 1) ? ratioX : ratioY;
+            nextScaleX = clamp(
+              initialTransform.scaleX * uniformRatio,
+              0.05,
+              16
+            );
+            nextScaleY = clamp(
+              initialTransform.scaleY * uniformRatio,
+              0.05,
+              16
+            );
+          }
+
+          const newHalfW = originHalfW * nextScaleX;
+          const newHalfH = originHalfH * nextScaleY;
+          const shiftLocalX = signX !== 0 ? anchorLocalX + signX * newHalfW : 0;
+          const shiftLocalY = signY !== 0 ? anchorLocalY + signY * newHalfH : 0;
+
+          const cos = Math.cos(initialTransform.rotation);
+          const sin = Math.sin(initialTransform.rotation);
+          nextTransform.scaleX = nextScaleX;
+          nextTransform.scaleY = nextScaleY;
+          nextTransform.centerX =
+            initialTransform.centerX + (shiftLocalX * cos - shiftLocalY * sin);
+          nextTransform.centerY =
+            initialTransform.centerY + (shiftLocalX * sin + shiftLocalY * cos);
+        }
+
+        const updatedSession: ActiveTransformSession = {
+          ...curSession,
+          transform: nextTransform,
+        };
+        transformSessionRef.current = updatedSession;
+        setTransformSession(updatedSession);
+        engine.updateSelectionTransform(nextTransform);
+        requestRender();
+      };
+
+      const onWindowUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        window.removeEventListener('pointermove', onWindowMove);
+        window.removeEventListener('pointerup', onWindowUp);
+        window.removeEventListener('pointercancel', onWindowUp);
+        setActiveTransformHandle(null);
+        setIsActivelyDrawing(false);
+      };
+
+      window.addEventListener('pointermove', onWindowMove);
+      window.addEventListener('pointerup', onWindowUp);
+      window.addEventListener('pointercancel', onWindowUp);
+    },
+    [requestRender]
   );
 
   const handleChangeBackgroundColor = useCallback(
@@ -949,18 +1356,24 @@ export default function App() {
   // Tool switching with per-tool size & opacity recall
   const handleSelectTool = useCallback(
     (tool: ToolType, keepPopoverOpen = false) => {
+      if (tool !== 'select' && transformSessionRef.current) {
+        commitActiveTransform();
+      }
       setActiveTool(tool);
       if (
         tool === 'pen' ||
         tool === 'watercolor' ||
         tool === 'oil' ||
         tool === 'spray' ||
-        tool === 'fill'
+        tool === 'fill' ||
+        tool === 'select'
       ) {
-        lastColorToolRef.current = tool;
+        if (tool !== 'select') {
+          lastColorToolRef.current = tool;
+        }
         setLastCreativeTool(tool);
       }
-      if (tool !== 'hand' && tool !== 'eyedropper') {
+      if (tool !== 'hand' && tool !== 'eyedropper' && tool !== 'select') {
         const mem = toolMemoryRef.current[tool];
         setBrushSettings((prev) => ({
           ...prev,
@@ -969,14 +1382,14 @@ export default function App() {
         }));
       }
       if (!keepPopoverOpen) {
-        if (tool === 'fill') {
+        if (tool === 'fill' || tool === 'select') {
           setActivePopover('tool');
         } else if (tool === 'hand' || tool === 'eyedropper') {
           setActivePopover(null);
         }
       }
     },
-    []
+    [commitActiveTransform]
   );
 
   const performEyedropperPick = useCallback(
@@ -1082,6 +1495,7 @@ export default function App() {
       const targetTool: ToolType =
         currentTool === 'hand' ||
         currentTool === 'fill' ||
+        currentTool === 'select' ||
         currentTool === 'eyedropper'
           ? lastColorToolRef.current
           : currentTool;
@@ -1192,12 +1606,17 @@ export default function App() {
 
   // Undo / Redo actions
   const handleUndo = useCallback(() => {
+    if (transformSessionRef.current) {
+      cancelActiveTransform();
+      return;
+    }
     if (engineRef.current?.undo()) {
       requestRender();
     }
-  }, [requestRender]);
+  }, [cancelActiveTransform, requestRender]);
 
   const handleRedo = useCallback(() => {
+    if (transformSessionRef.current) return;
     if (engineRef.current?.redo()) {
       requestRender();
     }
@@ -1320,6 +1739,42 @@ export default function App() {
         return;
       }
 
+      // Selection & Transform quick keys (Enter / Escape / Delete / Backspace)
+      if (e.key === 'Enter' && transformSessionRef.current) {
+        e.preventDefault();
+        commitActiveTransform();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (transformSessionRef.current) {
+          e.preventDefault();
+          cancelActiveTransform();
+          return;
+        }
+        if (activeSelectionRef.current) {
+          e.preventDefault();
+          clearActiveSelection();
+          return;
+        }
+      }
+      if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        activeSelectionRef.current
+      ) {
+        e.preventDefault();
+        handleClearSelectionPixels();
+        return;
+      }
+
+      if (matchesKeyBinding(e, map.deselect)) {
+        e.preventDefault();
+        clearActiveSelection();
+        return;
+      }
+
       // 6) View resets
       if (matchesKeyBinding(e, map.resetRotation)) {
         e.preventDefault();
@@ -1335,26 +1790,26 @@ export default function App() {
       // 7) Fixed 4-layer direct selection
       if (matchesKeyBinding(e, map.layer1)) {
         e.preventDefault();
-        setActiveLayerId('layer-1');
+        handleSelectLayer('layer-1');
         return;
       }
       if (matchesKeyBinding(e, map.layer2)) {
         e.preventDefault();
-        setActiveLayerId('layer-2');
+        handleSelectLayer('layer-2');
         return;
       }
       if (matchesKeyBinding(e, map.layer3)) {
         e.preventDefault();
-        setActiveLayerId('layer-3');
+        handleSelectLayer('layer-3');
         return;
       }
       if (matchesKeyBinding(e, map.layer4)) {
         e.preventDefault();
-        setActiveLayerId('layer-4');
+        handleSelectLayer('layer-4');
         return;
       }
 
-      // 8) Drawing tools
+      // 8) Drawing & Selection tools
       if (matchesKeyBinding(e, map.toolPen)) {
         e.preventDefault();
         handleSelectTool('pen');
@@ -1370,6 +1825,9 @@ export default function App() {
       } else if (matchesKeyBinding(e, map.toolFill)) {
         e.preventDefault();
         handleSelectTool('fill');
+      } else if (matchesKeyBinding(e, map.toolSelect)) {
+        e.preventDefault();
+        handleSelectTool('select');
       } else if (matchesKeyBinding(e, map.toolEraser)) {
         e.preventDefault();
         handleSelectTool('eraser');
@@ -1401,10 +1859,15 @@ export default function App() {
       window.removeEventListener('blur', onBlur);
     };
   }, [
+    cancelActiveTransform,
+    clearActiveSelection,
+    commitActiveTransform,
+    handleClearSelectionPixels,
     handleRedo,
     handleResetRotation,
     handleResetView,
     handleRotateStep,
+    handleSelectLayer,
     handleSelectTool,
     handleStepBrushSize,
     handleUndo,
@@ -1426,6 +1889,7 @@ export default function App() {
       | 'gesture'
       | 'fill-rect'
       | 'fill-lasso'
+      | 'select-draft'
       | 'eyedropper-tap'
       | 'touch-ignored';
     primaryPointerId: number | null;
@@ -1439,6 +1903,9 @@ export default function App() {
     gesturePrevDist: number;
     gesturePrevAngle: number;
     fillScreenPoints: Point2D[];
+    selectStartScreen: Point2D | null;
+    selectScreenPoints: Point2D[];
+    selectShape: 'lasso' | 'rect' | 'ellipse';
   }>({
     mode: 'idle',
     primaryPointerId: null,
@@ -1452,6 +1919,9 @@ export default function App() {
     gesturePrevDist: 0,
     gesturePrevAngle: 0,
     fillScreenPoints: [],
+    selectStartScreen: null,
+    selectScreenPoints: [],
+    selectShape: 'lasso',
   });
 
   const getActiveTouchPointers = () =>
@@ -1550,6 +2020,12 @@ export default function App() {
         setFillOverlay(null);
         setIsActivelyDrawing(false);
       }
+      if (state.mode === 'select-draft') {
+        state.selectScreenPoints = [];
+        state.selectStartScreen = null;
+        setSelectionDraftScreenPoints(null);
+        setIsActivelyDrawing(false);
+      }
 
       const metrics = getTwoTouchMetrics();
       if (metrics) {
@@ -1593,6 +2069,14 @@ export default function App() {
       return;
     }
 
+    // Clicking outside the floating transform box commits the transform cleanly
+    if (transformSessionRef.current) {
+      commitActiveTransform();
+      if (tool !== 'select') {
+        return;
+      }
+    }
+
     if (tool === 'eyedropper') {
       if (e.pointerType === 'touch') {
         // Defer pick until single-finger release so 2-finger pinch/rotate never accidentally picks
@@ -1610,14 +2094,6 @@ export default function App() {
     const engine = engineRef.current;
     if (!board || !engine) return;
 
-    const currentLayer = board.layers.find(
-      (l) => l.id === activeLayerIdRef.current
-    );
-    if (currentLayer && !currentLayer.visible) {
-      showToast(`${currentLayer.name} は非表示です（表示ONで描画できます）`);
-      return;
-    }
-
     const worldPos = screenToWorld(
       e.clientX,
       e.clientY,
@@ -1625,6 +2101,45 @@ export default function App() {
       viewportRef.current.vh,
       cameraRef.current
     );
+
+    if (tool === 'select') {
+      // Dragging inside an existing selection seamlessly lifts & moves its pixels
+      if (
+        activeSelectionRef.current &&
+        pointInPolygon(worldPos, activeSelectionRef.current.worldPoints)
+      ) {
+        activePointersRef.current.delete(e.pointerId);
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore if not captured
+        }
+        const session = handleEnterTransform('move');
+        if (session) {
+          handleStartTransformHandle('move', e, session);
+        }
+        return;
+      }
+
+      const shape = brushSettingsRef.current.selectionShape;
+      state.mode = 'select-draft';
+      state.primaryPointerId = e.pointerId;
+      state.primaryPointerType = e.pointerType;
+      state.selectShape = shape;
+      state.selectStartScreen = {x: e.clientX, y: e.clientY};
+      state.selectScreenPoints = [{x: e.clientX, y: e.clientY}];
+      setIsActivelyDrawing(true);
+      setSelectionDraftScreenPoints([{x: e.clientX, y: e.clientY}]);
+      return;
+    }
+
+    const currentLayer = board.layers.find(
+      (l) => l.id === activeLayerIdRef.current
+    );
+    if (currentLayer && !currentLayer.visible) {
+      showToast(`${currentLayer.name} は非表示です（表示ONで描画できます）`);
+      return;
+    }
 
     if (tool === 'fill') {
       const mode = brushSettingsRef.current.fillMode;
@@ -1805,6 +2320,51 @@ export default function App() {
       return;
     }
 
+    if (
+      state.mode === 'select-draft' &&
+      state.primaryPointerId === e.pointerId &&
+      state.selectStartScreen
+    ) {
+      const start = state.selectStartScreen;
+      const cur = {x: e.clientX, y: e.clientY};
+      if (state.selectShape === 'lasso') {
+        const last =
+          state.selectScreenPoints[state.selectScreenPoints.length - 1];
+        if (!last || Math.hypot(cur.x - last.x, cur.y - last.y) >= 3) {
+          state.selectScreenPoints.push(cur);
+          setSelectionDraftScreenPoints([...state.selectScreenPoints]);
+        }
+      } else if (state.selectShape === 'rect') {
+        const r = getConstrainedScreenRect(start, cur, e.shiftKey);
+        const corners = [
+          {x: r.x, y: r.y},
+          {x: r.x + r.w, y: r.y},
+          {x: r.x + r.w, y: r.y + r.h},
+          {x: r.x, y: r.y + r.h},
+        ];
+        state.selectScreenPoints = [start, cur];
+        setSelectionDraftScreenPoints(corners);
+      } else {
+        const r = getConstrainedScreenRect(start, cur, e.shiftKey);
+        const cx = r.x + r.w * 0.5;
+        const cy = r.y + r.h * 0.5;
+        const rx = r.w * 0.5;
+        const ry = r.h * 0.5;
+        const segs = 64;
+        const ellipsePts: Point2D[] = new Array(segs);
+        for (let i = 0; i < segs; i++) {
+          const theta = (i / segs) * Math.PI * 2;
+          ellipsePts[i] = {
+            x: cx + Math.cos(theta) * rx,
+            y: cy + Math.sin(theta) * ry,
+          };
+        }
+        state.selectScreenPoints = [start, cur];
+        setSelectionDraftScreenPoints(ellipsePts);
+      }
+      return;
+    }
+
     if (state.mode === 'draw' && state.primaryPointerId === e.pointerId) {
       const engine = engineRef.current;
       if (!engine) return;
@@ -1957,6 +2517,72 @@ export default function App() {
       );
       requestRender();
       setFillOverlay(null);
+    } else if (state.mode === 'select-draft' && state.selectStartScreen) {
+      const start = state.selectStartScreen;
+      const end = {x: e.clientX, y: e.clientY};
+      const vwCur = viewportRef.current.vw;
+      const vhCur = viewportRef.current.vh;
+      const camCur = cameraRef.current;
+
+      let worldPts: Point2D[] = [];
+      let isLargeEnough = false;
+
+      if (state.selectShape === 'lasso') {
+        if (state.selectScreenPoints.length >= 3) {
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const p of state.selectScreenPoints) {
+            if (p.x < minX) minX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y > maxY) maxY = p.y;
+          }
+          if (maxX - minX >= 6 && maxY - minY >= 6) {
+            isLargeEnough = true;
+            worldPts = state.selectScreenPoints.map((pt) =>
+              screenToWorld(pt.x, pt.y, vwCur, vhCur, camCur)
+            );
+          }
+        }
+      } else if (state.selectShape === 'rect') {
+        const r = getConstrainedScreenRect(start, end, e.shiftKey);
+        if (r.w >= 6 && r.h >= 6) {
+          isLargeEnough = true;
+          worldPts = buildRectWorldPolygon(
+            start,
+            end,
+            vwCur,
+            vhCur,
+            camCur,
+            e.shiftKey
+          );
+        }
+      } else {
+        const r = getConstrainedScreenRect(start, end, e.shiftKey);
+        if (r.w >= 6 && r.h >= 6) {
+          isLargeEnough = true;
+          worldPts = buildEllipseWorldPolygon(
+            start,
+            end,
+            vwCur,
+            vhCur,
+            camCur,
+            e.shiftKey,
+            96
+          );
+        }
+      }
+
+      setSelectionDraftScreenPoints(null);
+      if (isLargeEnough) {
+        const region = createSelectionRegion(state.selectShape, worldPts);
+        applySelectionState(region);
+      } else {
+        // Tiny click outside clears existing selection cleanly
+        applySelectionState(null);
+      }
     }
 
     state.mode = 'idle';
@@ -1967,6 +2593,8 @@ export default function App() {
     state.ignoredTouchStartScreen = null;
     state.ignoredTouchMaxDist = 0;
     state.fillScreenPoints = [];
+    state.selectStartScreen = null;
+    state.selectScreenPoints = [];
     setIsActivelyDrawing(false);
   };
 
@@ -2041,6 +2669,7 @@ export default function App() {
         oil: formatKeyBinding(shortcuts.toolOil, isMac),
         spray: formatKeyBinding(shortcuts.toolSpray, isMac),
         fill: formatKeyBinding(shortcuts.toolFill, isMac),
+        select: formatKeyBinding(shortcuts.toolSelect, isMac),
         eyedropper: formatKeyBinding(shortcuts.eyedropperInstant, isMac),
         eraser: formatKeyBinding(shortcuts.toolEraser, isMac),
         hand: formatKeyBinding(shortcuts.toolHand, isMac),
@@ -2058,7 +2687,8 @@ export default function App() {
     isCanvasHoverPointer &&
     isSizedBrushTool(activeTool) &&
     !spacePressed &&
-    !isOverlayBlocking;
+    !isOverlayBlocking &&
+    !transformSession;
 
   const canvasCursorClass =
     activeTool === 'hand' || spacePressed
@@ -2146,6 +2776,43 @@ export default function App() {
         </svg>
       )}
 
+      {/* Selection Outline, Transform Handles & Floating Edit Menu Bar */}
+      {!isSelectingCrop && (
+        <SelectionOverlay
+          vw={viewport.vw}
+          vh={viewport.vh}
+          camera={camera}
+          dockPosition={dockPosition}
+          isDockCollapsed={isDockCollapsed}
+          draftScreenPoints={selectionDraftScreenPoints}
+          draftShape={brushSettings.selectionShape}
+          activeSelection={activeSelection}
+          transformSession={transformSession}
+          activeTransformHandle={activeTransformHandle}
+          isInteracting={isActivelyDrawing}
+          onStartTransformHandle={(handle, ev) =>
+            handleStartTransformHandle(handle, ev)
+          }
+          onEnterTransform={() => {
+            handleEnterTransform('move');
+          }}
+          onFillSelection={handleFillSelection}
+          onDuplicateSelection={() => {
+            handleEnterTransform('duplicate');
+          }}
+          onFlipHorizontalInstant={handleFlipHorizontalInstant}
+          onClearSelectionPixels={handleClearSelectionPixels}
+          onDeselect={clearActiveSelection}
+          onFlipHorizontal={() => handleFlipTransformAxis('x')}
+          onFlipVertical={() => handleFlipTransformAxis('y')}
+          onResetTransform={handleResetTransform}
+          onCancelTransform={cancelActiveTransform}
+          onCommitTransform={() => {
+            commitActiveTransform();
+          }}
+        />
+      )}
+
       {/* Unified Single-Edge Studio Dock (Other 3 Edges Completely Open) */}
       {!isSelectingCrop && activeBoard && (
         <UnifiedEdgeDock
@@ -2174,7 +2841,7 @@ export default function App() {
           onSelectTool={handleSelectTool}
           onUpdateBrushSettings={handleUpdateBrushSettings}
           onFillWholeViewport={handleFillWholeViewport}
-          onSelectLayer={setActiveLayerId}
+          onSelectLayer={handleSelectLayer}
           onToggleLayerVisibility={handleToggleLayerVisibility}
           onChangeLayerOpacity={handleChangeLayerOpacity}
           onRenameLayer={handleRenameLayer}

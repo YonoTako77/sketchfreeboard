@@ -18,6 +18,7 @@ import {
 import {
   Point2D,
   TILE_SIZE,
+  WorldBounds,
   clamp,
   getBoundsOfPoints,
   getScreenRectWorldCorners,
@@ -26,6 +27,14 @@ import {
   hexToRgb,
   rgbToHex,
 } from './cameraMath';
+import {
+  SelectionRegion,
+  SelectionTransform,
+  boundsIntersect,
+  createIdentityTransform,
+  getBoundsCenter,
+  transformSelectionRegion,
+} from './selectionMath';
 
 interface TileSnapshot {
   layerId: LayerId;
@@ -77,6 +86,17 @@ interface ActiveStrokeState {
   oilState: OilStrokeState | null;
   watercolorTiles: Map<string, HTMLCanvasElement> | null;
   activeHistory: HistoryEntry;
+}
+
+interface FloatingTransformBuffer {
+  layerId: LayerId;
+  mode: 'move' | 'duplicate';
+  sourceCanvas: HTMLCanvasElement;
+  sourceBounds: WorldBounds;
+  originCenter: Point2D;
+  baseRegion: SelectionRegion;
+  transform: SelectionTransform;
+  historyEntry: HistoryEntry;
 }
 
 function shortestAngleDelta(from: number, to: number): number {
@@ -183,6 +203,8 @@ export class InfiniteCanvasEngine {
   private undoStack: HistoryEntry[] = [];
   private redoStack: HistoryEntry[] = [];
   private activeStroke: ActiveStrokeState | null = null;
+  private selectionMask: SelectionRegion | null = null;
+  private floatingTransform: FloatingTransformBuffer | null = null;
   private pencilStampTemplate: HTMLCanvasElement;
   private tintedPencilCache = new Map<string, HTMLCanvasElement>();
   private persistTimer: number | null = null;
@@ -237,6 +259,8 @@ export class InfiniteCanvasEngine {
     this.undoStack = [];
     this.redoStack = [];
     this.activeStroke = null;
+    this.selectionMask = null;
+    this.floatingTransform = null;
     this.onHistoryChange?.();
 
     const records = await loadBoardTiles(boardId);
@@ -961,13 +985,41 @@ export class InfiniteCanvasEngine {
     return rgbToHex(outR, outG, outB);
   }
 
+  private applyPolygonClip(
+    ctx: CanvasRenderingContext2D,
+    points: Point2D[]
+  ): void {
+    if (points.length < 3) return;
+    ctx.beginPath();
+    ctx.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i++) {
+      ctx.lineTo(points[i].x, points[i].y);
+    }
+    ctx.closePath();
+    ctx.clip();
+  }
+
+  public setSelectionMask(region: SelectionRegion | null): void {
+    this.selectionMask = region;
+  }
+
+  public hasFloatingTransform(): boolean {
+    return this.floatingTransform !== null;
+  }
+
   private drawAcrossTiles(
     layerId: LayerId,
     bounds: {minX: number; minY: number; maxX: number; maxY: number},
     historyEntry: HistoryEntry | null,
     targetMap: Map<string, HTMLCanvasElement> | null,
-    drawFn: (ctx: CanvasRenderingContext2D) => void
+    drawFn: (ctx: CanvasRenderingContext2D) => void,
+    ignoreSelectionMask = false
   ): void {
+    const activeMask = ignoreSelectionMask ? null : this.selectionMask;
+    if (activeMask && !boundsIntersect(bounds, activeMask.bounds)) {
+      return;
+    }
+
     const minTx = Math.floor(bounds.minX / TILE_SIZE);
     const maxTx = Math.floor(bounds.maxX / TILE_SIZE);
     const minTy = Math.floor(bounds.minY / TILE_SIZE);
@@ -975,6 +1027,18 @@ export class InfiniteCanvasEngine {
 
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
+        if (activeMask) {
+          const tileBounds: WorldBounds = {
+            minX: tx * TILE_SIZE,
+            minY: ty * TILE_SIZE,
+            maxX: (tx + 1) * TILE_SIZE,
+            maxY: (ty + 1) * TILE_SIZE,
+          };
+          if (!boundsIntersect(tileBounds, activeMask.bounds)) {
+            continue;
+          }
+        }
+
         let tile: HTMLCanvasElement;
         if (targetMap) {
           const k = tileLocalKey(tx, ty);
@@ -996,6 +1060,9 @@ export class InfiniteCanvasEngine {
 
         ctx.save();
         ctx.translate(-tx * TILE_SIZE, -ty * TILE_SIZE);
+        if (activeMask) {
+          this.applyPolygonClip(ctx, activeMask.worldPoints);
+        }
         drawFn(ctx);
         ctx.restore();
       }
@@ -1348,6 +1415,265 @@ export class InfiniteCanvasEngine {
   }
 
   /**
+   * Fill inside an active selection polygon on the active layer (single Undo step).
+   */
+  public fillSelection(
+    layerId: LayerId,
+    region: SelectionRegion,
+    color: string,
+    opacity: number
+  ): void {
+    if (region.worldPoints.length < 3) return;
+    const pad = 2;
+    const entry: HistoryEntry = {tiles: new Map()};
+
+    this.drawAcrossTiles(
+      layerId,
+      {
+        minX: region.bounds.minX - pad,
+        minY: region.bounds.minY - pad,
+        maxX: region.bounds.maxX + pad,
+        maxY: region.bounds.maxY + pad,
+      },
+      entry,
+      null,
+      (ctx) => {
+        ctx.globalAlpha = clamp(opacity, 0.05, 1);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
+        for (let i = 1; i < region.worldPoints.length; i++) {
+          ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
+        }
+        ctx.closePath();
+        ctx.fill();
+      },
+      true
+    );
+
+    this.finalizeHistoryEntry(entry);
+  }
+
+  /**
+   * Clear (erase to transparent) pixels inside an active selection polygon (single Undo step).
+   */
+  public clearSelection(layerId: LayerId, region: SelectionRegion): void {
+    if (region.worldPoints.length < 3) return;
+    const pad = 2;
+    const entry: HistoryEntry = {tiles: new Map()};
+
+    this.drawAcrossTiles(
+      layerId,
+      {
+        minX: region.bounds.minX - pad,
+        minY: region.bounds.minY - pad,
+        maxX: region.bounds.maxX + pad,
+        maxY: region.bounds.maxY + pad,
+      },
+      entry,
+      null,
+      (ctx) => {
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.fillStyle = '#000000';
+        ctx.beginPath();
+        ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
+        for (let i = 1; i < region.worldPoints.length; i++) {
+          ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
+        }
+        ctx.closePath();
+        ctx.fill();
+      },
+      true
+    );
+
+    this.finalizeHistoryEntry(entry);
+  }
+
+  /**
+   * Lift pixels inside selection into an offscreen non-destructive transform buffer.
+   * In 'move' mode, original pixels inside the selection are cut; in 'duplicate' mode,
+   * original pixels remain intact on the layer.
+   */
+  public beginSelectionTransform(
+    layerId: LayerId,
+    region: SelectionRegion,
+    mode: 'move' | 'duplicate',
+    initialOffset?: Point2D
+  ): {
+    sourceBounds: WorldBounds;
+    originCenter: Point2D;
+    transform: SelectionTransform;
+  } | null {
+    if (region.worldPoints.length < 3) return null;
+    if (this.floatingTransform) {
+      this.commitSelectionTransform();
+    }
+
+    const sourceBounds: WorldBounds = {
+      minX: Math.floor(region.bounds.minX),
+      minY: Math.floor(region.bounds.minY),
+      maxX: Math.ceil(region.bounds.maxX),
+      maxY: Math.ceil(region.bounds.maxY),
+    };
+    const worldW = Math.max(1, sourceBounds.maxX - sourceBounds.minX);
+    const worldH = Math.max(1, sourceBounds.maxY - sourceBounds.minY);
+
+    const maxDim = 2400;
+    const scale = Math.min(1, maxDim / Math.max(worldW, worldH));
+    const bufW = Math.max(1, Math.round(worldW * scale));
+    const bufH = Math.max(1, Math.round(worldH * scale));
+
+    const sourceCanvas = document.createElement('canvas');
+    sourceCanvas.width = bufW;
+    sourceCanvas.height = bufH;
+    const sCtx = sourceCanvas.getContext('2d');
+    if (!sCtx) return null;
+
+    const tileRange = getTileRangeForBounds(sourceBounds);
+    const layerMap = this.layerTiles.get(layerId);
+
+    sCtx.save();
+    sCtx.scale(scale, scale);
+    sCtx.translate(-sourceBounds.minX, -sourceBounds.minY);
+    this.applyPolygonClip(sCtx, region.worldPoints);
+    if (layerMap) {
+      for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+        for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+          const tile = layerMap.get(tileLocalKey(tx, ty));
+          if (tile) {
+            sCtx.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+          }
+        }
+      }
+    }
+    sCtx.restore();
+
+    const historyEntry: HistoryEntry = {tiles: new Map()};
+    if (mode === 'move') {
+      const pad = 2;
+      this.drawAcrossTiles(
+        layerId,
+        {
+          minX: sourceBounds.minX - pad,
+          minY: sourceBounds.minY - pad,
+          maxX: sourceBounds.maxX + pad,
+          maxY: sourceBounds.maxY + pad,
+        },
+        historyEntry,
+        null,
+        (ctx) => {
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.fillStyle = '#000000';
+          ctx.beginPath();
+          ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
+          for (let i = 1; i < region.worldPoints.length; i++) {
+            ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
+          }
+          ctx.closePath();
+          ctx.fill();
+        },
+        true
+      );
+    }
+
+    const originCenter = getBoundsCenter(sourceBounds);
+    const transform = createIdentityTransform(sourceBounds);
+    if (initialOffset) {
+      transform.centerX += initialOffset.x;
+      transform.centerY += initialOffset.y;
+    }
+
+    this.floatingTransform = {
+      layerId,
+      mode,
+      sourceCanvas,
+      sourceBounds,
+      originCenter,
+      baseRegion: region,
+      transform,
+      historyEntry,
+    };
+
+    return {
+      sourceBounds,
+      originCenter,
+      transform: {...transform},
+    };
+  }
+
+  public updateSelectionTransform(nextTransform: SelectionTransform): void {
+    if (!this.floatingTransform) return;
+    this.floatingTransform.transform = {...nextTransform};
+  }
+
+  public commitSelectionTransform(): SelectionRegion | null {
+    const ft = this.floatingTransform;
+    if (!ft) return null;
+    this.floatingTransform = null;
+
+    const nextRegion = transformSelectionRegion(
+      ft.baseRegion,
+      ft.originCenter,
+      ft.transform
+    );
+    const pad = 4;
+
+    this.drawAcrossTiles(
+      ft.layerId,
+      {
+        minX: nextRegion.bounds.minX - pad,
+        minY: nextRegion.bounds.minY - pad,
+        maxX: nextRegion.bounds.maxX + pad,
+        maxY: nextRegion.bounds.maxY + pad,
+      },
+      ft.historyEntry,
+      null,
+      (ctx) => {
+        const w = ft.sourceBounds.maxX - ft.sourceBounds.minX;
+        const h = ft.sourceBounds.maxY - ft.sourceBounds.minY;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.translate(ft.transform.centerX, ft.transform.centerY);
+        ctx.rotate(ft.transform.rotation);
+        ctx.scale(
+          ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
+          ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
+        );
+        ctx.drawImage(ft.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
+      },
+      true
+    );
+
+    this.finalizeHistoryEntry(ft.historyEntry);
+    this.selectionMask = nextRegion;
+    return nextRegion;
+  }
+
+  public cancelSelectionTransform(): SelectionRegion | null {
+    const ft = this.floatingTransform;
+    if (!ft) return null;
+    this.floatingTransform = null;
+    this.rollbackHistoryEntry(ft.historyEntry);
+    this.selectionMask = ft.baseRegion;
+    return ft.baseRegion;
+  }
+
+  public flipSelectionInstant(
+    layerId: LayerId,
+    region: SelectionRegion,
+    axis: 'horizontal' | 'vertical'
+  ): SelectionRegion | null {
+    const started = this.beginSelectionTransform(layerId, region, 'move');
+    if (!started) return null;
+    this.updateSelectionTransform({
+      ...started.transform,
+      flipX: axis === 'horizontal',
+      flipY: axis === 'vertical',
+    });
+    return this.commitSelectionTransform();
+  }
+
+  /**
    * Safe bounded scanline flood fill in infinite canvas space.
    * Uses the visible viewport + margin as boundary so unbounded fills never hang.
    */
@@ -1628,6 +1954,25 @@ export class InfiniteCanvasEngine {
             ctx.drawImage(wTile, tx * TILE_SIZE, ty * TILE_SIZE);
           }
         }
+      }
+
+      // Live floating selection transform preview at the active layer's exact z-order
+      if (this.floatingTransform && this.floatingTransform.layerId === layer.id) {
+        const ft = this.floatingTransform;
+        const w = ft.sourceBounds.maxX - ft.sourceBounds.minX;
+        const h = ft.sourceBounds.maxY - ft.sourceBounds.minY;
+        ctx.save();
+        ctx.globalAlpha = layer.opacity;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.translate(ft.transform.centerX, ft.transform.centerY);
+        ctx.rotate(ft.transform.rotation);
+        ctx.scale(
+          ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
+          ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
+        );
+        ctx.drawImage(ft.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
+        ctx.restore();
       }
 
       ctx.restore();
