@@ -9,6 +9,7 @@ import {
   Download,
   Droplets,
   Eraser,
+  FileArchive,
   FolderOpen,
   Hand,
   Keyboard,
@@ -96,6 +97,7 @@ interface UnifiedEdgeDockProps {
   onResetRotation: () => void;
   onResetView: () => void;
   onOpenBoardDrawer: () => void;
+  onOpenDataTransfer: () => void;
   onOpenExportModal: () => void;
   onOpenShortcutModal: () => void;
 }
@@ -227,6 +229,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onResetRotation,
   onResetView,
   onOpenBoardDrawer,
+  onOpenDataTransfer,
   onOpenExportModal,
   onOpenShortcutModal,
 }) => {
@@ -889,6 +892,18 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 >
                   <FolderOpen className="w-4 h-4 text-zinc-600 shrink-0" />
                   <span>ボード一覧・切替</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSetActivePopover(null);
+                    onOpenDataTransfer();
+                  }}
+                  className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                >
+                  <FileArchive className="w-4 h-4 text-zinc-600 shrink-0" />
+                  <span>データ移行・バックアップ</span>
                 </button>
               </div>
 

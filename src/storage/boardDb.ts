@@ -213,3 +213,61 @@ export async function duplicateBoard(
   await saveTilesBatch(newTiles, []);
   return cloned;
 }
+
+export async function loadAllTiles(): Promise<TileRecord[]> {
+  const db = await openDb();
+  if (!db) {
+    return Array.from(memoryTiles.values());
+  }
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_TILES, 'readonly');
+    const req = tx.objectStore(STORE_TILES).getAll();
+    req.onsuccess = () => resolve(req.result as TileRecord[]);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function importBoardsAndTiles(
+  boards: BoardRecord[],
+  tiles: TileRecord[],
+  mode: 'merge' | 'replace'
+): Promise<void> {
+  const db = await openDb();
+  if (!db) {
+    if (mode === 'replace') {
+      memoryBoards.clear();
+      memoryTiles.clear();
+    }
+    for (const board of boards) {
+      memoryBoards.set(board.id, normalizeBoardRecord(board));
+    }
+    for (const tile of tiles) {
+      memoryTiles.set(tile.key, tile);
+    }
+    return;
+  }
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_BOARDS, STORE_TILES], 'readwrite');
+    const boardStore = tx.objectStore(STORE_BOARDS);
+    const tileStore = tx.objectStore(STORE_TILES);
+
+    if (mode === 'replace') {
+      boardStore.clear();
+      tileStore.clear();
+    }
+
+    for (const board of boards) {
+      boardStore.put(normalizeBoardRecord(board));
+    }
+    for (const tile of tiles) {
+      tileStore.put(tile);
+    }
+
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+  });
+}
+

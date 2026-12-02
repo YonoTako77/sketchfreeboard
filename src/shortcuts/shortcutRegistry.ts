@@ -355,43 +355,52 @@ export function detectIsMac(): boolean {
   return /mac|iphone|ipad|ipod/i.test(navigator.userAgent);
 }
 
+export function sanitizeShortcutMap(raw: unknown): ShortcutMap {
+  const defaults = createDefaultShortcuts();
+  if (!raw || typeof raw !== 'object') return defaults;
+  const parsed = raw as Partial<ShortcutMap>;
+  for (const def of SHORTCUT_DEFINITIONS) {
+    const candidate = parsed[def.id];
+    if (!candidate || typeof candidate !== 'object') continue;
+
+    const hasCode =
+      typeof candidate.code === 'string' && candidate.code.length > 0;
+    const hasKey =
+      typeof candidate.key === 'string' && candidate.key.length > 0;
+    if (!hasCode && !hasKey) continue;
+
+    // Migrate untouched legacy US physical symbol defaults cleanly to layout-independent defaults
+    const legacy = LEGACY_SYMBOL_DEFAULTS[def.id];
+    if (
+      legacy &&
+      !hasKey &&
+      candidate.code === legacy.code &&
+      !candidate.mod &&
+      !candidate.alt &&
+      Boolean(candidate.shift) === legacy.shift
+    ) {
+      defaults[def.id] = {...def.defaultBinding};
+      continue;
+    }
+
+    defaults[def.id] = {
+      code: typeof candidate.code === 'string' ? candidate.code.slice(0, 32) : '',
+      key: hasKey ? candidate.key!.slice(0, 16) : undefined,
+      mod: Boolean(candidate.mod),
+      shift: Boolean(candidate.shift),
+      alt: Boolean(candidate.alt),
+    };
+  }
+  return defaults;
+}
+
 export function loadShortcuts(): ShortcutMap {
   const defaults = createDefaultShortcuts();
   if (typeof window === 'undefined') return defaults;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<ShortcutMap>;
-    for (const def of SHORTCUT_DEFINITIONS) {
-      const candidate = parsed[def.id];
-      if (!candidate || typeof candidate !== 'object') continue;
-
-      const hasCode = typeof candidate.code === 'string' && candidate.code.length > 0;
-      const hasKey = typeof candidate.key === 'string' && candidate.key.length > 0;
-      if (!hasCode && !hasKey) continue;
-
-      // Migrate untouched legacy US physical symbol defaults cleanly to layout-independent defaults
-      const legacy = LEGACY_SYMBOL_DEFAULTS[def.id];
-      if (
-        legacy &&
-        !hasKey &&
-        candidate.code === legacy.code &&
-        !candidate.mod &&
-        !candidate.alt &&
-        Boolean(candidate.shift) === legacy.shift
-      ) {
-        defaults[def.id] = {...def.defaultBinding};
-        continue;
-      }
-
-      defaults[def.id] = {
-        code: typeof candidate.code === 'string' ? candidate.code : '',
-        key: hasKey ? candidate.key : undefined,
-        mod: Boolean(candidate.mod),
-        shift: Boolean(candidate.shift),
-        alt: Boolean(candidate.alt),
-      };
-    }
+    return sanitizeShortcutMap(JSON.parse(raw));
   } catch {
     // Fallback to defaults if storage is unavailable or corrupted
   }

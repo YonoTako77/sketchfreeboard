@@ -26,9 +26,21 @@ import {
 import {
   deleteBoard,
   duplicateBoard,
+  importBoardsAndTiles,
   listBoards,
+  loadAllTiles,
+  loadBoardTiles,
   saveBoard,
 } from './storage/boardDb';
+import {
+  BackupAppSettings,
+  BackupImportMode,
+  BackupPreview,
+  buildBackupFilename,
+  formatByteSize,
+  packBackupArchive,
+  prepareImportRecords,
+} from './storage/backupArchive';
 import {InfiniteCanvasEngine} from './engine/InfiniteCanvasEngine';
 import {
   MAX_ZOOM,
@@ -42,6 +54,7 @@ import {
 } from './engine/cameraMath';
 import {BoardLibraryDrawer} from './components/BoardLibraryDrawer';
 import {CropSelectionOverlay} from './components/CropSelectionOverlay';
+import {DataTransferModal} from './components/DataTransferModal';
 import {ExportModal} from './components/ExportModal';
 import {OfflineIndicator} from './components/PWAInstallButton';
 import {ShortcutSettingsModal} from './components/ShortcutSettingsModal';
@@ -222,6 +235,10 @@ export default function App() {
   const [showBoardDrawer, setShowBoardDrawer] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showShortcutModal, setShowShortcutModal] = useState(false);
+  const [showDataTransferModal, setShowDataTransferModal] = useState(false);
+  const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
+  const [isExportingBackup, setIsExportingBackup] = useState(false);
+  const [exportingBoardId, setExportingBoardId] = useState<string | null>(null);
   const [shortcuts, setShortcuts] = useState<ShortcutMap>(() =>
     loadShortcuts()
   );
@@ -243,7 +260,11 @@ export default function App() {
   const [isCanvasHoverPointer, setIsCanvasHoverPointer] = useState(false);
 
   const isOverlayBlocking =
-    isSelectingCrop || showExportModal || showBoardDrawer || showShortcutModal;
+    isSelectingCrop ||
+    showExportModal ||
+    showBoardDrawer ||
+    showShortcutModal ||
+    showDataTransferModal;
 
   // Live refs for 60fps pointer/RAF loops without stale closures
   const cameraRef = useRef(camera);
@@ -264,8 +285,12 @@ export default function App() {
   isOverlayBlockingRef.current = isOverlayBlocking;
   const shortcutsRef = useRef(shortcuts);
   shortcutsRef.current = shortcuts;
+  const dockPositionRef = useRef(dockPosition);
+  dockPositionRef.current = dockPosition;
   const showShortcutModalRef = useRef(showShortcutModal);
   showShortcutModalRef.current = showShortcutModal;
+  const showDataTransferModalRef = useRef(showDataTransferModal);
+  showDataTransferModalRef.current = showDataTransferModal;
   const isTouchDeviceRef = useRef(isTouchDevice);
   isTouchDeviceRef.current = isTouchDevice;
   const stylusOnlyModeRef = useRef(stylusOnlyMode);
@@ -674,6 +699,179 @@ export default function App() {
     [boards, requestRender, showToast]
   );
 
+  // Offline Device-to-Device Backup Export & Import (.shiroboard)
+  const triggerBlobDownload = useCallback((blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }, []);
+
+  const flushActiveBoardSnapshot = useCallback(async () => {
+    const engine = engineRef.current;
+    const current = activeBoardRef.current;
+    if (!engine || !current) return;
+
+    await engine.flushDirtyTiles();
+    const freshThumb = engine.generateThumbnail(
+      viewportRef.current.vw,
+      viewportRef.current.vh,
+      cameraRef.current,
+      current.layers,
+      current.backgroundColor
+    );
+    const updated: BoardRecord = {
+      ...current,
+      camera: {...cameraRef.current},
+      thumbnailDataUrl: freshThumb,
+      updatedAt: Date.now(),
+    };
+    await saveBoard(updated);
+    setActiveBoard(updated);
+    setBoards((prev) =>
+      prev
+        .map((b) => (b.id === updated.id ? updated : b))
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+    );
+  }, []);
+
+  const handleExportAllBackup = useCallback(async () => {
+    setIsExportingBackup(true);
+    try {
+      await flushActiveBoardSnapshot();
+      const [allBoards, allTiles] = await Promise.all([
+        listBoards(),
+        loadAllTiles(),
+      ]);
+      const settings: BackupAppSettings = {
+        shortcuts: shortcutsRef.current,
+        dockPosition: dockPositionRef.current,
+        stylusOnlyMode: stylusOnlyModeRef.current,
+      };
+      const blob = packBackupArchive({
+        scope: 'full',
+        boards: allBoards,
+        tiles: allTiles,
+        settings,
+      });
+      triggerBlobDownload(blob, buildBackupFilename('full'));
+      showToast(
+        `全 ${allBoards.length} 件のボードと設定を書き出しました（${formatByteSize(blob.size)}）`
+      );
+    } catch {
+      showToast('バックアップの書き出しに失敗しました');
+    } finally {
+      setIsExportingBackup(false);
+    }
+  }, [flushActiveBoardSnapshot, showToast, triggerBlobDownload]);
+
+  const handleExportBoardBackup = useCallback(
+    async (boardId: string) => {
+      setExportingBoardId(boardId);
+      try {
+        if (activeBoardRef.current?.id === boardId) {
+          await flushActiveBoardSnapshot();
+        }
+        const allBoards = await listBoards();
+        const target = allBoards.find((b) => b.id === boardId);
+        if (!target) {
+          showToast('対象のボードが見つかりませんでした');
+          return;
+        }
+        const tiles = await loadBoardTiles(boardId);
+        const blob = packBackupArchive({
+          scope: 'board',
+          boards: [target],
+          tiles,
+        });
+        triggerBlobDownload(blob, buildBackupFilename('board', target.title));
+        showToast(
+          `「${target.title}」を書き出しました（${formatByteSize(blob.size)}）`
+        );
+      } catch {
+        showToast('ボードの書き出しに失敗しました');
+      } finally {
+        setExportingBoardId(null);
+      }
+    },
+    [flushActiveBoardSnapshot, showToast, triggerBlobDownload]
+  );
+
+  const handleConfirmImportBackup = useCallback(
+    async (
+      file: File,
+      preview: BackupPreview,
+      mode: BackupImportMode,
+      applySettings: boolean
+    ) => {
+      if (boardSaveTimerRef.current !== null) {
+        window.clearTimeout(boardSaveTimerRef.current);
+        boardSaveTimerRef.current = null;
+      }
+      if (mode === 'merge') {
+        await flushActiveBoardSnapshot();
+      }
+
+      const {boards: importedBoards, tiles: importedTiles} =
+        prepareImportRecords(file, preview, mode);
+
+      await importBoardsAndTiles(importedBoards, importedTiles, mode);
+
+      if (applySettings && preview.settings) {
+        setShortcuts(preview.settings.shortcuts);
+        saveShortcuts(preview.settings.shortcuts);
+
+        setDockPosition(preview.settings.dockPosition);
+        try {
+          window.localStorage.setItem(
+            DOCK_POS_STORAGE_KEY,
+            preview.settings.dockPosition
+          );
+        } catch {
+          // ignore storage errors
+        }
+
+        setStylusOnlyMode(preview.settings.stylusOnlyMode);
+        try {
+          window.localStorage.setItem(
+            STYLUS_ONLY_STORAGE_KEY,
+            String(preview.settings.stylusOnlyMode)
+          );
+        } catch {
+          // ignore storage errors
+        }
+      }
+
+      const refreshedBoards = await listBoards();
+      const firstImportedId = importedBoards[0]?.id;
+      const targetBoard =
+        refreshedBoards.find((b) => b.id === firstImportedId) ??
+        refreshedBoards[0];
+
+      setBoards(refreshedBoards);
+      if (targetBoard) {
+        setActiveBoard(targetBoard);
+        setCamera(targetBoard.camera);
+        setActiveLayerId('layer-1');
+        await engineRef.current?.loadBoard(targetBoard.id);
+        requestRender();
+      }
+
+      const settingsSuffix =
+        applySettings && preview.settings ? '（設定も反映）' : '';
+      showToast(
+        mode === 'replace'
+          ? `${importedBoards.length} 件のボードでデータを復元しました${settingsSuffix}`
+          : `${importedBoards.length} 件のボードを追加取り込みしました${settingsSuffix}`
+      );
+    },
+    [flushActiveBoardSnapshot, requestRender, showToast]
+  );
+
   // Fixed 4-Layer mutations (no add or delete!)
   const updateActiveBoardLayers = useCallback(
     (updater: (layer: LayerConfig) => LayerConfig) => {
@@ -1008,8 +1206,10 @@ export default function App() {
   // Customizable Keyboard Shortcuts & Clickless Instant Eyedropper
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Never intercept while editing shortcuts or typing inside form inputs
-      if (showShortcutModalRef.current) return;
+      // Never intercept while editing shortcuts, transferring backups, or typing inside form inputs
+      if (showShortcutModalRef.current || showDataTransferModalRef.current) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1286,12 +1486,7 @@ export default function App() {
       setCanvasHoverPointer(isHoverablePointer);
       syncBrushCursorElement();
     }
-    if (
-      isSelectingCrop ||
-      showExportModal ||
-      showBoardDrawer ||
-      showShortcutModal
-    ) {
+    if (isOverlayBlocking) {
       return;
     }
     if (e.button === 2) return; // ignore right click
@@ -1777,12 +1972,7 @@ export default function App() {
 
   // PC Mouse Wheel Zoom (cursor-anchored) & Shift+Wheel Rotation
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (
-      isSelectingCrop ||
-      showExportModal ||
-      showBoardDrawer ||
-      showShortcutModal
-    ) {
+    if (isOverlayBlocking) {
       return;
     }
     e.preventDefault();
@@ -1997,6 +2187,10 @@ export default function App() {
           onResetRotation={handleResetRotation}
           onResetView={handleResetView}
           onOpenBoardDrawer={() => setShowBoardDrawer(true)}
+          onOpenDataTransfer={() => {
+            setPendingImportFile(null);
+            setShowDataTransferModal(true);
+          }}
           onOpenExportModal={() => {
             setExportScope('viewport');
             setShowExportModal(true);
@@ -2010,12 +2204,34 @@ export default function App() {
         isOpen={showBoardDrawer}
         boards={boards}
         activeBoardId={activeBoard?.id ?? ''}
+        isExportingBackup={isExportingBackup}
+        exportingBoardId={exportingBoardId}
         onClose={() => setShowBoardDrawer(false)}
         onSelectBoard={(id) => void handleSelectBoard(id)}
         onCreateBoard={() => void handleCreateBoard()}
         onRenameBoard={handleRenameBoard}
         onDuplicateBoard={(id) => void handleDuplicateBoard(id)}
         onDeleteBoard={(id) => void handleDeleteBoard(id)}
+        onExportAllBackup={() => void handleExportAllBackup()}
+        onExportBoardBackup={(id) => void handleExportBoardBackup(id)}
+        onOpenDataTransfer={() => {
+          setPendingImportFile(null);
+          setShowDataTransferModal(true);
+        }}
+      />
+
+      {/* Device-to-Device Backup Export / Import Modal */}
+      <DataTransferModal
+        isOpen={showDataTransferModal}
+        initialFile={pendingImportFile}
+        existingBoardCount={boards.length}
+        isExporting={isExportingBackup}
+        onClose={() => {
+          setShowDataTransferModal(false);
+          setPendingImportFile(null);
+        }}
+        onExportAll={handleExportAllBackup}
+        onConfirmImport={handleConfirmImportBackup}
       />
 
       {/* Interactive Crop Selection Overlay */}

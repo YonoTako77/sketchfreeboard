@@ -2,9 +2,12 @@ import React, {useState} from 'react';
 import {
   Check,
   Copy,
+  Download,
+  Loader2,
   Pencil,
   Plus,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {BoardRecord} from '../types/board';
@@ -13,12 +16,17 @@ interface BoardLibraryDrawerProps {
   isOpen: boolean;
   boards: BoardRecord[];
   activeBoardId: string;
+  isExportingBackup: boolean;
+  exportingBoardId: string | null;
   onClose: () => void;
   onSelectBoard: (boardId: string) => void;
   onCreateBoard: () => void;
   onRenameBoard: (boardId: string, title: string) => void;
   onDuplicateBoard: (boardId: string) => void;
   onDeleteBoard: (boardId: string) => void;
+  onExportAllBackup: () => void;
+  onExportBoardBackup: (boardId: string) => void;
+  onOpenDataTransfer: () => void;
 }
 
 function formatUpdatedAt(ts: number): string {
@@ -34,12 +42,17 @@ export const BoardLibraryDrawer: React.FC<BoardLibraryDrawerProps> = ({
   isOpen,
   boards,
   activeBoardId,
+  isExportingBackup,
+  exportingBoardId,
   onClose,
   onSelectBoard,
   onCreateBoard,
   onRenameBoard,
   onDuplicateBoard,
   onDeleteBoard,
+  onExportAllBackup,
+  onExportBoardBackup,
+  onOpenDataTransfer,
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
@@ -88,7 +101,7 @@ export const BoardLibraryDrawer: React.FC<BoardLibraryDrawerProps> = ({
           </button>
         </div>
 
-        <div className="p-4 border-b border-zinc-100">
+        <div className="p-4 border-b border-zinc-100 space-y-2.5">
           <button
             type="button"
             onClick={() => {
@@ -100,6 +113,35 @@ export const BoardLibraryDrawer: React.FC<BoardLibraryDrawerProps> = ({
             <Plus className="w-4 h-4" />
             <span>新しい無限ボードを作成</span>
           </button>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              disabled={isExportingBackup || exportingBoardId !== null}
+              onClick={onExportAllBackup}
+              className="min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-white text-xs font-medium text-zinc-800 hover:bg-zinc-50 active:scale-[0.99] transition disabled:opacity-50 whitespace-nowrap"
+            >
+              {isExportingBackup ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
+              )}
+              <span>{isExportingBackup ? '書き出し中...' : '全データ書き出し'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isExportingBackup || exportingBoardId !== null}
+              onClick={() => {
+                onClose();
+                onOpenDataTransfer();
+              }}
+              className="min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-white text-xs font-medium text-zinc-800 hover:bg-zinc-50 active:scale-[0.99] transition disabled:opacity-50 whitespace-nowrap"
+            >
+              <Upload className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
+              <span>データ読み込み</span>
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
@@ -195,6 +237,22 @@ export const BoardLibraryDrawer: React.FC<BoardLibraryDrawerProps> = ({
                         className="flex items-center gap-0.5 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
+                        <button
+                          type="button"
+                          disabled={
+                            isExportingBackup || exportingBoardId !== null
+                          }
+                          onClick={() => onExportBoardBackup(board.id)}
+                          title="このボードを書き出し（.shiroboard）"
+                          aria-label="このボードをデータ書き出し"
+                          className="w-8 h-8 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40"
+                        >
+                          {exportingBoardId === board.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
