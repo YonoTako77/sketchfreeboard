@@ -6,7 +6,7 @@ import {
   SHORTCUT_DEFINITIONS,
   ShortcutActionId,
   ShortcutMap,
-  eventToKeyBinding,
+  captureKeyBinding,
   findConflictingAction,
   formatKeyBinding,
 } from '../shortcuts/shortcutRegistry';
@@ -42,8 +42,6 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-
       if (recordingId) {
         e.preventDefault();
         e.stopPropagation();
@@ -53,9 +51,16 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
           return;
         }
 
-        const captured = eventToKeyBinding(e);
-        if (!captured) return;
+        const result = captureKeyBinding(e);
+        if (result.status === 'ignore') return;
+        if (result.status === 'ime_symbol_pending') {
+          setNotice(
+            '記号キーを正確に登録するため、日本語入力（IME）をオフにしてもう一度押してください'
+          );
+          return;
+        }
 
+        const captured = result.binding;
         const conflictId = findConflictingAction(
           shortcuts,
           captured,
@@ -68,7 +73,7 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
             (d) => d.id === conflictId
           );
           setNotice(
-            `「${conflictMeta?.label ?? ''}」と割り当てキーを入れ替えました`
+            `「${conflictMeta?.label ?? ''}」と割り当てキー（${formatKeyBinding(captured, isMac)}）を入れ替えました`
           );
         } else {
           const meta = SHORTCUT_DEFINITIONS.find((d) => d.id === recordingId);
@@ -80,6 +85,8 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
         setRecordingId(null);
         return;
       }
+
+      if (e.isComposing || e.keyCode === 229) return;
 
       if (e.code === 'Escape') {
         e.preventDefault();

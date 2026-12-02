@@ -33,8 +33,14 @@ export type ShortcutCategory =
   | '編集・保存';
 
 export interface KeyBinding {
-  /** Normalized KeyboardEvent.code (or 'Alt' for either Alt/Option key) */
+  /**
+   * Physical KeyboardEvent.code (or 'Alt' for either Alt/Option key).
+   * Empty string '' denotes a layout-independent logical symbol shortcut
+   * (e.g. '[', ']', '+', '-', '?') that works identically on JIS and US keyboards.
+   */
   code: string;
+  /** Exact printed key character from the user's keyboard (e.g. '[', ']', '@', ':', '¥', '+') */
+  key?: string;
   /** Ctrl on Windows/Linux, Command (Meta) on macOS */
   mod: boolean;
   shift: boolean;
@@ -52,6 +58,116 @@ export interface ShortcutMeta {
 export type ShortcutMap = Record<ShortcutActionId, KeyBinding>;
 
 const STORAGE_KEY = 'shiroboard-shortcuts-v1';
+
+// Optional Keyboard Layout API cache (Chromium) for accurate JIS/ISO symbol resolution even when IME sends e.key === 'Process'
+let cachedLayoutMap: Map<string, string> | null = null;
+
+if (typeof navigator !== 'undefined') {
+  const navWithKeyboard = navigator as Navigator & {
+    keyboard?: {getLayoutMap?: () => Promise<Map<string, string>>};
+  };
+  if (typeof navWithKeyboard.keyboard?.getLayoutMap === 'function') {
+    navWithKeyboard.keyboard
+      .getLayoutMap()
+      .then((layoutMap) => {
+        cachedLayoutMap = layoutMap;
+      })
+      .catch(() => {
+        // Ignore in restricted iframe contexts; e.key handles direct symbol resolution
+      });
+  }
+}
+
+const FULLWIDTH_SYMBOL_MAP: Record<string, string> = {
+  '「': '[',
+  '」': ']',
+  '［': '[',
+  '］': ']',
+  '＋': '+',
+  '－': '-',
+  'ー': '-',
+  '？': '?',
+  '＠': '@',
+  '：': ':',
+  '；': ';',
+  '＾': '^',
+  '￥': '¥',
+  '、': ',',
+  '。': '.',
+  '・': '/',
+  '／': '/',
+  '｛': '{',
+  '｝': '}',
+  '＜': '<',
+  '＞': '>',
+  '＊': '*',
+  '＝': '=',
+  '〜': '~',
+  '～': '~',
+  '＿': '_',
+  '｜': '|',
+  '！': '!',
+  '＃': '#',
+  '＄': '$',
+  '％': '%',
+  '＆': '&',
+  '（': '(',
+  '）': ')',
+};
+
+// Symbols that already express a shifted key (omit redundant "Shift+" prefix in display)
+const INHERENT_SHIFT_SYMBOLS = new Set([
+  '+',
+  '*',
+  '?',
+  '{',
+  '}',
+  '<',
+  '>',
+  '!',
+  '"',
+  '#',
+  '$',
+  '%',
+  '&',
+  '(',
+  ')',
+  '~',
+  '|',
+  '_',
+  '=',
+  '`',
+]);
+
+export function normalizeLogicalKey(rawKey: string): string {
+  if (FULLWIDTH_SYMBOL_MAP[rawKey]) {
+    return FULLWIDTH_SYMBOL_MAP[rawKey];
+  }
+  if (rawKey.length === 1 && rawKey >= 'a' && rawKey <= 'z') {
+    return rawKey.toUpperCase();
+  }
+  return rawKey;
+}
+
+function resolveEventLogicalKey(e: KeyboardEvent): string | null {
+  if (
+    e.key &&
+    e.key !== 'Process' &&
+    e.key !== 'Unidentified' &&
+    e.key !== 'Dead' &&
+    e.key.length === 1 &&
+    e.key !== ' '
+  ) {
+    return normalizeLogicalKey(e.key);
+  }
+  if (cachedLayoutMap && e.code) {
+    const mapped = cachedLayoutMap.get(e.code);
+    if (mapped && mapped.length === 1) {
+      return normalizeLogicalKey(mapped);
+    }
+  }
+  return null;
+}
 
 export const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = [
   'スポイト・ブラシ',
@@ -73,152 +189,158 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     id: 'brushSmaller',
     category: 'スポイト・ブラシ',
     label: 'ブラシサイズを小さく',
-    defaultBinding: {code: 'BracketLeft', mod: false, shift: false, alt: false},
+    defaultBinding: {code: '', key: '[', mod: false, shift: false, alt: false},
   },
   {
     id: 'brushLarger',
     category: 'スポイト・ブラシ',
     label: 'ブラシサイズを大きく',
-    defaultBinding: {
-      code: 'BracketRight',
-      mod: false,
-      shift: false,
-      alt: false,
-    },
+    defaultBinding: {code: '', key: ']', mod: false, shift: false, alt: false},
   },
   {
     id: 'toolPen',
     category: '描画ツール',
     label: 'ペン（鉛筆・インク）',
-    defaultBinding: {code: 'KeyP', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'KeyP', key: 'P', mod: false, shift: false, alt: false},
   },
   {
     id: 'toolWatercolor',
     category: '描画ツール',
     label: '水彩',
-    defaultBinding: {code: 'KeyW', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'KeyW', key: 'W', mod: false, shift: false, alt: false},
   },
   {
     id: 'toolOil',
     category: '描画ツール',
     label: '油彩',
-    defaultBinding: {code: 'KeyO', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'KeyO', key: 'O', mod: false, shift: false, alt: false},
   },
   {
     id: 'toolSpray',
     category: '描画ツール',
     label: 'スプレー',
-    defaultBinding: {code: 'KeyA', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'KeyA', key: 'A', mod: false, shift: false, alt: false},
   },
   {
     id: 'toolFill',
     category: '描画ツール',
     label: '塗りつぶし',
-    defaultBinding: {code: 'KeyG', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'KeyG', key: 'G', mod: false, shift: false, alt: false},
   },
   {
     id: 'toolEraser',
     category: '描画ツール',
     label: '消しゴム',
-    defaultBinding: {code: 'KeyE', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'KeyE', key: 'E', mod: false, shift: false, alt: false},
   },
   {
     id: 'toolHand',
     category: '描画ツール',
     label: '移動ツール（Space長押しでも可）',
-    defaultBinding: {code: 'KeyH', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'KeyH', key: 'H', mod: false, shift: false, alt: false},
   },
   {
     id: 'layer1',
     category: '固定4レイヤー',
     label: 'レイヤー 1 を選択',
-    defaultBinding: {code: 'Digit1', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'Digit1', key: '1', mod: false, shift: false, alt: false},
   },
   {
     id: 'layer2',
     category: '固定4レイヤー',
     label: 'レイヤー 2 を選択',
-    defaultBinding: {code: 'Digit2', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'Digit2', key: '2', mod: false, shift: false, alt: false},
   },
   {
     id: 'layer3',
     category: '固定4レイヤー',
     label: 'レイヤー 3 を選択',
-    defaultBinding: {code: 'Digit3', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'Digit3', key: '3', mod: false, shift: false, alt: false},
   },
   {
     id: 'layer4',
     category: '固定4レイヤー',
     label: 'レイヤー 4 を選択',
-    defaultBinding: {code: 'Digit4', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'Digit4', key: '4', mod: false, shift: false, alt: false},
   },
   {
     id: 'toggleLayers',
     category: '固定4レイヤー',
     label: 'レイヤー詳細パネルを開閉',
-    defaultBinding: {code: 'KeyL', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'KeyL', key: 'L', mod: false, shift: false, alt: false},
   },
   {
     id: 'zoomIn',
     category: 'キャンバス操作',
     label: 'キャンバスを拡大',
-    defaultBinding: {code: 'Equal', mod: false, shift: false, alt: false},
+    defaultBinding: {code: '', key: '+', mod: false, shift: false, alt: false},
   },
   {
     id: 'zoomOut',
     category: 'キャンバス操作',
     label: 'キャンバスを縮小',
-    defaultBinding: {code: 'Minus', mod: false, shift: false, alt: false},
+    defaultBinding: {code: '', key: '-', mod: false, shift: false, alt: false},
   },
   {
     id: 'rotateLeft',
     category: 'キャンバス操作',
     label: '左に15°回転',
-    defaultBinding: {code: 'Comma', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'Comma', key: ',', mod: false, shift: false, alt: false},
   },
   {
     id: 'rotateRight',
     category: 'キャンバス操作',
     label: '右に15°回転',
-    defaultBinding: {code: 'Period', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'Period', key: '.', mod: false, shift: false, alt: false},
   },
   {
     id: 'resetRotation',
     category: 'キャンバス操作',
     label: '回転を0°に戻す',
-    defaultBinding: {code: 'KeyR', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'KeyR', key: 'R', mod: false, shift: false, alt: false},
   },
   {
     id: 'resetView',
     category: 'キャンバス操作',
     label: '表示をリセット（原点・100%・0°）',
-    defaultBinding: {code: 'Digit0', mod: false, shift: false, alt: false},
+    defaultBinding: {code: 'Digit0', key: '0', mod: false, shift: false, alt: false},
   },
   {
     id: 'undo',
     category: '編集・保存',
     label: '元に戻す',
-    defaultBinding: {code: 'KeyZ', mod: true, shift: false, alt: false},
+    defaultBinding: {code: 'KeyZ', key: 'Z', mod: true, shift: false, alt: false},
   },
   {
     id: 'redo',
     category: '編集・保存',
     label: 'やり直す',
-    defaultBinding: {code: 'KeyZ', mod: true, shift: true, alt: false},
+    defaultBinding: {code: 'KeyZ', key: 'Z', mod: true, shift: true, alt: false},
   },
   {
     id: 'exportImage',
     category: '編集・保存',
     label: '画像保存モーダルを開く',
-    defaultBinding: {code: 'KeyS', mod: true, shift: false, alt: false},
+    defaultBinding: {code: 'KeyS', key: 'S', mod: true, shift: false, alt: false},
   },
   {
     id: 'toggleShortcuts',
     category: '編集・保存',
     label: 'ショートカット一覧を表示',
-    defaultBinding: {code: 'Slash', mod: false, shift: true, alt: false},
+    defaultBinding: {code: '', key: '?', mod: false, shift: false, alt: false},
   },
 ];
+
+// Legacy v1 US-code defaults that should silently migrate to layout-independent symbol defaults
+const LEGACY_SYMBOL_DEFAULTS: Partial<
+  Record<ShortcutActionId, {code: string; shift: boolean}>
+> = {
+  brushSmaller: {code: 'BracketLeft', shift: false},
+  brushLarger: {code: 'BracketRight', shift: false},
+  zoomIn: {code: 'Equal', shift: false},
+  zoomOut: {code: 'Minus', shift: false},
+  toggleShortcuts: {code: 'Slash', shift: true},
+};
 
 export function createDefaultShortcuts(): ShortcutMap {
   const map = {} as ShortcutMap;
@@ -242,18 +364,33 @@ export function loadShortcuts(): ShortcutMap {
     const parsed = JSON.parse(raw) as Partial<ShortcutMap>;
     for (const def of SHORTCUT_DEFINITIONS) {
       const candidate = parsed[def.id];
+      if (!candidate || typeof candidate !== 'object') continue;
+
+      const hasCode = typeof candidate.code === 'string' && candidate.code.length > 0;
+      const hasKey = typeof candidate.key === 'string' && candidate.key.length > 0;
+      if (!hasCode && !hasKey) continue;
+
+      // Migrate untouched legacy US physical symbol defaults cleanly to layout-independent defaults
+      const legacy = LEGACY_SYMBOL_DEFAULTS[def.id];
       if (
-        candidate &&
-        typeof candidate.code === 'string' &&
-        candidate.code.length > 0
+        legacy &&
+        !hasKey &&
+        candidate.code === legacy.code &&
+        !candidate.mod &&
+        !candidate.alt &&
+        Boolean(candidate.shift) === legacy.shift
       ) {
-        defaults[def.id] = {
-          code: candidate.code,
-          mod: Boolean(candidate.mod),
-          shift: Boolean(candidate.shift),
-          alt: Boolean(candidate.alt),
-        };
+        defaults[def.id] = {...def.defaultBinding};
+        continue;
       }
+
+      defaults[def.id] = {
+        code: typeof candidate.code === 'string' ? candidate.code : '',
+        key: hasKey ? candidate.key : undefined,
+        mod: Boolean(candidate.mod),
+        shift: Boolean(candidate.shift),
+        alt: Boolean(candidate.alt),
+      };
     }
   } catch {
     // Fallback to defaults if storage is unavailable or corrupted
@@ -271,37 +408,64 @@ export function saveShortcuts(map: ShortcutMap): void {
 }
 
 export function bindingsEqual(a: KeyBinding, b: KeyBinding): boolean {
-  return (
-    a.code === b.code &&
-    a.mod === b.mod &&
-    a.shift === b.shift &&
-    a.alt === b.alt
-  );
+  if (a.code === 'Alt' || b.code === 'Alt') {
+    return a.code === b.code;
+  }
+
+  // If both bindings carry a physical code, compare physical binding directly
+  if (a.code && b.code) {
+    if (
+      a.code === b.code &&
+      a.mod === b.mod &&
+      a.shift === b.shift &&
+      a.alt === b.alt
+    ) {
+      return true;
+    }
+  }
+
+  // Also compare logical printed key so layout-independent defaults conflict cleanly with recorded symbol keys
+  if (a.key && b.key && a.mod === b.mod && a.alt === b.alt) {
+    const ka = normalizeLogicalKey(a.key);
+    const kb = normalizeLogicalKey(b.key);
+    if (ka === kb) {
+      if (!a.code || !b.code || INHERENT_SHIFT_SYMBOLS.has(ka)) {
+        return true;
+      }
+      return a.shift === b.shift;
+    }
+  }
+
+  return false;
 }
+
+export type CaptureKeyResult =
+  | {status: 'captured'; binding: KeyBinding}
+  | {status: 'ime_symbol_pending'}
+  | {status: 'ignore'};
 
 /**
  * Converts a KeyboardEvent into a normalized KeyBinding for recording custom shortcuts.
- * Supports standalone Alt/Option key (ideal for clickless instant eyedropper).
- * Returns null for unsupported standalone modifiers (Control/Meta/Shift/Escape).
+ * Preserves the exact printed character from the user's keyboard (JIS / US / ISO)
+ * while keeping physical code for IME-resilient letter/digit matching.
  */
-export function eventToKeyBinding(e: KeyboardEvent): KeyBinding | null {
+export function captureKeyBinding(e: KeyboardEvent): CaptureKeyResult {
   if (e.code === 'Escape' || e.code === 'Space' || e.code === 'Tab') {
-    return null;
+    return {status: 'ignore'};
   }
 
   // Allow standalone Alt / Option key as a direct shortcut
-  if (
-    e.code === 'AltLeft' ||
-    e.code === 'AltRight' ||
-    e.key === 'Alt'
-  ) {
+  if (e.code === 'AltLeft' || e.code === 'AltRight' || e.key === 'Alt') {
     if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
-      return {code: 'Alt', mod: false, shift: false, alt: false};
+      return {
+        status: 'captured',
+        binding: {code: 'Alt', mod: false, shift: false, alt: false},
+      };
     }
-    return null;
+    return {status: 'ignore'};
   }
 
-  // Ignore other pure modifier presses while waiting for the actual key
+  // Ignore pure modifier / IME toggle keys while waiting for the actual key
   if (
     e.code === 'ControlLeft' ||
     e.code === 'ControlRight' ||
@@ -310,22 +474,83 @@ export function eventToKeyBinding(e: KeyboardEvent): KeyBinding | null {
     e.code === 'ShiftLeft' ||
     e.code === 'ShiftRight' ||
     e.code === 'CapsLock' ||
+    e.code === 'Lang1' ||
+    e.code === 'Lang2' ||
+    e.code === 'KanaMode' ||
+    e.code === 'Convert' ||
+    e.code === 'NonConvert' ||
     !e.code
   ) {
-    return null;
+    return {status: 'ignore'};
   }
 
+  const mod = e.ctrlKey || e.metaKey;
+  const shift = e.shiftKey;
+  const alt = e.altKey;
+
+  // 1) Letters (KeyA..KeyZ) and Digits (Digit0..Digit9): derive clean ASCII label from code
+  //    so Japanese IME or macOS Option-glyphs never corrupt the recorded letter/digit
+  if (e.code.startsWith('Key') && e.code.length === 4) {
+    return {
+      status: 'captured',
+      binding: {code: e.code, key: e.code.slice(3), mod, shift, alt},
+    };
+  }
+  if (e.code.startsWith('Digit') && e.code.length === 6) {
+    return {
+      status: 'captured',
+      binding: {code: e.code, key: e.code.slice(5), mod, shift, alt},
+    };
+  }
+
+  // 2) Named special / function / numpad keys
+  if (
+    e.code.startsWith('Numpad') ||
+    e.code.startsWith('Arrow') ||
+    /^F([1-9]|1[0-2])$/.test(e.code) ||
+    e.code === 'Backspace' ||
+    e.code === 'Delete' ||
+    e.code === 'Enter' ||
+    e.code === 'Home' ||
+    e.code === 'End' ||
+    e.code === 'PageUp' ||
+    e.code === 'PageDown'
+  ) {
+    return {
+      status: 'captured',
+      binding: {code: e.code, mod, shift, alt},
+    };
+  }
+
+  // 3) Symbol / punctuation keys (JIS / US / ISO): capture the EXACT printed character!
+  const logical = !alt ? resolveEventLogicalKey(e) : null;
+
+  // If Windows IME sent e.key === 'Process' and layout map couldn't resolve this symbol
+  if (!logical && (e.key === 'Process' || e.key === 'Unidentified')) {
+    return {status: 'ime_symbol_pending'};
+  }
+
+  // Special case: JIS IntlYen often reports e.key === '\\' or '¥'
+  const printedKey =
+    e.code === 'IntlYen' && (!logical || logical === '\\')
+      ? '¥'
+      : logical ?? undefined;
+
   return {
-    code: e.code,
-    mod: e.ctrlKey || e.metaKey,
-    shift: e.shiftKey,
-    alt: e.altKey,
+    status: 'captured',
+    binding: {
+      code: e.code,
+      key: printedKey,
+      mod,
+      shift,
+      alt,
+    },
   };
 }
 
 /**
  * Matches a KeyboardEvent against a stored KeyBinding.
- * Uses physical KeyboardEvent.code so shortcuts work reliably even when Japanese IME is active.
+ * Supports both JIS and US keyboard layouts seamlessly (including Japanese IME full-width symbols).
  */
 export function matchesKeyBinding(
   e: KeyboardEvent,
@@ -341,50 +566,61 @@ export function matchesKeyBinding(
     );
   }
 
-  // Support NumpadAdd / '+' naturally when bound to Equal
-  if (
-    binding.code === 'Equal' &&
-    !binding.mod &&
-    !binding.alt &&
-    !isMod &&
-    !e.altKey
-  ) {
-    if (e.code === 'Equal' || e.code === 'NumpadAdd' || e.key === '+') {
-      return true;
+  const logicalKey = resolveEventLogicalKey(e);
+
+  // 1) Layout-independent logical symbol binding (e.g. default '[', ']', '+', '-', '?')
+  if (!binding.code && binding.key) {
+    if (isMod !== binding.mod || e.altKey !== binding.alt) {
+      return false;
     }
+
+    const target = normalizeLogicalKey(binding.key);
+
+    if (target === '+') {
+      return (
+        logicalKey === '+' ||
+        e.code === 'NumpadAdd' ||
+        (logicalKey === '=' && e.code === 'Equal' && !e.shiftKey)
+      );
+    }
+
+    if (target === '-') {
+      return logicalKey === '-' || e.code === 'NumpadSubtract';
+    }
+
+    return logicalKey === target;
   }
 
-  // Support NumpadSubtract when bound to Minus
+  // 2) Exact physical code match (letters, digits, special keys, custom shortcuts)
   if (
-    binding.code === 'Minus' &&
-    !binding.mod &&
-    !binding.alt &&
-    !isMod &&
-    !e.altKey
-  ) {
-    if (e.code === 'Minus' || e.code === 'NumpadSubtract') {
-      return true;
-    }
-  }
-
-  // Support '?' directly regardless of keyboard layout
-  if (
-    binding.code === 'Slash' &&
-    binding.shift &&
-    !binding.mod &&
-    !binding.alt
-  ) {
-    if (e.key === '?' && !isMod && !e.altKey) {
-      return true;
-    }
-  }
-
-  return (
+    binding.code &&
     e.code === binding.code &&
     isMod === binding.mod &&
     e.shiftKey === binding.shift &&
     e.altKey === binding.alt
-  );
+  ) {
+    return true;
+  }
+
+  // 3) Logical key fallback for user-recorded symbol keys (e.g. IME full-width '「' matching '[')
+  if (
+    binding.key &&
+    !binding.code.startsWith('Key') &&
+    !binding.code.startsWith('Digit') &&
+    !binding.alt &&
+    isMod === binding.mod &&
+    e.altKey === binding.alt
+  ) {
+    const target = normalizeLogicalKey(binding.key);
+    if (logicalKey === target) {
+      if (INHERENT_SHIFT_SYMBOLS.has(target)) {
+        return true;
+      }
+      return e.shiftKey === binding.shift;
+    }
+  }
+
+  return false;
 }
 
 const CODE_DISPLAY_MAP: Record<string, string> = {
@@ -394,11 +630,19 @@ const CODE_DISPLAY_MAP: Record<string, string> = {
   Period: '.',
   Slash: '/',
   Backslash: '\\',
+  IntlYen: '¥',
+  IntlRo: '\\',
+  IntlBackslash: '\\',
   Minus: '-',
-  Equal: '+',
+  Equal: '=',
   Semicolon: ';',
   Quote: "'",
   Backquote: '`',
+  NumpadAdd: 'Num +',
+  NumpadSubtract: 'Num -',
+  NumpadMultiply: 'Num *',
+  NumpadDivide: 'Num /',
+  NumpadDecimal: 'Num .',
   ArrowUp: '↑',
   ArrowDown: '↓',
   ArrowLeft: '←',
@@ -413,30 +657,31 @@ export function formatKeyBinding(binding: KeyBinding, isMac: boolean): string {
     return isMac ? 'Option (⌥)' : 'Alt';
   }
 
-  if (
-    binding.code === 'Slash' &&
-    binding.shift &&
-    !binding.mod &&
-    !binding.alt
-  ) {
-    return '?';
-  }
-
-  let keyLabel = binding.code;
-  if (binding.code.startsWith('Key')) {
+  let keyLabel = '';
+  if (binding.key && binding.key.length > 0) {
+    keyLabel = binding.key;
+  } else if (binding.code.startsWith('Key')) {
     keyLabel = binding.code.slice(3);
   } else if (binding.code.startsWith('Digit')) {
     keyLabel = binding.code.slice(5);
-  } else if (binding.code.startsWith('Numpad')) {
-    keyLabel = `Num ${binding.code.slice(6)}`;
   } else if (CODE_DISPLAY_MAP[binding.code]) {
     keyLabel = CODE_DISPLAY_MAP[binding.code];
+  } else if (binding.code.startsWith('Numpad')) {
+    keyLabel = `Num ${binding.code.slice(6)}`;
+  } else {
+    keyLabel = binding.code;
   }
+
+  const hideRedundantShift =
+    Boolean(binding.key) &&
+    !binding.code.startsWith('Key') &&
+    !binding.code.startsWith('Digit') &&
+    INHERENT_SHIFT_SYMBOLS.has(keyLabel);
 
   const parts: string[] = [];
   if (binding.mod) parts.push(isMac ? '⌘' : 'Ctrl');
   if (binding.alt) parts.push(isMac ? '⌥' : 'Alt');
-  if (binding.shift) parts.push(isMac ? '⇧' : 'Shift');
+  if (binding.shift && !hideRedundantShift) parts.push(isMac ? '⇧' : 'Shift');
   parts.push(keyLabel);
 
   return isMac ? parts.join(' ') : parts.join('+');

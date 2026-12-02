@@ -211,6 +211,11 @@ export default function App() {
     message: string;
     swatch?: string;
   } | null>(null);
+  const [brushSizeHud, setBrushSizeHud] = useState<{
+    size: number;
+    color: string;
+    isEraser: boolean;
+  } | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
 
   // Live refs for 60fps pointer/RAF loops without stale closures
@@ -260,6 +265,21 @@ export default function App() {
       setToastState(null);
     }, 2400);
   }, []);
+
+  // Brief non-blocking brush size HUD indicator for keyboard shortcuts
+  const brushSizeHudTimerRef = useRef<number | null>(null);
+  const showBrushSizeHud = useCallback(
+    (size: number, color: string, isEraser: boolean) => {
+      setBrushSizeHud({size, color, isEraser});
+      if (brushSizeHudTimerRef.current !== null) {
+        window.clearTimeout(brushSizeHudTimerRef.current);
+      }
+      brushSizeHudTimerRef.current = window.setTimeout(() => {
+        setBrushSizeHud(null);
+      }, 950);
+    },
+    []
+  );
 
   // React to dynamic touch/coarse-pointer environment changes
   useEffect(() => {
@@ -768,6 +788,47 @@ export default function App() {
     []
   );
 
+  const handleStepBrushSize = useCallback(
+    (direction: -1 | 1) => {
+      const currentTool = activeToolRef.current;
+      const targetTool: ToolType =
+        currentTool === 'hand' ||
+        currentTool === 'fill' ||
+        currentTool === 'eyedropper'
+          ? lastColorToolRef.current
+          : currentTool;
+
+      setBrushSettings((prev) => {
+        const step =
+          direction > 0
+            ? prev.size < 10
+              ? 1
+              : prev.size < 24
+                ? 2
+                : prev.size < 60
+                  ? 4
+                  : 6
+            : prev.size <= 10
+              ? 1
+              : prev.size <= 24
+                ? 2
+                : prev.size <= 60
+                  ? 4
+                  : 6;
+        const nextSize = clamp(prev.size + direction * step, 1, 120);
+        const next = {...prev, size: nextSize};
+        brushSettingsRef.current = next;
+        toolMemoryRef.current[targetTool] = {
+          size: nextSize,
+          opacity: toolMemoryRef.current[targetTool]?.opacity ?? next.opacity,
+        };
+        showBrushSizeHud(nextSize, next.color, targetTool === 'eraser');
+        return next;
+      });
+    },
+    [showBrushSizeHud]
+  );
+
   // Fill entire current visible viewport on active layer
   const handleFillWholeViewport = useCallback(() => {
     const board = activeBoardRef.current;
@@ -857,9 +918,8 @@ export default function App() {
   // Customizable Keyboard Shortcuts & Clickless Instant Eyedropper
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Never intercept while editing shortcuts, typing in inputs, or during IME composition
+      // Never intercept while editing shortcuts or typing inside form inputs
       if (showShortcutModalRef.current) return;
-      if (e.isComposing || e.keyCode === 229) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -917,16 +977,12 @@ export default function App() {
       // 3) Brush sizing (allow smooth repeat while holding key)
       if (matchesKeyBinding(e, map.brushSmaller)) {
         e.preventDefault();
-        handleUpdateBrushSettings({
-          size: clamp(brushSettingsRef.current.size - 3, 1, 120),
-        });
+        handleStepBrushSize(-1);
         return;
       }
       if (matchesKeyBinding(e, map.brushLarger)) {
         e.preventDefault();
-        handleUpdateBrushSettings({
-          size: clamp(brushSettingsRef.current.size + 3, 1, 120),
-        });
+        handleStepBrushSize(1);
         return;
       }
 
@@ -1057,8 +1113,8 @@ export default function App() {
     handleResetView,
     handleRotateStep,
     handleSelectTool,
+    handleStepBrushSize,
     handleUndo,
-    handleUpdateBrushSettings,
     handleZoomStep,
     performInstantEyedropperAtCursor,
   ]);
@@ -1823,6 +1879,31 @@ export default function App() {
           onClose={() => setShowExportModal(false)}
           onExportComplete={showToast}
         />
+      )}
+
+      {/* Transient Brush Size HUD (Keyboard Shortcut Feedback) */}
+      {brushSizeHud && !toastState && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed ${
+            dockPosition === 'top' && !isDockCollapsed ? 'top-[74px]' : 'top-4'
+          } left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 rounded-xl bg-zinc-900/92 text-white px-3.5 py-2 text-xs font-medium shadow-lg pointer-events-none`}
+        >
+          <span
+            className="inline-block rounded-full border border-white/70 shrink-0"
+            style={{
+              width: `${Math.min(24, Math.max(4, brushSizeHud.size * 0.42))}px`,
+              height: `${Math.min(24, Math.max(4, brushSizeHud.size * 0.42))}px`,
+              backgroundColor: brushSizeHud.isEraser
+                ? '#f4f4f5'
+                : brushSizeHud.color,
+            }}
+          />
+          <span className="font-mono tabular-nums tracking-tight">
+            {brushSizeHud.size}px
+          </span>
+        </div>
       )}
 
       {/* Transient Feedback Toast */}
