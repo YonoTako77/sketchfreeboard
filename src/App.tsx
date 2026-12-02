@@ -1,0 +1,1862 @@
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {
+  BoardRecord,
+  BrushSettings,
+  CameraState,
+  CreativeToolType,
+  CropRectScreen,
+  DEFAULT_TOOL_OPACITIES,
+  DEFAULT_TOOL_SIZES,
+  DockPopover,
+  DockPosition,
+  ExportScope,
+  LayerConfig,
+  LayerId,
+  ToolType,
+  createDefaultCamera,
+  createNewBoard,
+} from './types/board';
+import {
+  deleteBoard,
+  duplicateBoard,
+  listBoards,
+  saveBoard,
+} from './storage/boardDb';
+import {InfiniteCanvasEngine} from './engine/InfiniteCanvasEngine';
+import {
+  MAX_ZOOM,
+  MIN_ZOOM,
+  Point2D,
+  clamp,
+  degToRad,
+  getScreenRectWorldCorners,
+  normalizeAngleRad,
+  screenToWorld,
+} from './engine/cameraMath';
+import {BoardLibraryDrawer} from './components/BoardLibraryDrawer';
+import {CropSelectionOverlay} from './components/CropSelectionOverlay';
+import {ExportModal} from './components/ExportModal';
+import {OfflineIndicator} from './components/PWAInstallButton';
+import {ShortcutSettingsModal} from './components/ShortcutSettingsModal';
+import {UnifiedEdgeDock} from './components/UnifiedEdgeDock';
+import {
+  KeyBinding,
+  ShortcutActionId,
+  ShortcutMap,
+  createDefaultShortcuts,
+  detectIsMac,
+  findConflictingAction,
+  formatKeyBinding,
+  loadShortcuts,
+  matchesKeyBinding,
+  saveShortcuts,
+} from './shortcuts/shortcutRegistry';
+
+const DOCK_POS_STORAGE_KEY = 'shiroboard-dock-pos-v1';
+const STYLUS_ONLY_STORAGE_KEY = 'shiroboard-stylus-only-v1';
+
+function detectTouchDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const coarsePointer =
+    typeof window.matchMedia === 'function' &&
+    (window.matchMedia('(any-pointer: coarse)').matches ||
+      window.matchMedia('(pointer: coarse)').matches);
+  const hasTouchPoints =
+    typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0;
+  return coarsePointer || hasTouchPoints;
+}
+
+function hasSavedStylusPreference(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const saved = window.localStorage.getItem(STYLUS_ONLY_STORAGE_KEY);
+    return saved === 'true' || saved === 'false';
+  } catch {
+    return false;
+  }
+}
+
+function loadInitialStylusOnlyMode(touchCapable: boolean): boolean {
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem(STYLUS_ONLY_STORAGE_KEY);
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return touchCapable;
+}
+
+function loadInitialDockPosition(): DockPosition {
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem(DOCK_POS_STORAGE_KEY);
+      if (
+        saved === 'top' ||
+        saved === 'bottom' ||
+        saved === 'left' ||
+        saved === 'right'
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return window.innerWidth >= 768 ? 'left' : 'top';
+  }
+  return 'left';
+}
+
+interface TrackedPointer {
+  id: number;
+  x: number;
+  y: number;
+  pressure: number;
+  pointerType: string;
+}
+
+interface FillOverlayState {
+  mode: 'rect' | 'lasso';
+  points: Point2D[]; // Screen coordinates while dragging
+}
+
+export default function App() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const engineRef = useRef<InfiniteCanvasEngine | null>(null);
+
+  // Viewport size
+  const [viewport, setViewport] = useState(() => ({
+    vw: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    vh: typeof window !== 'undefined' ? window.innerHeight : 800,
+  }));
+
+  // Multi-board state
+  const [boards, setBoards] = useState<BoardRecord[]>([]);
+  const [activeBoard, setActiveBoard] = useState<BoardRecord | null>(null);
+  const [activeLayerId, setActiveLayerId] = useState<LayerId>('layer-1');
+  const [camera, setCamera] = useState<CameraState>(createDefaultCamera);
+
+  // Tool & Brush state (remember per-tool size/opacity naturally)
+  const [activeTool, setActiveTool] = useState<ToolType>('pen');
+  const [lastCreativeTool, setLastCreativeTool] =
+    useState<CreativeToolType>('pen');
+  const lastColorToolRef = useRef<CreativeToolType>('pen');
+  const toolMemoryRef = useRef<
+    Record<ToolType, {size: number; opacity: number}>
+  >({
+    pen: {size: DEFAULT_TOOL_SIZES.pen, opacity: DEFAULT_TOOL_OPACITIES.pen},
+    watercolor: {
+      size: DEFAULT_TOOL_SIZES.watercolor,
+      opacity: DEFAULT_TOOL_OPACITIES.watercolor,
+    },
+    oil: {size: DEFAULT_TOOL_SIZES.oil, opacity: DEFAULT_TOOL_OPACITIES.oil},
+    spray: {
+      size: DEFAULT_TOOL_SIZES.spray,
+      opacity: DEFAULT_TOOL_OPACITIES.spray,
+    },
+    fill: {size: DEFAULT_TOOL_SIZES.fill, opacity: DEFAULT_TOOL_OPACITIES.fill},
+    eyedropper: {
+      size: DEFAULT_TOOL_SIZES.eyedropper,
+      opacity: DEFAULT_TOOL_OPACITIES.eyedropper,
+    },
+    eraser: {
+      size: DEFAULT_TOOL_SIZES.eraser,
+      opacity: DEFAULT_TOOL_OPACITIES.eraser,
+    },
+    hand: {size: DEFAULT_TOOL_SIZES.hand, opacity: DEFAULT_TOOL_OPACITIES.hand},
+  });
+
+  const [brushSettings, setBrushSettings] = useState<BrushSettings>({
+    color: '#111827',
+    size: DEFAULT_TOOL_SIZES.pen,
+    opacity: DEFAULT_TOOL_OPACITIES.pen,
+    penVariant: 'pencil',
+    oilMix: 0.58,
+    oilLoad: 0.72,
+    fillMode: 'bucket',
+    fillTolerance: 28,
+    eyedropperSource: 'all',
+    pressureEnabled: true,
+  });
+
+  // History flags
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+
+  // Unified single-edge dock & modal states
+  const [isTouchDevice, setIsTouchDevice] = useState<boolean>(detectTouchDevice);
+  const [stylusOnlyMode, setStylusOnlyMode] = useState<boolean>(() =>
+    loadInitialStylusOnlyMode(detectTouchDevice())
+  );
+  const [dockPosition, setDockPosition] = useState<DockPosition>(
+    loadInitialDockPosition
+  );
+  const [isDockCollapsed, setIsDockCollapsed] = useState(false);
+  const [activePopover, setActivePopover] = useState<DockPopover>(null);
+  const [isActivelyDrawing, setIsActivelyDrawing] = useState(false);
+  const [showBoardDrawer, setShowBoardDrawer] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [showShortcutModal, setShowShortcutModal] = useState(false);
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(() =>
+    loadShortcuts()
+  );
+  const isMac = useMemo(() => detectIsMac(), []);
+  const [exportScope, setExportScope] = useState<ExportScope>('viewport');
+  const [isSelectingCrop, setIsSelectingCrop] = useState(false);
+  const [cropRect, setCropRect] = useState<CropRectScreen | null>(null);
+  const [fillOverlay, setFillOverlay] = useState<FillOverlayState | null>(null);
+  const [toastState, setToastState] = useState<{
+    message: string;
+    swatch?: string;
+  } | null>(null);
+  const [spacePressed, setSpacePressed] = useState(false);
+
+  // Live refs for 60fps pointer/RAF loops without stale closures
+  const cameraRef = useRef(camera);
+  cameraRef.current = camera;
+  const activeBoardRef = useRef(activeBoard);
+  activeBoardRef.current = activeBoard;
+  const activeLayerIdRef = useRef(activeLayerId);
+  activeLayerIdRef.current = activeLayerId;
+  const activeToolRef = useRef(activeTool);
+  activeToolRef.current = activeTool;
+  const brushSettingsRef = useRef(brushSettings);
+  brushSettingsRef.current = brushSettings;
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const spacePressedRef = useRef(spacePressed);
+  spacePressedRef.current = spacePressed;
+  const shortcutsRef = useRef(shortcuts);
+  shortcutsRef.current = shortcuts;
+  const showShortcutModalRef = useRef(showShortcutModal);
+  showShortcutModalRef.current = showShortcutModal;
+  const isTouchDeviceRef = useRef(isTouchDevice);
+  isTouchDeviceRef.current = isTouchDevice;
+  const stylusOnlyModeRef = useRef(stylusOnlyMode);
+  stylusOnlyModeRef.current = stylusOnlyMode;
+  const lastStylusHintAtRef = useRef<number>(0);
+  const lastCursorRef = useRef<{
+    x: number;
+    y: number;
+    insideCanvas: boolean;
+  }>({x: 0, y: 0, insideCanvas: false});
+
+  // Render scheduling via RAF
+  const needsRenderRef = useRef(true);
+  const requestRender = useCallback(() => {
+    needsRenderRef.current = true;
+  }, []);
+
+  // Toast helper
+  const toastTimerRef = useRef<number | null>(null);
+  const showToast = useCallback((message: string, swatch?: string) => {
+    setToastState({message, swatch});
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastState(null);
+    }, 2400);
+  }, []);
+
+  // React to dynamic touch/coarse-pointer environment changes
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia('(any-pointer: coarse)');
+    const onChange = () => {
+      if (mq.matches || navigator.maxTouchPoints > 0) {
+        setIsTouchDevice(true);
+        if (!hasSavedStylusPreference()) {
+          setStylusOnlyMode(true);
+        }
+      }
+    };
+    mq.addEventListener?.('change', onChange);
+    return () => {
+      mq.removeEventListener?.('change', onChange);
+    };
+  }, []);
+
+  const handleToggleStylusOnly = useCallback(() => {
+    setStylusOnlyMode((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(STYLUS_ONLY_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      showToast(
+        next
+          ? 'ペン専用 ON（1本指を無視・2本指操作は有効）'
+          : 'ペン専用 OFF（指・ペン両方で描画可能）'
+      );
+      return next;
+    });
+  }, [showToast]);
+
+  // Persist board metadata & thumbnail (debounced)
+  const boardSaveTimerRef = useRef<number | null>(null);
+  const persistBoardMetadata = useCallback(
+    (board: BoardRecord, updateThumb = false) => {
+      const engine = engineRef.current;
+      let nextBoard = {...board, updatedAt: Date.now()};
+      if (updateThumb && engine) {
+        nextBoard = {
+          ...nextBoard,
+          thumbnailDataUrl: engine.generateThumbnail(
+            viewportRef.current.vw,
+            viewportRef.current.vh,
+            nextBoard.camera,
+            nextBoard.layers,
+            nextBoard.backgroundColor
+          ),
+        };
+      }
+      setBoards((prev) => {
+        const exists = prev.some((b) => b.id === nextBoard.id);
+        const list = exists
+          ? prev.map((b) => (b.id === nextBoard.id ? nextBoard : b))
+          : [nextBoard, ...prev];
+        return [...list].sort((a, b) => b.updatedAt - a.updatedAt);
+      });
+      void saveBoard(nextBoard);
+    },
+    []
+  );
+
+  const scheduleBoardSave = useCallback(
+    (board: BoardRecord, updateThumb = false) => {
+      if (boardSaveTimerRef.current !== null) {
+        window.clearTimeout(boardSaveTimerRef.current);
+      }
+      boardSaveTimerRef.current = window.setTimeout(() => {
+        boardSaveTimerRef.current = null;
+        const latest = activeBoardRef.current;
+        if (latest && latest.id === board.id) {
+          persistBoardMetadata(
+            {...latest, camera: cameraRef.current},
+            updateThumb
+          );
+        }
+      }, 650);
+    },
+    [persistBoardMetadata]
+  );
+
+  // Initialize Engine once
+  if (!engineRef.current) {
+    engineRef.current = new InfiniteCanvasEngine({
+      onHistoryChange: () => {
+        const eng = engineRef.current;
+        if (!eng) return;
+        setCanUndo(eng.canUndo());
+        setCanRedo(eng.canRedo());
+      },
+      onDirtyChange: () => {
+        const current = activeBoardRef.current;
+        if (current) {
+          persistBoardMetadata(
+            {...current, camera: cameraRef.current},
+            true
+          );
+        }
+      },
+    });
+  }
+
+  // Initial load from IndexedDB
+  useEffect(() => {
+    let mounted = true;
+    void (async () => {
+      let savedBoards = await listBoards();
+      if (savedBoards.length === 0) {
+        const first = createNewBoard('ボード 1');
+        await saveBoard(first);
+        savedBoards = [first];
+      }
+      if (!mounted) return;
+      const target = savedBoards[0];
+      setBoards(savedBoards);
+      setActiveBoard(target);
+      setCamera(target.camera);
+      setActiveLayerId('layer-1');
+      await engineRef.current?.loadBoard(target.id);
+      if (mounted) {
+        requestRender();
+      }
+    })();
+
+    return () => {
+      mounted = false;
+    };
+  }, [requestRender]);
+
+  // Viewport resize listener
+  useEffect(() => {
+    const handleResize = () => {
+      setViewport({vw: window.innerWidth, vh: window.innerHeight});
+      requestRender();
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [requestRender]);
+
+  // Flush dirty tiles when tab hides or page closes
+  useEffect(() => {
+    const flushAll = () => {
+      void engineRef.current?.flushDirtyTiles();
+      const b = activeBoardRef.current;
+      if (b) {
+        persistBoardMetadata({...b, camera: cameraRef.current}, true);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushAll();
+    };
+    window.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', flushAll);
+    return () => {
+      window.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', flushAll);
+    };
+  }, [persistBoardMetadata]);
+
+  // Main 60fps RAF render loop (only paints when dirty)
+  useEffect(() => {
+    let rafId = 0;
+    const loop = () => {
+      if (needsRenderRef.current) {
+        const canvas = canvasRef.current;
+        const engine = engineRef.current;
+        const board = activeBoardRef.current;
+        if (canvas && engine && board) {
+          engine.renderToViewport(
+            canvas,
+            viewportRef.current.vw,
+            viewportRef.current.vh,
+            cameraRef.current,
+            board.layers,
+            board.backgroundColor
+          );
+          needsRenderRef.current = false;
+        }
+      }
+      rafId = window.requestAnimationFrame(loop);
+    };
+    rafId = window.requestAnimationFrame(loop);
+    return () => window.cancelAnimationFrame(rafId);
+  }, []);
+
+  // Trigger render whenever camera, layers, or board background color changes
+  useEffect(() => {
+    requestRender();
+  }, [
+    camera,
+    activeBoard?.layers,
+    activeBoard?.backgroundColor,
+    viewport,
+    requestRender,
+  ]);
+
+  // Board Switching & Management
+  const handleSelectBoard = useCallback(
+    async (boardId: string) => {
+      if (activeBoardRef.current?.id === boardId) return;
+      const engine = engineRef.current;
+      if (engine && activeBoardRef.current) {
+        await engine.flushDirtyTiles();
+        persistBoardMetadata(
+          {...activeBoardRef.current, camera: cameraRef.current},
+          true
+        );
+      }
+
+      const target = boards.find((b) => b.id === boardId);
+      if (!target) return;
+      setActiveBoard(target);
+      setCamera(target.camera);
+      setActiveLayerId('layer-1');
+      await engine?.loadBoard(target.id);
+      requestRender();
+    },
+    [boards, persistBoardMetadata, requestRender]
+  );
+
+  const handleCreateBoard = useCallback(async () => {
+    const engine = engineRef.current;
+    if (engine && activeBoardRef.current) {
+      await engine.flushDirtyTiles();
+      persistBoardMetadata(
+        {...activeBoardRef.current, camera: cameraRef.current},
+        true
+      );
+    }
+
+    const nextNum = boards.length + 1;
+    const fresh = createNewBoard(`ボード ${nextNum}`);
+    await saveBoard(fresh);
+    setBoards((prev) => [fresh, ...prev]);
+    setActiveBoard(fresh);
+    setCamera(fresh.camera);
+    setActiveLayerId('layer-1');
+    await engine?.loadBoard(fresh.id);
+    requestRender();
+    showToast(`${fresh.title} を作成しました`);
+  }, [boards.length, persistBoardMetadata, requestRender, showToast]);
+
+  const handleRenameBoard = useCallback(
+    (boardId: string, title: string) => {
+      const target = boards.find((b) => b.id === boardId);
+      if (!target) return;
+      const updated = {...target, title, updatedAt: Date.now()};
+      if (activeBoardRef.current?.id === boardId) {
+        setActiveBoard(updated);
+      }
+      persistBoardMetadata(updated, false);
+    },
+    [boards, persistBoardMetadata]
+  );
+
+  const handleDuplicateBoard = useCallback(
+    async (boardId: string) => {
+      const source = boards.find((b) => b.id === boardId);
+      if (!source) return;
+      if (activeBoardRef.current?.id === boardId) {
+        await engineRef.current?.flushDirtyTiles();
+      }
+      const cloned = await duplicateBoard(source, `${source.title} のコピー`);
+      setBoards((prev) => [cloned, ...prev]);
+      showToast('ボードを複製しました');
+    },
+    [boards, showToast]
+  );
+
+  const handleDeleteBoard = useCallback(
+    async (boardId: string) => {
+      await deleteBoard(boardId);
+      const remaining = boards.filter((b) => b.id !== boardId);
+      if (remaining.length === 0) {
+        const fresh = createNewBoard('ボード 1');
+        await saveBoard(fresh);
+        setBoards([fresh]);
+        setActiveBoard(fresh);
+        setCamera(fresh.camera);
+        setActiveLayerId('layer-1');
+        await engineRef.current?.loadBoard(fresh.id);
+        requestRender();
+      } else {
+        setBoards(remaining);
+        if (activeBoardRef.current?.id === boardId) {
+          const next = remaining[0];
+          setActiveBoard(next);
+          setCamera(next.camera);
+          setActiveLayerId('layer-1');
+          await engineRef.current?.loadBoard(next.id);
+          requestRender();
+        }
+      }
+      showToast('ボードを削除しました');
+    },
+    [boards, requestRender, showToast]
+  );
+
+  // Fixed 4-Layer mutations (no add or delete!)
+  const updateActiveBoardLayers = useCallback(
+    (updater: (layer: LayerConfig) => LayerConfig) => {
+      setActiveBoard((prev) => {
+        if (!prev) return prev;
+        const nextLayers = prev.layers.map(updater) as BoardRecord['layers'];
+        const updated = {...prev, layers: nextLayers, updatedAt: Date.now()};
+        scheduleBoardSave(updated, true);
+        return updated;
+      });
+      requestRender();
+    },
+    [requestRender, scheduleBoardSave]
+  );
+
+  const handleToggleLayerVisibility = useCallback(
+    (id: LayerId) => {
+      updateActiveBoardLayers((l) =>
+        l.id === id ? {...l, visible: !l.visible} : l
+      );
+    },
+    [updateActiveBoardLayers]
+  );
+
+  const handleChangeLayerOpacity = useCallback(
+    (id: LayerId, opacity: number) => {
+      updateActiveBoardLayers((l) => (l.id === id ? {...l, opacity} : l));
+    },
+    [updateActiveBoardLayers]
+  );
+
+  const handleRenameLayer = useCallback(
+    (id: LayerId, newName: string) => {
+      updateActiveBoardLayers((l) => (l.id === id ? {...l, name: newName} : l));
+    },
+    [updateActiveBoardLayers]
+  );
+
+  const handleClearLayer = useCallback(
+    (id: LayerId) => {
+      engineRef.current?.clearLayer(id);
+      requestRender();
+      showToast('レイヤーの描画をクリアしました');
+    },
+    [requestRender, showToast]
+  );
+
+  const handleChangeBackgroundColor = useCallback(
+    (color: string) => {
+      setActiveBoard((prev) => {
+        if (!prev) return prev;
+        const updated = {
+          ...prev,
+          backgroundColor: color,
+          updatedAt: Date.now(),
+        };
+        activeBoardRef.current = updated;
+        scheduleBoardSave(updated, true);
+        return updated;
+      });
+      requestRender();
+    },
+    [requestRender, scheduleBoardSave]
+  );
+
+  const handleChangeDockPosition = useCallback((pos: DockPosition) => {
+    setDockPosition(pos);
+    try {
+      window.localStorage.setItem(DOCK_POS_STORAGE_KEY, pos);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  // Tool switching with per-tool size & opacity recall
+  const handleSelectTool = useCallback(
+    (tool: ToolType, keepPopoverOpen = false) => {
+      setActiveTool(tool);
+      if (
+        tool === 'pen' ||
+        tool === 'watercolor' ||
+        tool === 'oil' ||
+        tool === 'spray' ||
+        tool === 'fill'
+      ) {
+        lastColorToolRef.current = tool;
+        setLastCreativeTool(tool);
+      }
+      if (tool !== 'hand' && tool !== 'eyedropper') {
+        const mem = toolMemoryRef.current[tool];
+        setBrushSettings((prev) => ({
+          ...prev,
+          size: mem.size,
+          opacity: mem.opacity,
+        }));
+      }
+      if (!keepPopoverOpen) {
+        if (tool === 'fill') {
+          setActivePopover('tool');
+        } else if (tool === 'hand' || tool === 'eyedropper') {
+          setActivePopover(null);
+        }
+      }
+    },
+    []
+  );
+
+  const performEyedropperPick = useCallback(
+    (clientX: number, clientY: number, preserveActiveTool = false) => {
+      const board = activeBoardRef.current;
+      const engine = engineRef.current;
+      if (!board || !engine) return;
+
+      const worldPos = screenToWorld(
+        clientX,
+        clientY,
+        viewportRef.current.vw,
+        viewportRef.current.vh,
+        cameraRef.current
+      );
+      const picked = engine.pickColorAt(
+        worldPos,
+        brushSettingsRef.current.eyedropperSource,
+        activeLayerIdRef.current,
+        board.layers,
+        board.backgroundColor
+      );
+
+      if (!picked) {
+        showToast('選択レイヤーに色がありません');
+        return;
+      }
+
+      if (preserveActiveTool) {
+        setBrushSettings((prev) => ({
+          ...prev,
+          color: picked,
+        }));
+      } else {
+        const returnTool = lastColorToolRef.current;
+        const mem = toolMemoryRef.current[returnTool];
+        setBrushSettings((prev) => ({
+          ...prev,
+          color: picked,
+          size: mem.size,
+          opacity: mem.opacity,
+        }));
+        setActiveTool(returnTool);
+      }
+      showToast(`${picked.toUpperCase()} を取得しました`, picked);
+    },
+    [showToast]
+  );
+
+  const performInstantEyedropperAtCursor = useCallback(() => {
+    const cursor = lastCursorRef.current;
+    if (cursor.insideCanvas) {
+      performEyedropperPick(cursor.x, cursor.y, true);
+    } else {
+      handleSelectTool('eyedropper');
+      showToast('キャンバス上で押すとクリック不要で色を即取得できます');
+    }
+  }, [handleSelectTool, performEyedropperPick, showToast]);
+
+  const handleUpdateShortcut = useCallback(
+    (actionId: ShortcutActionId, binding: KeyBinding) => {
+      setShortcuts((prev) => {
+        const next: ShortcutMap = {...prev};
+        const conflictId = findConflictingAction(prev, binding, actionId);
+        if (conflictId) {
+          // Swap bindings cleanly so no action becomes unreachable
+          next[conflictId] = {...prev[actionId]};
+        }
+        next[actionId] = binding;
+        saveShortcuts(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleResetShortcuts = useCallback(() => {
+    const defaults = createDefaultShortcuts();
+    setShortcuts(defaults);
+    saveShortcuts(defaults);
+  }, []);
+
+  const handleUpdateBrushSettings = useCallback(
+    (partial: Partial<BrushSettings>) => {
+      setBrushSettings((prev) => {
+        const next = {...prev, ...partial};
+        const currentTool = activeToolRef.current;
+        if (partial.size !== undefined || partial.opacity !== undefined) {
+          toolMemoryRef.current[currentTool] = {
+            size: next.size,
+            opacity: next.opacity,
+          };
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  // Fill entire current visible viewport on active layer
+  const handleFillWholeViewport = useCallback(() => {
+    const board = activeBoardRef.current;
+    const engine = engineRef.current;
+    if (!board || !engine) return;
+    const activeLayer = board.layers.find((l) => l.id === activeLayerIdRef.current);
+    if (activeLayer && !activeLayer.visible) {
+      showToast('選択中のレイヤーは非表示です');
+      return;
+    }
+
+    const corners = getScreenRectWorldCorners(
+      0,
+      0,
+      viewportRef.current.vw,
+      viewportRef.current.vh,
+      viewportRef.current.vw,
+      viewportRef.current.vh,
+      cameraRef.current
+    );
+    engine.fillPolygon(
+      activeLayerIdRef.current,
+      corners,
+      brushSettingsRef.current.color,
+      brushSettingsRef.current.opacity
+    );
+    requestRender();
+    showToast('表示範囲を塗りつぶしました');
+  }, [requestRender, showToast]);
+
+  // Camera HUD helpers
+  const updateCamera = useCallback(
+    (next: CameraState) => {
+      cameraRef.current = next;
+      setCamera(next);
+      requestRender();
+      if (activeBoardRef.current) {
+        scheduleBoardSave({...activeBoardRef.current, camera: next}, false);
+      }
+    },
+    [requestRender, scheduleBoardSave]
+  );
+
+  const handleZoomStep = useCallback(
+    (factor: number) => {
+      const cur = cameraRef.current;
+      updateCamera({
+        ...cur,
+        zoom: clamp(cur.zoom * factor, MIN_ZOOM, MAX_ZOOM),
+      });
+    },
+    [updateCamera]
+  );
+
+  const handleRotateStep = useCallback(
+    (deltaDeg: number) => {
+      const cur = cameraRef.current;
+      updateCamera({
+        ...cur,
+        rotation: normalizeAngleRad(cur.rotation + degToRad(deltaDeg)),
+      });
+    },
+    [updateCamera]
+  );
+
+  const handleResetRotation = useCallback(() => {
+    updateCamera({...cameraRef.current, rotation: 0});
+  }, [updateCamera]);
+
+  const handleResetView = useCallback(() => {
+    updateCamera(createDefaultCamera());
+  }, [updateCamera]);
+
+  // Undo / Redo actions
+  const handleUndo = useCallback(() => {
+    if (engineRef.current?.undo()) {
+      requestRender();
+    }
+  }, [requestRender]);
+
+  const handleRedo = useCallback(() => {
+    if (engineRef.current?.redo()) {
+      requestRender();
+    }
+  }, [requestRender]);
+
+  // Customizable Keyboard Shortcuts & Clickless Instant Eyedropper
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Never intercept while editing shortcuts, typing in inputs, or during IME composition
+      if (showShortcutModalRef.current) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setSpacePressed(true);
+        return;
+      }
+
+      if (e.code === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (!e.repeat) {
+          setActivePopover(null);
+          setIsDockCollapsed((v) => !v);
+        }
+        return;
+      }
+
+      const map = shortcutsRef.current;
+
+      // 1) Clickless instant eyedropper at current cursor position (default: Alt / Option)
+      if (matchesKeyBinding(e, map.eyedropperInstant)) {
+        e.preventDefault();
+        if (!e.repeat) {
+          performInstantEyedropperAtCursor();
+        }
+        return;
+      }
+
+      // 2) History (allow key repeat for fast undo/redo)
+      if (matchesKeyBinding(e, map.redo)) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (matchesKeyBinding(e, map.undo)) {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      // Classic Ctrl+Y redo fallback when not reassigned
+      if ((e.metaKey || e.ctrlKey) && e.code === 'KeyY' && !e.shiftKey) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
+      // 3) Brush sizing (allow smooth repeat while holding key)
+      if (matchesKeyBinding(e, map.brushSmaller)) {
+        e.preventDefault();
+        handleUpdateBrushSettings({
+          size: clamp(brushSettingsRef.current.size - 3, 1, 120),
+        });
+        return;
+      }
+      if (matchesKeyBinding(e, map.brushLarger)) {
+        e.preventDefault();
+        handleUpdateBrushSettings({
+          size: clamp(brushSettingsRef.current.size + 3, 1, 120),
+        });
+        return;
+      }
+
+      // 4) Canvas zoom & rotation
+      if (matchesKeyBinding(e, map.zoomIn)) {
+        e.preventDefault();
+        handleZoomStep(1.25);
+        return;
+      }
+      if (matchesKeyBinding(e, map.zoomOut)) {
+        e.preventDefault();
+        handleZoomStep(1 / 1.25);
+        return;
+      }
+      if (matchesKeyBinding(e, map.rotateLeft)) {
+        e.preventDefault();
+        handleRotateStep(-15);
+        return;
+      }
+      if (matchesKeyBinding(e, map.rotateRight)) {
+        e.preventDefault();
+        handleRotateStep(15);
+        return;
+      }
+
+      if (e.repeat) return;
+
+      // 5) Modals & panels
+      if (matchesKeyBinding(e, map.toggleShortcuts)) {
+        e.preventDefault();
+        setShowShortcutModal((v) => !v);
+        return;
+      }
+      if (matchesKeyBinding(e, map.exportImage)) {
+        e.preventDefault();
+        setActivePopover(null);
+        setExportScope('viewport');
+        setShowExportModal(true);
+        return;
+      }
+      if (matchesKeyBinding(e, map.toggleLayers)) {
+        e.preventDefault();
+        setIsDockCollapsed(false);
+        setActivePopover((prev) => (prev === 'layers' ? null : 'layers'));
+        return;
+      }
+
+      // 6) View resets
+      if (matchesKeyBinding(e, map.resetRotation)) {
+        e.preventDefault();
+        handleResetRotation();
+        return;
+      }
+      if (matchesKeyBinding(e, map.resetView)) {
+        e.preventDefault();
+        handleResetView();
+        return;
+      }
+
+      // 7) Fixed 4-layer direct selection
+      if (matchesKeyBinding(e, map.layer1)) {
+        e.preventDefault();
+        setActiveLayerId('layer-1');
+        return;
+      }
+      if (matchesKeyBinding(e, map.layer2)) {
+        e.preventDefault();
+        setActiveLayerId('layer-2');
+        return;
+      }
+      if (matchesKeyBinding(e, map.layer3)) {
+        e.preventDefault();
+        setActiveLayerId('layer-3');
+        return;
+      }
+      if (matchesKeyBinding(e, map.layer4)) {
+        e.preventDefault();
+        setActiveLayerId('layer-4');
+        return;
+      }
+
+      // 8) Drawing tools
+      if (matchesKeyBinding(e, map.toolPen)) {
+        e.preventDefault();
+        handleSelectTool('pen');
+      } else if (matchesKeyBinding(e, map.toolWatercolor)) {
+        e.preventDefault();
+        handleSelectTool('watercolor');
+      } else if (matchesKeyBinding(e, map.toolOil)) {
+        e.preventDefault();
+        handleSelectTool('oil');
+      } else if (matchesKeyBinding(e, map.toolSpray)) {
+        e.preventDefault();
+        handleSelectTool('spray');
+      } else if (matchesKeyBinding(e, map.toolFill)) {
+        e.preventDefault();
+        handleSelectTool('fill');
+      } else if (matchesKeyBinding(e, map.toolEraser)) {
+        e.preventDefault();
+        handleSelectTool('eraser');
+      } else if (matchesKeyBinding(e, map.toolHand)) {
+        e.preventDefault();
+        handleSelectTool('hand');
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setSpacePressed(false);
+      }
+    };
+
+    const onBlur = () => {
+      setSpacePressed(false);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [
+    handleRedo,
+    handleResetRotation,
+    handleResetView,
+    handleRotateStep,
+    handleSelectTool,
+    handleUndo,
+    handleUpdateBrushSettings,
+    handleZoomStep,
+    performInstantEyedropperAtCursor,
+  ]);
+
+  // =========================================================================
+  // Pointer State Machine (Stylus Palm Rejection + 2-Finger Pan/Zoom/Rotate)
+  // =========================================================================
+  const activePointersRef = useRef<Map<number, TrackedPointer>>(new Map());
+  const interactionRef = useRef<{
+    mode:
+      | 'idle'
+      | 'draw'
+      | 'pan'
+      | 'gesture'
+      | 'fill-rect'
+      | 'fill-lasso'
+      | 'eyedropper-tap'
+      | 'touch-ignored';
+    primaryPointerId: number | null;
+    primaryPointerType: string | null;
+    strokeStartedAt: number;
+    lastPanScreen: Point2D | null;
+    eyedropperStartScreen: Point2D | null;
+    ignoredTouchStartScreen: Point2D | null;
+    ignoredTouchMaxDist: number;
+    gesturePrevMid: Point2D | null;
+    gesturePrevDist: number;
+    gesturePrevAngle: number;
+    fillScreenPoints: Point2D[];
+  }>({
+    mode: 'idle',
+    primaryPointerId: null,
+    primaryPointerType: null,
+    strokeStartedAt: 0,
+    lastPanScreen: null,
+    eyedropperStartScreen: null,
+    ignoredTouchStartScreen: null,
+    ignoredTouchMaxDist: 0,
+    gesturePrevMid: null,
+    gesturePrevDist: 0,
+    gesturePrevAngle: 0,
+    fillScreenPoints: [],
+  });
+
+  const getActiveTouchPointers = () =>
+    Array.from(activePointersRef.current.values()).filter(
+      (p) => p.pointerType === 'touch'
+    );
+
+  const getTwoTouchMetrics = () => {
+    const pts = getActiveTouchPointers();
+    if (pts.length < 2) return null;
+    const [a, b] = pts;
+    const mid = {x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5};
+    const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+    const angle = Math.atan2(b.y - a.y, b.x - a.x);
+    return {mid, dist, angle};
+  };
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    lastCursorRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      insideCanvas: true,
+    };
+    if (
+      isSelectingCrop ||
+      showExportModal ||
+      showBoardDrawer ||
+      showShortcutModal
+    ) {
+      return;
+    }
+    if (e.button === 2) return; // ignore right click
+
+    // Promote to touch-capable dynamically if touch or stylus input is observed
+    if (
+      (e.pointerType === 'touch' || e.pointerType === 'pen') &&
+      !isTouchDeviceRef.current
+    ) {
+      isTouchDeviceRef.current = true;
+      setIsTouchDevice(true);
+      if (e.pointerType === 'pen' && !hasSavedStylusPreference()) {
+        stylusOnlyModeRef.current = true;
+        setStylusOnlyMode(true);
+      }
+    }
+
+    const state = interactionRef.current;
+
+    // True Palm Rejection: never let a resting palm/finger interrupt an active stylus stroke
+    const isPenActionActive =
+      state.primaryPointerId !== null &&
+      state.primaryPointerType === 'pen' &&
+      state.mode !== 'idle' &&
+      state.mode !== 'gesture' &&
+      state.mode !== 'touch-ignored';
+    if (e.pointerType === 'touch' && isPenActionActive) {
+      return;
+    }
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    // Auto-close any open popover as soon as user interacts with canvas
+    if (activePopover !== null) {
+      setActivePopover(null);
+    }
+
+    activePointersRef.current.set(e.pointerId, {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      pressure: e.pressure || 0.5,
+      pointerType: e.pointerType,
+    });
+
+    // 2nd finger touched down -> seamlessly switch to 2-finger Pan + Pinch + Rotate!
+    const activeTouches = getActiveTouchPointers();
+    if (e.pointerType === 'touch' && activeTouches.length >= 2) {
+      if (state.mode === 'draw') {
+        // Cancel any accidental first-finger dot if within gesture entry window
+        if (performance.now() - state.strokeStartedAt < 260) {
+          engineRef.current?.abortStroke();
+        } else {
+          engineRef.current?.endStroke();
+        }
+        setIsActivelyDrawing(false);
+        requestRender();
+      }
+      if (state.mode === 'fill-rect' || state.mode === 'fill-lasso') {
+        state.fillScreenPoints = [];
+        setFillOverlay(null);
+        setIsActivelyDrawing(false);
+      }
+
+      const metrics = getTwoTouchMetrics();
+      if (metrics) {
+        state.mode = 'gesture';
+        state.primaryPointerId = null;
+        state.primaryPointerType = null;
+        state.ignoredTouchStartScreen = null;
+        state.ignoredTouchMaxDist = 0;
+        state.gesturePrevMid = metrics.mid;
+        state.gesturePrevDist = metrics.dist;
+        state.gesturePrevAngle = metrics.angle;
+      }
+      return;
+    }
+
+    // Stylus-Only Mode: ignore 1-finger touch on canvas (keep tracking so a 2nd finger enters 2-finger gesture)
+    if (e.pointerType === 'touch' && stylusOnlyModeRef.current) {
+      if (state.mode === 'gesture') return;
+      state.mode = 'touch-ignored';
+      state.primaryPointerId = e.pointerId;
+      state.primaryPointerType = 'touch';
+      state.ignoredTouchStartScreen = {x: e.clientX, y: e.clientY};
+      state.ignoredTouchMaxDist = 0;
+      return;
+    }
+
+    // If a stylus/mouse starts while a single palm was resting in touch-ignored, override cleanly
+    if (state.mode === 'touch-ignored' && e.pointerType !== 'touch') {
+      state.ignoredTouchStartScreen = null;
+      state.ignoredTouchMaxDist = 0;
+    }
+
+    // Single pointer interaction
+    const tool = activeToolRef.current;
+    const isMiddleClick = e.button === 1;
+    if (tool === 'hand' || spacePressedRef.current || isMiddleClick) {
+      state.mode = 'pan';
+      state.primaryPointerId = e.pointerId;
+      state.primaryPointerType = e.pointerType;
+      state.lastPanScreen = {x: e.clientX, y: e.clientY};
+      return;
+    }
+
+    if (tool === 'eyedropper') {
+      if (e.pointerType === 'touch') {
+        // Defer pick until single-finger release so 2-finger pinch/rotate never accidentally picks
+        state.mode = 'eyedropper-tap';
+        state.primaryPointerId = e.pointerId;
+        state.primaryPointerType = e.pointerType;
+        state.eyedropperStartScreen = {x: e.clientX, y: e.clientY};
+      } else {
+        performEyedropperPick(e.clientX, e.clientY);
+      }
+      return;
+    }
+
+    const board = activeBoardRef.current;
+    const engine = engineRef.current;
+    if (!board || !engine) return;
+
+    const currentLayer = board.layers.find(
+      (l) => l.id === activeLayerIdRef.current
+    );
+    if (currentLayer && !currentLayer.visible) {
+      showToast(`${currentLayer.name} は非表示です（表示ONで描画できます）`);
+      return;
+    }
+
+    const worldPos = screenToWorld(
+      e.clientX,
+      e.clientY,
+      viewportRef.current.vw,
+      viewportRef.current.vh,
+      cameraRef.current
+    );
+
+    if (tool === 'fill') {
+      const mode = brushSettingsRef.current.fillMode;
+      if (mode === 'all') {
+        handleFillWholeViewport();
+        return;
+      }
+      if (mode === 'bucket') {
+        const filled = engine.floodFill(
+          activeLayerIdRef.current,
+          worldPos,
+          viewportRef.current.vw,
+          viewportRef.current.vh,
+          cameraRef.current,
+          brushSettingsRef.current.color,
+          brushSettingsRef.current.opacity,
+          brushSettingsRef.current.fillTolerance
+        );
+        if (filled) {
+          requestRender();
+        }
+        return;
+      }
+      if (mode === 'rect' || mode === 'lasso') {
+        state.mode = mode === 'rect' ? 'fill-rect' : 'fill-lasso';
+        state.primaryPointerId = e.pointerId;
+        state.primaryPointerType = e.pointerType;
+        state.fillScreenPoints = [{x: e.clientX, y: e.clientY}];
+        setIsActivelyDrawing(true);
+        setFillOverlay({mode, points: [{x: e.clientX, y: e.clientY}]});
+        return;
+      }
+    }
+
+    // Standard drawing stroke (pen / watercolor / oil / spray / eraser)
+    state.mode = 'draw';
+    state.primaryPointerId = e.pointerId;
+    state.primaryPointerType = e.pointerType;
+    state.strokeStartedAt = performance.now();
+    setIsActivelyDrawing(true);
+
+    const pressure =
+      e.pointerType === 'pen'
+        ? e.pressure
+        : e.pointerType === 'touch' && e.pressure > 0 && e.pressure !== 0.5
+          ? e.pressure
+          : 0.65;
+
+    engine.beginStroke(
+      activeLayerIdRef.current,
+      tool,
+      brushSettingsRef.current,
+      worldPos,
+      pressure
+    );
+    requestRender();
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    lastCursorRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      insideCanvas: true,
+    };
+    const tracked = activePointersRef.current.get(e.pointerId);
+    if (!tracked) return;
+
+    tracked.x = e.clientX;
+    tracked.y = e.clientY;
+    tracked.pressure = e.pressure || 0.5;
+
+    const state = interactionRef.current;
+
+    if (state.mode === 'touch-ignored' && state.primaryPointerId === e.pointerId) {
+      if (state.ignoredTouchStartScreen) {
+        const dist = Math.hypot(
+          e.clientX - state.ignoredTouchStartScreen.x,
+          e.clientY - state.ignoredTouchStartScreen.y
+        );
+        if (dist > state.ignoredTouchMaxDist) {
+          state.ignoredTouchMaxDist = dist;
+        }
+      }
+      return;
+    }
+
+    if (state.mode === 'gesture') {
+      const metrics = getTwoTouchMetrics();
+      if (!metrics || !state.gesturePrevMid) return;
+
+      const cur = cameraRef.current;
+      const vw = viewportRef.current.vw;
+      const vh = viewportRef.current.vh;
+
+      // World anchor point under the previous midpoint
+      const anchorWorld = screenToWorld(
+        state.gesturePrevMid.x,
+        state.gesturePrevMid.y,
+        vw,
+        vh,
+        cur
+      );
+
+      const scaleDelta = metrics.dist / Math.max(1, state.gesturePrevDist);
+      const newZoom = clamp(cur.zoom * scaleDelta, MIN_ZOOM, MAX_ZOOM);
+
+      let angleDelta = metrics.angle - state.gesturePrevAngle;
+      if (angleDelta > Math.PI) angleDelta -= Math.PI * 2;
+      if (angleDelta < -Math.PI) angleDelta += Math.PI * 2;
+      const newRotation = normalizeAngleRad(cur.rotation + angleDelta);
+
+      // Keep anchorWorld pinned directly under the new midpoint
+      const dx = (metrics.mid.x - vw / 2) / newZoom;
+      const dy = (metrics.mid.y - vh / 2) / newZoom;
+      const cos = Math.cos(-newRotation);
+      const sin = Math.sin(-newRotation);
+      const newX = anchorWorld.x - (dx * cos - dy * sin);
+      const newY = anchorWorld.y - (dx * sin + dy * cos);
+
+      state.gesturePrevMid = metrics.mid;
+      state.gesturePrevDist = metrics.dist;
+      state.gesturePrevAngle = metrics.angle;
+
+      updateCamera({x: newX, y: newY, zoom: newZoom, rotation: newRotation});
+      return;
+    }
+
+    if (state.mode === 'pan' && state.primaryPointerId === e.pointerId) {
+      if (!state.lastPanScreen) return;
+      const cur = cameraRef.current;
+      const dxScreen = e.clientX - state.lastPanScreen.x;
+      const dyScreen = e.clientY - state.lastPanScreen.y;
+      const cos = Math.cos(-cur.rotation);
+      const sin = Math.sin(-cur.rotation);
+      const dxWorld = (dxScreen * cos - dyScreen * sin) / cur.zoom;
+      const dyWorld = (dxScreen * sin + dyScreen * cos) / cur.zoom;
+
+      state.lastPanScreen = {x: e.clientX, y: e.clientY};
+      updateCamera({
+        ...cur,
+        x: cur.x - dxWorld,
+        y: cur.y - dyWorld,
+      });
+      return;
+    }
+
+    if (
+      (state.mode === 'fill-rect' || state.mode === 'fill-lasso') &&
+      state.primaryPointerId === e.pointerId
+    ) {
+      if (state.mode === 'fill-rect') {
+        const start = state.fillScreenPoints[0];
+        const nextPts = [start, {x: e.clientX, y: e.clientY}];
+        state.fillScreenPoints = nextPts;
+        setFillOverlay({mode: 'rect', points: nextPts});
+      } else {
+        const last =
+          state.fillScreenPoints[state.fillScreenPoints.length - 1];
+        if (!last || Math.hypot(e.clientX - last.x, e.clientY - last.y) >= 4) {
+          state.fillScreenPoints.push({x: e.clientX, y: e.clientY});
+          setFillOverlay({
+            mode: 'lasso',
+            points: [...state.fillScreenPoints],
+          });
+        }
+      }
+      return;
+    }
+
+    if (state.mode === 'draw' && state.primaryPointerId === e.pointerId) {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const nativeEvent = e.nativeEvent as PointerEvent;
+      const events =
+        typeof nativeEvent.getCoalescedEvents === 'function'
+          ? nativeEvent.getCoalescedEvents()
+          : [nativeEvent];
+      const list = events.length > 0 ? events : [nativeEvent];
+
+      for (const ev of list) {
+        const worldPos = screenToWorld(
+          ev.clientX,
+          ev.clientY,
+          viewportRef.current.vw,
+          viewportRef.current.vh,
+          cameraRef.current
+        );
+        const pressure =
+          ev.pointerType === 'pen'
+            ? ev.pressure
+            : ev.pointerType === 'touch' && ev.pressure > 0 && ev.pressure !== 0.5
+              ? ev.pressure
+              : 0.65;
+        engine.continueStroke(worldPos, pressure);
+      }
+      requestRender();
+    }
+  };
+
+  const finishPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    const state = interactionRef.current;
+
+    if (state.mode === 'gesture') {
+      if (getActiveTouchPointers().length < 2) {
+        state.mode = 'idle';
+        state.gesturePrevMid = null;
+      } else {
+        const metrics = getTwoTouchMetrics();
+        if (metrics) {
+          state.gesturePrevMid = metrics.mid;
+          state.gesturePrevDist = metrics.dist;
+          state.gesturePrevAngle = metrics.angle;
+        }
+      }
+      return;
+    }
+
+    if (state.primaryPointerId !== e.pointerId) return;
+
+    if (state.mode === 'touch-ignored') {
+      // Quietly hint once per 12s only when a deliberate 1-finger drag finishes without becoming a 2-finger gesture
+      if (
+        e.type === 'pointerup' &&
+        state.ignoredTouchMaxDist >= 14 &&
+        performance.now() - lastStylusHintAtRef.current > 12000
+      ) {
+        lastStylusHintAtRef.current = performance.now();
+        showToast('ペン専用中（指描きはドックのペンボタンをOFF）');
+      }
+      state.mode = 'idle';
+      state.primaryPointerId = null;
+      state.primaryPointerType = null;
+      state.ignoredTouchStartScreen = null;
+      state.ignoredTouchMaxDist = 0;
+      return;
+    }
+
+    if (state.mode === 'draw') {
+      engineRef.current?.endStroke();
+      requestRender();
+    } else if (state.mode === 'eyedropper-tap') {
+      const start = state.eyedropperStartScreen;
+      const moved = start
+        ? Math.hypot(e.clientX - start.x, e.clientY - start.y)
+        : 0;
+      if (moved < 18) {
+        performEyedropperPick(e.clientX, e.clientY);
+      }
+    } else if (state.mode === 'fill-rect' && state.fillScreenPoints.length >= 2) {
+      const [a, b] = state.fillScreenPoints;
+      const rx = Math.min(a.x, b.x);
+      const ry = Math.min(a.y, b.y);
+      const rw = Math.abs(b.x - a.x);
+      const rh = Math.abs(b.y - a.y);
+      if (rw > 3 && rh > 3) {
+        const corners = getScreenRectWorldCorners(
+          rx,
+          ry,
+          rw,
+          rh,
+          viewportRef.current.vw,
+          viewportRef.current.vh,
+          cameraRef.current
+        );
+        engineRef.current?.fillPolygon(
+          activeLayerIdRef.current,
+          corners,
+          brushSettingsRef.current.color,
+          brushSettingsRef.current.opacity
+        );
+        requestRender();
+      }
+      setFillOverlay(null);
+    } else if (
+      state.mode === 'fill-lasso' &&
+      state.fillScreenPoints.length >= 3
+    ) {
+      const worldPts = state.fillScreenPoints.map((pt) =>
+        screenToWorld(
+          pt.x,
+          pt.y,
+          viewportRef.current.vw,
+          viewportRef.current.vh,
+          cameraRef.current
+        )
+      );
+      engineRef.current?.fillPolygon(
+        activeLayerIdRef.current,
+        worldPts,
+        brushSettingsRef.current.color,
+        brushSettingsRef.current.opacity
+      );
+      requestRender();
+      setFillOverlay(null);
+    }
+
+    state.mode = 'idle';
+    state.primaryPointerId = null;
+    state.primaryPointerType = null;
+    state.lastPanScreen = null;
+    state.eyedropperStartScreen = null;
+    state.ignoredTouchStartScreen = null;
+    state.ignoredTouchMaxDist = 0;
+    state.fillScreenPoints = [];
+    setIsActivelyDrawing(false);
+  };
+
+  // PC Mouse Wheel Zoom (cursor-anchored) & Shift+Wheel Rotation
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (
+      isSelectingCrop ||
+      showExportModal ||
+      showBoardDrawer ||
+      showShortcutModal
+    ) {
+      return;
+    }
+    e.preventDefault();
+    const cur = cameraRef.current;
+
+    if (e.shiftKey) {
+      const deltaRad = (e.deltaY > 0 ? 1 : -1) * degToRad(6);
+      updateCamera({
+        ...cur,
+        rotation: normalizeAngleRad(cur.rotation + deltaRad),
+      });
+      return;
+    }
+
+    const vw = viewportRef.current.vw;
+    const vh = viewportRef.current.vh;
+    const factor = Math.exp(-e.deltaY * 0.0014);
+    const newZoom = clamp(cur.zoom * factor, MIN_ZOOM, MAX_ZOOM);
+
+    // Zoom smoothly toward mouse cursor position
+    const anchor = screenToWorld(e.clientX, e.clientY, vw, vh, cur);
+    const dx = (e.clientX - vw / 2) / newZoom;
+    const dy = (e.clientY - vh / 2) / newZoom;
+    const cos = Math.cos(-cur.rotation);
+    const sin = Math.sin(-cur.rotation);
+
+    updateCamera({
+      x: anchor.x - (dx * cos - dy * sin),
+      y: anchor.y - (dx * sin + dy * cos),
+      zoom: newZoom,
+      rotation: cur.rotation,
+    });
+  };
+
+  // Start crop selection flow
+  const handleStartCropSelection = () => {
+    setShowExportModal(false);
+    setActivePopover(null);
+    if (!cropRect) {
+      const marginX = Math.round(viewport.vw * 0.16);
+      const marginY = Math.round(viewport.vh * 0.18);
+      setCropRect({
+        x: marginX,
+        y: marginY,
+        width: Math.max(120, viewport.vw - marginX * 2),
+        height: Math.max(120, viewport.vh - marginY * 2),
+      });
+    }
+    setExportScope('selection');
+    setIsSelectingCrop(true);
+  };
+
+  const dockShortcutHints = useMemo(
+    () => ({
+      tools: {
+        pen: formatKeyBinding(shortcuts.toolPen, isMac),
+        watercolor: formatKeyBinding(shortcuts.toolWatercolor, isMac),
+        oil: formatKeyBinding(shortcuts.toolOil, isMac),
+        spray: formatKeyBinding(shortcuts.toolSpray, isMac),
+        fill: formatKeyBinding(shortcuts.toolFill, isMac),
+        eyedropper: formatKeyBinding(shortcuts.eyedropperInstant, isMac),
+        eraser: formatKeyBinding(shortcuts.toolEraser, isMac),
+        hand: formatKeyBinding(shortcuts.toolHand, isMac),
+      },
+      undo: formatKeyBinding(shortcuts.undo, isMac),
+      redo: formatKeyBinding(shortcuts.redo, isMac),
+      exportImage: formatKeyBinding(shortcuts.exportImage, isMac),
+      toggleShortcuts: formatKeyBinding(shortcuts.toggleShortcuts, isMac),
+      toggleLayers: formatKeyBinding(shortcuts.toggleLayers, isMac),
+    }),
+    [shortcuts, isMac]
+  );
+
+  const canvasCursorClass =
+    activeTool === 'hand' || spacePressed
+      ? 'cursor-grab active:cursor-grabbing'
+      : activeTool === 'fill'
+        ? 'cursor-crosshair'
+        : 'cursor-crosshair';
+
+  return (
+    <div
+      className="relative w-screen h-[100dvh] overflow-hidden select-none"
+      style={{backgroundColor: activeBoard?.backgroundColor ?? '#FFFFFF'}}
+    >
+      {/* Infinite Canvas Viewport */}
+      <canvas
+        ref={canvasRef}
+        onPointerDown={handleCanvasPointerDown}
+        onPointerMove={handleCanvasPointerMove}
+        onPointerEnter={(e) => {
+          lastCursorRef.current = {
+            x: e.clientX,
+            y: e.clientY,
+            insideCanvas: true,
+          };
+        }}
+        onPointerLeave={() => {
+          lastCursorRef.current.insideCanvas = false;
+        }}
+        onPointerUp={finishPointer}
+        onPointerCancel={finishPointer}
+        onWheel={handleWheel}
+        onContextMenu={(e) => e.preventDefault()}
+        className={`block w-full h-full touch-canvas ${canvasCursorClass}`}
+      />
+
+      {/* Live Overlay for Rect / Lasso Fill Selection */}
+      {fillOverlay && (
+        <svg className="fixed inset-0 z-10 pointer-events-none w-full h-full">
+          {fillOverlay.mode === 'rect' && fillOverlay.points.length >= 2 && (
+            <rect
+              x={Math.min(fillOverlay.points[0].x, fillOverlay.points[1].x)}
+              y={Math.min(fillOverlay.points[0].y, fillOverlay.points[1].y)}
+              width={Math.abs(
+                fillOverlay.points[1].x - fillOverlay.points[0].x
+              )}
+              height={Math.abs(
+                fillOverlay.points[1].y - fillOverlay.points[0].y
+              )}
+              fill={brushSettings.color}
+              fillOpacity={Math.min(0.22, brushSettings.opacity * 0.35)}
+              stroke="#2563EB"
+              strokeWidth={1.75}
+              strokeDasharray="6 4"
+            />
+          )}
+          {fillOverlay.mode === 'lasso' && fillOverlay.points.length >= 2 && (
+            <polygon
+              points={fillOverlay.points.map((p) => `${p.x},${p.y}`).join(' ')}
+              fill={brushSettings.color}
+              fillOpacity={Math.min(0.22, brushSettings.opacity * 0.35)}
+              stroke="#2563EB"
+              strokeWidth={1.75}
+              strokeDasharray="6 4"
+            />
+          )}
+        </svg>
+      )}
+
+      {/* Unified Single-Edge Studio Dock (Other 3 Edges Completely Open) */}
+      {!isSelectingCrop && activeBoard && (
+        <UnifiedEdgeDock
+          dockPosition={dockPosition}
+          isCollapsed={isDockCollapsed}
+          isActivelyDrawing={isActivelyDrawing}
+          isTouchDevice={isTouchDevice}
+          stylusOnlyMode={stylusOnlyMode}
+          activePopover={activePopover}
+          board={activeBoard}
+          activeLayerId={activeLayerId}
+          activeTool={activeTool}
+          lastCreativeTool={lastCreativeTool}
+          brushSettings={brushSettings}
+          camera={camera}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          shortcutHints={dockShortcutHints}
+          onChangeDockPosition={handleChangeDockPosition}
+          onToggleCollapse={() => {
+            setActivePopover(null);
+            setIsDockCollapsed((v) => !v);
+          }}
+          onToggleStylusOnly={handleToggleStylusOnly}
+          onSetActivePopover={setActivePopover}
+          onSelectTool={handleSelectTool}
+          onUpdateBrushSettings={handleUpdateBrushSettings}
+          onFillWholeViewport={handleFillWholeViewport}
+          onSelectLayer={setActiveLayerId}
+          onToggleLayerVisibility={handleToggleLayerVisibility}
+          onChangeLayerOpacity={handleChangeLayerOpacity}
+          onRenameLayer={handleRenameLayer}
+          onClearLayer={handleClearLayer}
+          onChangeBackgroundColor={handleChangeBackgroundColor}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onZoomStep={handleZoomStep}
+          onRotateStep={handleRotateStep}
+          onResetRotation={handleResetRotation}
+          onResetView={handleResetView}
+          onOpenBoardDrawer={() => setShowBoardDrawer(true)}
+          onOpenExportModal={() => {
+            setExportScope('viewport');
+            setShowExportModal(true);
+          }}
+          onOpenShortcutModal={() => setShowShortcutModal(true)}
+        />
+      )}
+
+      {/* Multi-Board Offline Library Drawer */}
+      <BoardLibraryDrawer
+        isOpen={showBoardDrawer}
+        boards={boards}
+        activeBoardId={activeBoard?.id ?? ''}
+        onClose={() => setShowBoardDrawer(false)}
+        onSelectBoard={(id) => void handleSelectBoard(id)}
+        onCreateBoard={() => void handleCreateBoard()}
+        onRenameBoard={handleRenameBoard}
+        onDuplicateBoard={(id) => void handleDuplicateBoard(id)}
+        onDeleteBoard={(id) => void handleDeleteBoard(id)}
+      />
+
+      {/* Interactive Crop Selection Overlay */}
+      {isSelectingCrop && cropRect && (
+        <CropSelectionOverlay
+          vw={viewport.vw}
+          vh={viewport.vh}
+          initialRect={cropRect}
+          onConfirm={(confirmed) => {
+            setCropRect(confirmed);
+            setIsSelectingCrop(false);
+            setExportScope('selection');
+            setShowExportModal(true);
+          }}
+          onCancel={() => {
+            setIsSelectingCrop(false);
+            setShowExportModal(true);
+          }}
+        />
+      )}
+
+      {/* Viewport / Selection Export Modal */}
+      {activeBoard && engineRef.current && (
+        <ExportModal
+          isOpen={showExportModal}
+          boardTitle={activeBoard.title}
+          backgroundColor={activeBoard.backgroundColor}
+          scope={exportScope}
+          cropRect={cropRect}
+          vw={viewport.vw}
+          vh={viewport.vh}
+          camera={camera}
+          layers={activeBoard.layers}
+          engine={engineRef.current}
+          onChangeScope={setExportScope}
+          onStartCropSelection={handleStartCropSelection}
+          onClose={() => setShowExportModal(false)}
+          onExportComplete={showToast}
+        />
+      )}
+
+      {/* Transient Feedback Toast */}
+      {toastState && (
+        <div
+          role="status"
+          className={`fixed ${
+            dockPosition === 'top' && !isDockCollapsed ? 'top-[74px]' : 'top-4'
+          } left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-24px)] flex items-center gap-2 rounded-xl bg-zinc-900/95 text-white px-3.5 py-2 text-xs font-medium shadow-lg pointer-events-none`}
+        >
+          {toastState.swatch && (
+            <span
+              className="w-3.5 h-3.5 rounded-full border border-white/60 shrink-0"
+              style={{backgroundColor: toastState.swatch}}
+            />
+          )}
+          <span className={toastState.swatch ? 'font-mono' : 'leading-snug'}>
+            {toastState.message}
+          </span>
+        </div>
+      )}
+
+      {/* Keyboard Shortcut Guide & Customizer Modal */}
+      <ShortcutSettingsModal
+        isOpen={showShortcutModal}
+        shortcuts={shortcuts}
+        isMac={isMac}
+        onUpdateShortcut={handleUpdateShortcut}
+        onResetDefaults={handleResetShortcuts}
+        onClose={() => setShowShortcutModal(false)}
+      />
+
+      {/* Offline Status Indicator */}
+      <OfflineIndicator />
+    </div>
+  );
+}
