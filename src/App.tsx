@@ -1,4 +1,11 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   BoardRecord,
   BrushSettings,
@@ -54,6 +61,22 @@ import {
 
 const DOCK_POS_STORAGE_KEY = 'shiroboard-dock-pos-v1';
 const STYLUS_ONLY_STORAGE_KEY = 'shiroboard-stylus-only-v1';
+
+function isSizedBrushTool(tool: ToolType): boolean {
+  return (
+    tool === 'pen' ||
+    tool === 'watercolor' ||
+    tool === 'oil' ||
+    tool === 'spray' ||
+    tool === 'eraser'
+  );
+}
+
+function getBrushCursorDiameterScale(tool: ToolType): number {
+  if (tool === 'spray') return 1.45;
+  if (tool === 'watercolor') return 1.18;
+  return 1.0;
+}
 
 function detectTouchDevice(): boolean {
   if (typeof window === 'undefined') return false;
@@ -217,6 +240,10 @@ export default function App() {
     isEraser: boolean;
   } | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
+  const [isCanvasHoverPointer, setIsCanvasHoverPointer] = useState(false);
+
+  const isOverlayBlocking =
+    isSelectingCrop || showExportModal || showBoardDrawer || showShortcutModal;
 
   // Live refs for 60fps pointer/RAF loops without stale closures
   const cameraRef = useRef(camera);
@@ -233,6 +260,8 @@ export default function App() {
   viewportRef.current = viewport;
   const spacePressedRef = useRef(spacePressed);
   spacePressedRef.current = spacePressed;
+  const isOverlayBlockingRef = useRef(isOverlayBlocking);
+  isOverlayBlockingRef.current = isOverlayBlocking;
   const shortcutsRef = useRef(shortcuts);
   shortcutsRef.current = shortcuts;
   const showShortcutModalRef = useRef(showShortcutModal);
@@ -242,11 +271,72 @@ export default function App() {
   const stylusOnlyModeRef = useRef(stylusOnlyMode);
   stylusOnlyModeRef.current = stylusOnlyMode;
   const lastStylusHintAtRef = useRef<number>(0);
+  const brushCursorRef = useRef<HTMLDivElement | null>(null);
+  const isCanvasHoverPointerRef = useRef(false);
   const lastCursorRef = useRef<{
     x: number;
     y: number;
     insideCanvas: boolean;
-  }>({x: 0, y: 0, insideCanvas: false});
+    pointerType: string;
+  }>({x: 0, y: 0, insideCanvas: false, pointerType: ''});
+
+  const setCanvasHoverPointer = useCallback((active: boolean) => {
+    if (isCanvasHoverPointerRef.current !== active) {
+      isCanvasHoverPointerRef.current = active;
+      setIsCanvasHoverPointer(active);
+    }
+  }, []);
+
+  const syncBrushCursorElement = useCallback(() => {
+    const el = brushCursorRef.current;
+    if (!el) return;
+
+    const cursor = lastCursorRef.current;
+    const tool = activeToolRef.current;
+    const shouldShow =
+      cursor.insideCanvas &&
+      cursor.pointerType !== '' &&
+      cursor.pointerType !== 'touch' &&
+      isSizedBrushTool(tool) &&
+      !spacePressedRef.current &&
+      !isOverlayBlockingRef.current;
+
+    if (!shouldShow) {
+      el.style.opacity = '0';
+      return;
+    }
+
+    const maxDiameter = Math.max(
+      120,
+      Math.max(viewportRef.current.vw, viewportRef.current.vh) * 1.25
+    );
+    const rawDiameter =
+      brushSettingsRef.current.size *
+      cameraRef.current.zoom *
+      getBrushCursorDiameterScale(tool);
+    const diameter = clamp(rawDiameter, 6, maxDiameter);
+    const half = diameter * 0.5;
+
+    el.style.width = `${diameter}px`;
+    el.style.height = `${diameter}px`;
+    el.style.transform = `translate3d(${cursor.x - half}px, ${cursor.y - half}px, 0)`;
+    el.style.opacity = '1';
+  }, []);
+
+  // Synchronize pointer ring immediately even when pointer is stationary
+  // (e.g. keyboard brush size shortcuts, zoom, tool switch, Space hold, modals)
+  useLayoutEffect(() => {
+    syncBrushCursorElement();
+  }, [
+    syncBrushCursorElement,
+    brushSettings.size,
+    camera.zoom,
+    activeTool,
+    spacePressed,
+    isOverlayBlocking,
+    viewport.vw,
+    viewport.vh,
+  ]);
 
   // Render scheduling via RAF
   const needsRenderRef = useRef(true);
@@ -1097,6 +1187,9 @@ export default function App() {
 
     const onBlur = () => {
       setSpacePressed(false);
+      lastCursorRef.current.insideCanvas = false;
+      setCanvasHoverPointer(false);
+      syncBrushCursorElement();
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -1117,6 +1210,8 @@ export default function App() {
     handleUndo,
     handleZoomStep,
     performInstantEyedropperAtCursor,
+    setCanvasHoverPointer,
+    syncBrushCursorElement,
   ]);
 
   // =========================================================================
@@ -1175,11 +1270,22 @@ export default function App() {
   };
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    lastCursorRef.current = {
-      x: e.clientX,
-      y: e.clientY,
-      insideCanvas: true,
-    };
+    const statePre = interactionRef.current;
+    const isPalmDuringPen =
+      e.pointerType === 'touch' &&
+      statePre.primaryPointerId !== null &&
+      statePre.primaryPointerType === 'pen';
+    if (!isPalmDuringPen) {
+      const isHoverablePointer = e.pointerType !== 'touch';
+      lastCursorRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        insideCanvas: isHoverablePointer,
+        pointerType: e.pointerType,
+      };
+      setCanvasHoverPointer(isHoverablePointer);
+      syncBrushCursorElement();
+    }
     if (
       isSelectingCrop ||
       showExportModal ||
@@ -1383,11 +1489,22 @@ export default function App() {
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    lastCursorRef.current = {
-      x: e.clientX,
-      y: e.clientY,
-      insideCanvas: true,
-    };
+    const statePre = interactionRef.current;
+    const isPalmDuringPen =
+      e.pointerType === 'touch' &&
+      statePre.primaryPointerId !== null &&
+      statePre.primaryPointerType === 'pen';
+    if (!isPalmDuringPen) {
+      const isHoverablePointer = e.pointerType !== 'touch';
+      lastCursorRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        insideCanvas: isHoverablePointer,
+        pointerType: e.pointerType,
+      };
+      setCanvasHoverPointer(isHoverablePointer);
+      syncBrushCursorElement();
+    }
     const tracked = activePointersRef.current.get(e.pointerId);
     if (!tracked) return;
 
@@ -1526,6 +1643,32 @@ export default function App() {
   const finishPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
     activePointersRef.current.delete(e.pointerId);
     const state = interactionRef.current;
+    const isPalmDuringPen =
+      e.pointerType === 'touch' &&
+      state.primaryPointerId !== null &&
+      state.primaryPointerType === 'pen';
+    if (!isPalmDuringPen) {
+      if (e.pointerType === 'touch') {
+        lastCursorRef.current.insideCanvas = false;
+        lastCursorRef.current.pointerType = 'touch';
+        setCanvasHoverPointer(false);
+        syncBrushCursorElement();
+      } else {
+        const insideViewport =
+          e.clientX >= 0 &&
+          e.clientY >= 0 &&
+          e.clientX <= viewportRef.current.vw &&
+          e.clientY <= viewportRef.current.vh;
+        lastCursorRef.current = {
+          x: e.clientX,
+          y: e.clientY,
+          insideCanvas: insideViewport,
+          pointerType: e.pointerType,
+        };
+        setCanvasHoverPointer(insideViewport);
+        syncBrushCursorElement();
+      }
+    }
 
     if (state.mode === 'gesture') {
       if (getActiveTouchPointers().length < 2) {
@@ -1672,6 +1815,14 @@ export default function App() {
       zoom: newZoom,
       rotation: cur.rotation,
     });
+    lastCursorRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      insideCanvas: true,
+      pointerType: lastCursorRef.current.pointerType || 'mouse',
+    };
+    setCanvasHoverPointer(true);
+    syncBrushCursorElement();
   };
 
   // Start crop selection flow
@@ -1713,11 +1864,17 @@ export default function App() {
     [shortcuts, isMac]
   );
 
+  const showBrushCursorRing =
+    isCanvasHoverPointer &&
+    isSizedBrushTool(activeTool) &&
+    !spacePressed &&
+    !isOverlayBlocking;
+
   const canvasCursorClass =
     activeTool === 'hand' || spacePressed
       ? 'cursor-grab active:cursor-grabbing'
-      : activeTool === 'fill'
-        ? 'cursor-crosshair'
+      : showBrushCursorRing
+        ? 'cursor-none'
         : 'cursor-crosshair';
 
   return (
@@ -1731,20 +1888,39 @@ export default function App() {
         onPointerDown={handleCanvasPointerDown}
         onPointerMove={handleCanvasPointerMove}
         onPointerEnter={(e) => {
+          const isHoverablePointer = e.pointerType !== 'touch';
           lastCursorRef.current = {
             x: e.clientX,
             y: e.clientY,
-            insideCanvas: true,
+            insideCanvas: isHoverablePointer,
+            pointerType: e.pointerType,
           };
+          setCanvasHoverPointer(isHoverablePointer);
+          syncBrushCursorElement();
         }}
         onPointerLeave={() => {
           lastCursorRef.current.insideCanvas = false;
+          setCanvasHoverPointer(false);
+          syncBrushCursorElement();
         }}
         onPointerUp={finishPointer}
         onPointerCancel={finishPointer}
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
         className={`block w-full h-full touch-canvas ${canvasCursorClass}`}
+      />
+
+      {/* Real-scale Brush Size Cursor Ring (outer ring only, zero center dot) */}
+      <div
+        ref={brushCursorRef}
+        aria-hidden="true"
+        className="fixed top-0 left-0 z-[15] rounded-full pointer-events-none border border-zinc-900/85 shadow-[0_0_0_1px_rgba(255,255,255,0.92),inset_0_0_0_0.5px_rgba(255,255,255,0.55)] will-change-[transform,width,height]"
+        style={{
+          opacity: 0,
+          width: 0,
+          height: 0,
+          transform: 'translate3d(-9999px, -9999px, 0)',
+        }}
       />
 
       {/* Live Overlay for Rect / Lasso Fill Selection */}
