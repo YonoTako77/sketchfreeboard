@@ -1,4 +1,6 @@
 import {
+  BoardGridSettings,
+  BoardGridType,
   BoardRecord,
   CameraState,
   DEFAULT_CANVAS_BG,
@@ -8,6 +10,7 @@ import {
   LayerId,
   TileRecord,
   createDefaultCamera,
+  createDefaultGridSettings,
   createDefaultLayers,
 } from '../types/board';
 import {
@@ -146,6 +149,23 @@ function sanitizeLayers(
   }) as [LayerConfig, LayerConfig, LayerConfig, LayerConfig];
 }
 
+function sanitizeGridSettings(raw: unknown): BoardGridSettings {
+  const def = createDefaultGridSettings();
+  if (!raw || typeof raw !== 'object') return def;
+  const obj = raw as Record<string, unknown>;
+  const type: BoardGridType =
+    obj.type === 'grid' || obj.type === 'ruled' || obj.type === 'dot'
+      ? obj.type
+      : def.type;
+  return {
+    visible: typeof obj.visible === 'boolean' ? obj.visible : def.visible,
+    type,
+    color: isSafeHexColor(obj.color) ? obj.color.trim() : def.color,
+    opacity: clampFinite(obj.opacity, 0.05, 1, def.opacity),
+    spacing: Math.round(clampFinite(obj.spacing, 16, 160, def.spacing)),
+  };
+}
+
 function sanitizeBoard(raw: unknown, index: number): BoardRecord {
   if (!raw || typeof raw !== 'object') {
     throw new Error('バックアップ内のボード情報が破損しています');
@@ -172,6 +192,7 @@ function sanitizeBoard(raw: unknown, index: number): BoardRecord {
     backgroundColor: isSafeHexColor(obj.backgroundColor)
       ? obj.backgroundColor.trim()
       : DEFAULT_CANVAS_BG,
+    grid: sanitizeGridSettings(obj.grid),
     layers: sanitizeLayers(obj.layers),
   };
 

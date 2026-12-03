@@ -40,6 +40,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  BoardGridSettings,
   BoardRecord,
   BrushSettings,
   CameraState,
@@ -55,6 +56,7 @@ import {
   SelectionShape,
   ToolType,
   isLayerEditable,
+  resolveBoardGridSettings,
 } from '../types/board';
 import {radToDeg} from '../engine/cameraMath';
 import {LayerPanel} from './LayerPanel';
@@ -102,6 +104,7 @@ interface UnifiedEdgeDockProps {
   onRenameLayer: (id: LayerId, name: string) => void;
   onClearLayer: (id: LayerId) => void;
   onChangeBackgroundColor: (color: string) => void;
+  onUpdateBoardGrid: (partial: Partial<BoardGridSettings>) => void;
   onUndo: () => void;
   onRedo: () => void;
   onZoomStep: (factor: number) => void;
@@ -277,6 +280,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onRenameLayer,
   onClearLayer,
   onChangeBackgroundColor,
+  onUpdateBoardGrid,
   onUndo,
   onRedo,
   onZoomStep,
@@ -953,12 +957,13 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             </div>
           )}
 
-          {/* 2) Fixed 4-Layer + Board Background Color Panel */}
+          {/* 2) Fixed 4-Layer + Board Background Color & Ruling Lines Panel */}
           {activePopover === 'layers' && (
             <LayerPanel
               layers={board.layers}
               activeLayerId={activeLayerId}
               backgroundColor={board.backgroundColor}
+              grid={resolveBoardGridSettings(board.grid)}
               onSelectLayer={onSelectLayer}
               onToggleVisibility={onToggleLayerVisibility}
               onToggleLock={onToggleLayerLock}
@@ -966,6 +971,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               onRenameLayer={onRenameLayer}
               onClearLayer={onClearLayer}
               onChangeBackgroundColor={onChangeBackgroundColor}
+              onUpdateGrid={onUpdateBoardGrid}
               onClose={() => onSetActivePopover(null)}
             />
           )}

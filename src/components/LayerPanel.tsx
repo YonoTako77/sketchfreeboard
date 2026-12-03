@@ -1,11 +1,41 @@
 import React, {useState} from 'react';
-import {Check, Eye, EyeOff, Lock, LockOpen, Pencil, Trash2, X} from 'lucide-react';
-import {CANVAS_BG_PRESETS, LayerConfig, LayerId} from '../types/board';
+import {
+  AlignJustify,
+  Check,
+  Eye,
+  EyeOff,
+  Grid3x3,
+  Grip,
+  Lock,
+  LockOpen,
+  Pencil,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  BoardGridSettings,
+  BoardGridType,
+  CANVAS_BG_PRESETS,
+  GRID_COLOR_PRESETS,
+  LayerConfig,
+  LayerId,
+} from '../types/board';
+
+const GRID_TYPE_OPTIONS: ReadonlyArray<{
+  id: BoardGridType;
+  label: string;
+  icon: React.FC<{className?: string}>;
+}> = [
+  {id: 'grid', label: '方眼', icon: Grid3x3},
+  {id: 'ruled', label: '横罫', icon: AlignJustify},
+  {id: 'dot', label: 'ドット', icon: Grip},
+];
 
 interface LayerPanelProps {
   layers: [LayerConfig, LayerConfig, LayerConfig, LayerConfig];
   activeLayerId: LayerId;
   backgroundColor: string;
+  grid: BoardGridSettings;
   onSelectLayer: (id: LayerId) => void;
   onToggleVisibility: (id: LayerId) => void;
   onToggleLock: (id: LayerId) => void;
@@ -13,6 +43,7 @@ interface LayerPanelProps {
   onRenameLayer: (id: LayerId, newName: string) => void;
   onClearLayer: (id: LayerId) => void;
   onChangeBackgroundColor: (color: string) => void;
+  onUpdateGrid: (partial: Partial<BoardGridSettings>) => void;
   onClose?: () => void;
 }
 
@@ -20,6 +51,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   layers,
   activeLayerId,
   backgroundColor,
+  grid,
   onSelectLayer,
   onToggleVisibility,
   onToggleLock,
@@ -27,6 +59,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   onRenameLayer,
   onClearLayer,
   onChangeBackgroundColor,
+  onUpdateGrid,
   onClose,
 }) => {
   const [editingId, setEditingId] = useState<LayerId | null>(null);
@@ -369,6 +402,147 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
             );
           })}
         </div>
+      </div>
+
+      {/* Board Ruling Lines / Grid Guide (Per-Board, Non-Destructive) */}
+      <div className="mt-3.5 pt-3 border-t border-zinc-100 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <span className="text-xs font-semibold text-zinc-700">罫線</span>
+            <span className="ml-2 text-[11px] text-zinc-400">
+              {grid.visible ? '表示中' : '非表示'}
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={grid.visible}
+            aria-label="ボードの罫線表示を切り替え"
+            onClick={() => onUpdateGrid({visible: !grid.visible})}
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+              grid.visible ? 'bg-zinc-900' : 'bg-zinc-200'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                grid.visible ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        {grid.visible && (
+          <div className="space-y-3">
+            {/* Pattern Type Selector */}
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100">
+              {GRID_TYPE_OPTIONS.map((opt) => {
+                const Icon = opt.icon;
+                const active = grid.type === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onUpdateGrid({type: opt.id})}
+                    className={`min-h-[38px] px-1.5 flex items-center justify-center gap-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-600 hover:text-zinc-900'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Ruling Line Color */}
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[11px] font-medium text-zinc-500">
+                  罫線カラー
+                </span>
+                <label
+                  className="flex items-center gap-1.5 text-[11px] font-mono text-zinc-600 hover:text-zinc-900 cursor-pointer"
+                  title="自由な罫線カラーを選択"
+                >
+                  <span>{grid.color.toUpperCase()}</span>
+                  <input
+                    type="color"
+                    value={grid.color}
+                    onChange={(e) => onUpdateGrid({color: e.target.value})}
+                    aria-label="自由な罫線カラーを選択"
+                    className="w-6 h-6 rounded-md border border-zinc-200 cursor-pointer bg-transparent p-0"
+                  />
+                </label>
+              </div>
+              <div className="flex items-center justify-between gap-1.5">
+                {GRID_COLOR_PRESETS.map((preset) => {
+                  const selected =
+                    grid.color.toLowerCase() === preset.color.toLowerCase();
+                  return (
+                    <button
+                      key={preset.color}
+                      type="button"
+                      onClick={() => onUpdateGrid({color: preset.color})}
+                      title={preset.name}
+                      aria-label={`罫線カラーを${preset.name}に変更`}
+                      aria-pressed={selected}
+                      className={`w-7 h-7 rounded-full border transition-transform active:scale-95 ${
+                        selected
+                          ? 'ring-2 ring-offset-2 ring-zinc-900 border-zinc-400 scale-105'
+                          : 'border-zinc-300/90 hover:scale-105'
+                      }`}
+                      style={{backgroundColor: preset.color}}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Ruling Line Opacity */}
+            <div>
+              <div className="flex items-center justify-between text-xs mb-1.5">
+                <span className="text-zinc-600 font-medium">透明度</span>
+                <span className="font-mono tabular-nums text-zinc-900 font-medium">
+                  {Math.round(grid.opacity * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={5}
+                max={100}
+                value={Math.round(grid.opacity * 100)}
+                onChange={(e) =>
+                  onUpdateGrid({opacity: Number(e.target.value) / 100})
+                }
+                className="studio-slider w-full"
+                aria-label="罫線の透明度"
+              />
+            </div>
+
+            {/* Ruling Line Spacing */}
+            <div>
+              <div className="flex items-center justify-between text-xs mb-1.5">
+                <span className="text-zinc-600 font-medium">間隔</span>
+                <span className="font-mono tabular-nums text-zinc-900 font-medium">
+                  {grid.spacing}px
+                </span>
+              </div>
+              <input
+                type="range"
+                min={16}
+                max={160}
+                step={4}
+                value={grid.spacing}
+                onChange={(e) => onUpdateGrid({spacing: Number(e.target.value)})}
+                className="studio-slider w-full"
+                aria-label="罫線の間隔"
+              />
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

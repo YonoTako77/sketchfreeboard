@@ -1,6 +1,7 @@
 import React, {useEffect, useState} from 'react';
 import {Crop, Download, Monitor, X} from 'lucide-react';
 import {
+  BoardGridSettings,
   CameraState,
   CropRectScreen,
   ExportFormat,
@@ -13,6 +14,7 @@ interface ExportModalProps {
   isOpen: boolean;
   boardTitle: string;
   backgroundColor: string;
+  grid: BoardGridSettings;
   scope: ExportScope;
   cropRect: CropRectScreen | null;
   vw: number;
@@ -30,6 +32,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   isOpen,
   boardTitle,
   backgroundColor,
+  grid,
   scope,
   cropRect,
   vw,
@@ -44,6 +47,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 }) => {
   const [format, setFormat] = useState<ExportFormat>('png');
   const [includeBackground, setIncludeBackground] = useState(true);
+  const [includeGrid, setIncludeGrid] = useState(false);
   const [preview, setPreview] = useState<{
     url: string;
     width: number;
@@ -51,6 +55,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     blob: Blob;
   } | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
+
+  // Always default includeGrid to OFF each time the modal opens
+  useEffect(() => {
+    if (isOpen) {
+      setIncludeGrid(false);
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -67,6 +78,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         format,
         includeBackground: format === 'jpeg' ? true : includeBackground,
         backgroundColor,
+        grid,
+        includeGrid: grid.visible && includeGrid,
       })
       .then((res) => {
         if (!cancelled) {
@@ -98,7 +111,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     layers,
     format,
     includeBackground,
+    includeGrid,
     backgroundColor,
+    grid,
     engine,
   ]);
 
@@ -230,23 +245,43 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               ))}
             </div>
 
-            {format === 'png' && (
-              <label className="flex items-center gap-2 text-xs text-zinc-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={includeBackground}
-                  onChange={(e) => setIncludeBackground(e.target.checked)}
-                  className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
-                />
-                <span className="inline-flex items-center gap-1.5">
-                  <span
-                    className="w-3 h-3 rounded-full border border-zinc-300 inline-block"
-                    style={{backgroundColor}}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              {format === 'png' && (
+                <label className="flex items-center gap-2 text-xs text-zinc-700 cursor-pointer whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={includeBackground}
+                    onChange={(e) => setIncludeBackground(e.target.checked)}
+                    className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
                   />
-                  <span>背景カラーを含める</span>
-                </span>
-              </label>
-            )}
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className="w-3 h-3 rounded-full border border-zinc-300 inline-block"
+                      style={{backgroundColor}}
+                    />
+                    <span>背景カラーを含める</span>
+                  </span>
+                </label>
+              )}
+
+              {grid.visible && (
+                <label className="flex items-center gap-2 text-xs text-zinc-700 cursor-pointer whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={includeGrid}
+                    onChange={(e) => setIncludeGrid(e.target.checked)}
+                    className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+                  />
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className="w-3 h-3 rounded-full border border-zinc-300 inline-block"
+                      style={{backgroundColor: grid.color, opacity: grid.opacity}}
+                    />
+                    <span>罫線を含める</span>
+                  </span>
+                </label>
+              )}
+            </div>
 
             {preview && (
               <span className="text-[11px] font-mono tabular-nums text-zinc-500 ml-auto">

@@ -51,6 +51,16 @@ export interface CameraState {
   rotation: number; // Radians
 }
 
+export type BoardGridType = 'grid' | 'ruled' | 'dot';
+
+export interface BoardGridSettings {
+  visible: boolean;
+  type: BoardGridType;
+  color: string;
+  opacity: number; // 0.05 to 1
+  spacing: number; // 16 to 160 world px
+}
+
 export interface BoardRecord {
   id: string;
   title: string;
@@ -58,6 +68,7 @@ export interface BoardRecord {
   updatedAt: number;
   camera: CameraState;
   backgroundColor: string;
+  grid?: BoardGridSettings;
   layers: [LayerConfig, LayerConfig, LayerConfig, LayerConfig];
   thumbnailDataUrl?: string;
 }
@@ -155,6 +166,57 @@ export const CANVAS_BG_PRESETS: ReadonlyArray<{
   {name: '黒板グリーン', color: '#1E352F'},
 ];
 
+export const GRID_COLOR_PRESETS: ReadonlyArray<{
+  name: string;
+  color: string;
+}> = [
+  {name: 'スレート', color: '#94A3B8'},
+  {name: 'グラファイト', color: '#52525B'},
+  {name: '製図ブルー', color: '#3B82F6'},
+  {name: 'ティール', color: '#0D9488'},
+  {name: 'レッド', color: '#E11D48'},
+  {name: 'チョーク白', color: '#FFFFFF'},
+];
+
+export function createDefaultGridSettings(): BoardGridSettings {
+  return {
+    visible: false,
+    type: 'grid',
+    color: '#94A3B8',
+    opacity: 0.35,
+    spacing: 40,
+  };
+}
+
+export function resolveBoardGridSettings(
+  grid?: Partial<BoardGridSettings> | null
+): BoardGridSettings {
+  const def = createDefaultGridSettings();
+  if (!grid) return def;
+  const type: BoardGridType =
+    grid.type === 'grid' || grid.type === 'ruled' || grid.type === 'dot'
+      ? grid.type
+      : def.type;
+  const opacity =
+    typeof grid.opacity === 'number' && Number.isFinite(grid.opacity)
+      ? Math.min(1, Math.max(0.05, grid.opacity))
+      : def.opacity;
+  const spacing =
+    typeof grid.spacing === 'number' && Number.isFinite(grid.spacing)
+      ? Math.min(160, Math.max(16, Math.round(grid.spacing)))
+      : def.spacing;
+  return {
+    visible: typeof grid.visible === 'boolean' ? grid.visible : def.visible,
+    type,
+    color:
+      typeof grid.color === 'string' && grid.color.trim().length > 0
+        ? grid.color.trim()
+        : def.color,
+    opacity,
+    spacing,
+  };
+}
+
 export function createNewBoard(title: string): BoardRecord {
   const now = Date.now();
   return {
@@ -164,6 +226,7 @@ export function createNewBoard(title: string): BoardRecord {
     updatedAt: now,
     camera: createDefaultCamera(),
     backgroundColor: DEFAULT_CANVAS_BG,
+    grid: createDefaultGridSettings(),
     layers: createDefaultLayers(),
   };
 }

@@ -7,6 +7,7 @@ import React, {
   useState,
 } from 'react';
 import {
+  BoardGridSettings,
   BoardRecord,
   BrushSettings,
   CameraState,
@@ -24,6 +25,7 @@ import {
   ToolType,
   createDefaultCamera,
   createNewBoard,
+  resolveBoardGridSettings,
   resolveSelectionTargetLayerIds,
 } from './types/board';
 import {
@@ -512,7 +514,8 @@ export default function App() {
             viewportRef.current.vh,
             nextBoard.camera,
             nextBoard.layers,
-            nextBoard.backgroundColor
+            nextBoard.backgroundColor,
+            resolveBoardGridSettings(nextBoard.grid)
           ),
         };
       }
@@ -595,14 +598,41 @@ export default function App() {
     };
   }, [requestRender]);
 
-  // Viewport resize listener
+  // Viewport resize listener (keeps canvas backing store 1:1 with CSS box across mobile/tablet/desktop)
   useEffect(() => {
-    const handleResize = () => {
-      setViewport({vw: window.innerWidth, vh: window.innerHeight});
+    const syncViewportSize = () => {
+      const canvasEl = canvasRef.current;
+      const nextVw = Math.max(
+        1,
+        Math.round(canvasEl?.clientWidth || window.innerWidth)
+      );
+      const nextVh = Math.max(
+        1,
+        Math.round(canvasEl?.clientHeight || window.innerHeight)
+      );
+      setViewport((prev) =>
+        prev.vw === nextVw && prev.vh === nextVh
+          ? prev
+          : {vw: nextVw, vh: nextVh}
+      );
       requestRender();
     };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+
+    syncViewportSize();
+    window.addEventListener('resize', syncViewportSize);
+    window.visualViewport?.addEventListener('resize', syncViewportSize);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && canvasRef.current) {
+      observer = new ResizeObserver(syncViewportSize);
+      observer.observe(canvasRef.current);
+    }
+
+    return () => {
+      window.removeEventListener('resize', syncViewportSize);
+      window.visualViewport?.removeEventListener('resize', syncViewportSize);
+      observer?.disconnect();
+    };
   }, [requestRender]);
 
   // Flush dirty tiles when tab hides or page closes
@@ -640,7 +670,8 @@ export default function App() {
             viewportRef.current.vh,
             cameraRef.current,
             board.layers,
-            board.backgroundColor
+            board.backgroundColor,
+            resolveBoardGridSettings(board.grid)
           );
           needsRenderRef.current = false;
         }
@@ -651,13 +682,14 @@ export default function App() {
     return () => window.cancelAnimationFrame(rafId);
   }, []);
 
-  // Trigger render whenever camera, layers, or board background color changes
+  // Trigger render whenever camera, layers, board background color, or grid changes
   useEffect(() => {
     requestRender();
   }, [
     camera,
     activeBoard?.layers,
     activeBoard?.backgroundColor,
+    activeBoard?.grid,
     viewport,
     requestRender,
   ]);
@@ -902,7 +934,8 @@ export default function App() {
       viewportRef.current.vh,
       cameraRef.current,
       current.layers,
-      current.backgroundColor
+      current.backgroundColor,
+      resolveBoardGridSettings(current.grid)
     );
     const updated: BoardRecord = {
       ...current,
@@ -1495,6 +1528,26 @@ export default function App() {
         const updated = {
           ...prev,
           backgroundColor: color,
+          updatedAt: Date.now(),
+        };
+        activeBoardRef.current = updated;
+        scheduleBoardSave(updated, true);
+        return updated;
+      });
+      requestRender();
+    },
+    [requestRender, scheduleBoardSave]
+  );
+
+  const handleUpdateBoardGrid = useCallback(
+    (partial: Partial<BoardGridSettings>) => {
+      setActiveBoard((prev) => {
+        if (!prev) return prev;
+        const currentGrid = resolveBoardGridSettings(prev.grid);
+        const nextGrid = resolveBoardGridSettings({...currentGrid, ...partial});
+        const updated: BoardRecord = {
+          ...prev,
+          grid: nextGrid,
           updatedAt: Date.now(),
         };
         activeBoardRef.current = updated;
@@ -3030,6 +3083,7 @@ export default function App() {
           onRenameLayer={handleRenameLayer}
           onClearLayer={handleClearLayer}
           onChangeBackgroundColor={handleChangeBackgroundColor}
+          onUpdateBoardGrid={handleUpdateBoardGrid}
           onUndo={handleUndo}
           onRedo={handleRedo}
           onZoomStep={handleZoomStep}
@@ -3109,6 +3163,7 @@ export default function App() {
           isOpen={showExportModal}
           boardTitle={activeBoard.title}
           backgroundColor={activeBoard.backgroundColor}
+          grid={resolveBoardGridSettings(activeBoard.grid)}
           scope={exportScope}
           cropRect={cropRect}
           vw={viewport.vw}

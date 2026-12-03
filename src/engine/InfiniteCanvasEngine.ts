@@ -1,4 +1,5 @@
 import {
+  BoardGridSettings,
   BrushSettings,
   CameraState,
   CropRectScreen,
@@ -227,6 +228,7 @@ export class InfiniteCanvasEngine {
   private floatingTransform: FloatingTransformBuffer | null = null;
   private pencilStampTemplate: HTMLCanvasElement;
   private tintedPencilCache = new Map<string, HTMLCanvasElement>();
+  private stitchCanvas: HTMLCanvasElement | null = null;
   private persistTimer: number | null = null;
   private onHistoryChange?: () => void;
   private onDirtyChange?: () => void;
@@ -1027,6 +1029,190 @@ export class InfiniteCanvasEngine {
     return this.floatingTransform !== null;
   }
 
+  /**
+   * Acquires and reuses an offscreen scratch canvas sized to hold at least
+   * reqW x reqH pixels without reallocating every frame. Shrinks back down
+   * when drastically oversized to keep mobile GPU memory usage low.
+   */
+  private acquireStitchCanvas(
+    reqW: number,
+    reqH: number
+  ): HTMLCanvasElement | null {
+    const safeW = Math.max(1, Math.ceil(reqW));
+    const safeH = Math.max(1, Math.ceil(reqH));
+    if (!this.stitchCanvas) {
+      this.stitchCanvas = document.createElement('canvas');
+      this.stitchCanvas.width = safeW;
+      this.stitchCanvas.height = safeH;
+      return this.stitchCanvas;
+    }
+
+    const curW = this.stitchCanvas.width;
+    const curH = this.stitchCanvas.height;
+    const needsGrow = curW < safeW || curH < safeH;
+    const drasticallyOversized =
+      (curW > 1536 && curW > safeW * 2.5) ||
+      (curH > 1536 && curH > safeH * 2.5);
+
+    if (needsGrow || drasticallyOversized) {
+      this.stitchCanvas.width = safeW;
+      this.stitchCanvas.height = safeH;
+    }
+    return this.stitchCanvas;
+  }
+
+  /**
+   * Composites all visible tiles of a tile map onto `ctx` without 512px
+   * tile-boundary seams or semi-transparent double-blending.
+   *
+   * - 0 visible tiles: no-op
+   * - 1 visible tile: fast direct draw
+   * - 2+ visible tiles: stitches tiles at exact integer grid coordinates
+   *   (zero rotation, zero subpixel offset, power-of-2 integer tile step)
+   *   onto a reusable scratch canvas, then blits once under the active
+   *   camera/scale/rotation/opacity transform.
+   */
+  private drawTileMapSeamless(
+    ctx: CanvasRenderingContext2D,
+    tileMap: Map<string, HTMLCanvasElement> | null | undefined,
+    range: {minTx: number; maxTx: number; minTy: number; maxTy: number},
+    options?: {
+      maxStitchDim?: number;
+      desiredScreenScale?: number;
+    }
+  ): void {
+    if (!tileMap || tileMap.size === 0) return;
+
+    const {minTx, maxTx, minTy, maxTy} = range;
+    if (minTx > maxTx || minTy > maxTy) return;
+
+    const visibleTiles: Array<{tx: number; ty: number; tile: HTMLCanvasElement}> =
+      [];
+    let usedMinTx = Infinity;
+    let usedMaxTx = -Infinity;
+    let usedMinTy = Infinity;
+    let usedMaxTy = -Infinity;
+
+    const rangeCells = (maxTx - minTx + 1) * (maxTy - minTy + 1);
+    if (tileMap.size <= rangeCells) {
+      for (const [key, tile] of tileMap.entries()) {
+        const {tx, ty} = parseTileLocalKey(key);
+        if (tx < minTx || tx > maxTx || ty < minTy || ty > maxTy) continue;
+        visibleTiles.push({tx, ty, tile});
+        if (tx < usedMinTx) usedMinTx = tx;
+        if (tx > usedMaxTx) usedMaxTx = tx;
+        if (ty < usedMinTy) usedMinTy = ty;
+        if (ty > usedMaxTy) usedMaxTy = ty;
+      }
+    } else {
+      for (let ty = minTy; ty <= maxTy; ty++) {
+        for (let tx = minTx; tx <= maxTx; tx++) {
+          const tile = tileMap.get(tileLocalKey(tx, ty));
+          if (!tile) continue;
+          visibleTiles.push({tx, ty, tile});
+          if (tx < usedMinTx) usedMinTx = tx;
+          if (tx > usedMaxTx) usedMaxTx = tx;
+          if (ty < usedMinTy) usedMinTy = ty;
+          if (ty > usedMaxTy) usedMaxTy = ty;
+        }
+      }
+    }
+
+    if (visibleTiles.length === 0) return;
+
+    // Fast path: a single visible tile has no internal seams
+    if (visibleTiles.length === 1) {
+      const only = visibleTiles[0];
+      ctx.drawImage(only.tile, only.tx * TILE_SIZE, only.ty * TILE_SIZE);
+      return;
+    }
+
+    const cols = usedMaxTx - usedMinTx + 1;
+    const rows = usedMaxTy - usedMinTy + 1;
+    const maxStitchDim = options?.maxStitchDim ?? 2560;
+    const desiredScreenScale = options?.desiredScreenScale;
+
+    // Pick exact power-of-2 integer divisor (1, 2, 4, 8, 16, 32) so tileStep is
+    // always an integer (512, 256, 128, 64, 32, 16) with zero subpixel gaps.
+    let div = 1;
+    while (
+      div < 32 &&
+      (cols * (TILE_SIZE / div) > maxStitchDim ||
+        rows * (TILE_SIZE / div) > maxStitchDim)
+    ) {
+      div *= 2;
+    }
+
+    if (desiredScreenScale && desiredScreenScale > 0) {
+      while (
+        div < 16 &&
+        1 / (div * 2) >= desiredScreenScale * 1.15 &&
+        TILE_SIZE / (div * 2) >= 32
+      ) {
+        div *= 2;
+      }
+    }
+
+    const tileStep = TILE_SIZE / div;
+    const stitchW = cols * tileStep;
+    const stitchH = rows * tileStep;
+    const stitchCanvas = this.acquireStitchCanvas(stitchW, stitchH);
+    const stitchCtx = stitchCanvas?.getContext('2d');
+
+    if (!stitchCanvas || !stitchCtx) {
+      // Safe fallback if offscreen context is unavailable
+      for (const item of visibleTiles) {
+        ctx.drawImage(item.tile, item.tx * TILE_SIZE, item.ty * TILE_SIZE);
+      }
+      return;
+    }
+
+    stitchCtx.setTransform(1, 0, 0, 1, 0, 0);
+    stitchCtx.globalAlpha = 1;
+    stitchCtx.globalCompositeOperation = 'source-over';
+    // Clear full backing buffer so pooled areas outside stitchW x stitchH never bleed
+    stitchCtx.clearRect(0, 0, stitchCanvas.width, stitchCanvas.height);
+
+    if (div === 1) {
+      stitchCtx.imageSmoothingEnabled = false;
+      for (const item of visibleTiles) {
+        const dx = (item.tx - usedMinTx) * TILE_SIZE;
+        const dy = (item.ty - usedMinTy) * TILE_SIZE;
+        stitchCtx.drawImage(item.tile, dx, dy);
+      }
+    } else {
+      stitchCtx.imageSmoothingEnabled = true;
+      stitchCtx.imageSmoothingQuality = 'medium';
+      for (const item of visibleTiles) {
+        const dx = (item.tx - usedMinTx) * tileStep;
+        const dy = (item.ty - usedMinTy) * tileStep;
+        stitchCtx.drawImage(
+          item.tile,
+          0,
+          0,
+          TILE_SIZE,
+          TILE_SIZE,
+          dx,
+          dy,
+          tileStep,
+          tileStep
+        );
+      }
+    }
+
+    ctx.drawImage(
+      stitchCanvas,
+      0,
+      0,
+      stitchW,
+      stitchH,
+      usedMinTx * TILE_SIZE,
+      usedMinTy * TILE_SIZE,
+      cols * TILE_SIZE,
+      rows * TILE_SIZE
+    );
+  }
+
   private drawAcrossTiles(
     layerId: LayerId,
     bounds: {minX: number; minY: number; maxX: number; maxY: number},
@@ -1612,14 +1798,10 @@ export class InfiniteCanvasEngine {
       sCtx.scale(scale, scale);
       sCtx.translate(-sourceBounds.minX, -sourceBounds.minY);
       this.applyPolygonClip(sCtx, region.worldPoints);
-      for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
-        for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
-          const tile = layerMap.get(tileLocalKey(tx, ty));
-          if (tile) {
-            sCtx.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
-          }
-        }
-      }
+      this.drawTileMapSeamless(sCtx, layerMap, tileRange, {
+        maxStitchDim: 3072,
+        desiredScreenScale: scale,
+      });
       sCtx.restore();
 
       const hasPixels = canvasHasVisiblePixels(sourceCanvas);
@@ -1793,22 +1975,16 @@ export class InfiniteCanvasEngine {
     const wCtx = workCanvas.getContext('2d', {willReadFrequently: true});
     if (!wCtx) return false;
 
-    // Composite active layer tiles into the working grid
+    // Composite active layer tiles seamlessly into the working grid
     const tileRange = getTileRangeForBounds({minX, minY, maxX, maxY});
     const layerMap = this.layerTiles.get(layerId);
     wCtx.save();
     wCtx.scale(scale, scale);
     wCtx.translate(-minX, -minY);
-    if (layerMap) {
-      for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
-        for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
-          const tile = layerMap.get(tileLocalKey(tx, ty));
-          if (tile) {
-            wCtx.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
-          }
-        }
-      }
-    }
+    this.drawTileMapSeamless(wCtx, layerMap, tileRange, {
+      maxStitchDim: 3072,
+      desiredScreenScale: scale,
+    });
     wCtx.restore();
 
     const sx = clamp(Math.floor((startWorld.x - minX) * scale), 0, gridW - 1);
@@ -1955,13 +2131,84 @@ export class InfiniteCanvasEngine {
     return true;
   }
 
+  private drawBoardGrid(
+    ctx: CanvasRenderingContext2D,
+    worldBounds: WorldBounds,
+    screenScale: number,
+    grid?: BoardGridSettings
+  ): void {
+    if (!grid || !grid.visible || grid.opacity <= 0) return;
+
+    const safeScale = Math.max(0.05, screenScale);
+    const baseSpacing = clamp(Math.round(grid.spacing || 40), 16, 160);
+    const minScreenGap = grid.type === 'dot' ? 10 : 8;
+
+    let step = baseSpacing;
+    while (step * safeScale < minScreenGap && step < baseSpacing * 64) {
+      step *= 2;
+    }
+
+    const spanX = Math.max(1, worldBounds.maxX - worldBounds.minX);
+    const spanY = Math.max(1, worldBounds.maxY - worldBounds.minY);
+    const maxLinesPerAxis = grid.type === 'dot' ? 140 : 320;
+    while (
+      (spanX / step > maxLinesPerAxis || spanY / step > maxLinesPerAxis) &&
+      step < baseSpacing * 256
+    ) {
+      step *= 2;
+    }
+
+    const startX = Math.floor(worldBounds.minX / step) * step;
+    const endX = Math.ceil(worldBounds.maxX / step) * step;
+    const startY = Math.floor(worldBounds.minY / step) * step;
+    const endY = Math.ceil(worldBounds.maxY / step) * step;
+
+    ctx.save();
+    ctx.globalAlpha = clamp(grid.opacity, 0.05, 1);
+
+    if (grid.type === 'grid' || grid.type === 'ruled') {
+      ctx.strokeStyle = grid.color;
+      ctx.lineWidth = 1 / safeScale;
+      ctx.beginPath();
+
+      if (grid.type === 'grid') {
+        for (let x = startX; x <= endX; x += step) {
+          ctx.moveTo(x, worldBounds.minY);
+          ctx.lineTo(x, worldBounds.maxY);
+        }
+      }
+      for (let y = startY; y <= endY; y += step) {
+        ctx.moveTo(worldBounds.minX, y);
+        ctx.lineTo(worldBounds.maxX, y);
+      }
+
+      ctx.stroke();
+    } else if (grid.type === 'dot') {
+      ctx.fillStyle = grid.color;
+      const dotRadius =
+        clamp(1.25 * Math.sqrt(Math.max(0.25, safeScale)), 1.0, 2.2) /
+        safeScale;
+      ctx.beginPath();
+      for (let y = startY; y <= endY; y += step) {
+        for (let x = startX; x <= endX; x += step) {
+          ctx.moveTo(x + dotRadius, y);
+          ctx.arc(x, y, dotRadius, 0, Math.PI * 2);
+        }
+      }
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
   public renderToViewport(
     canvas: HTMLCanvasElement,
     vw: number,
     vh: number,
     camera: CameraState,
     layers: LayerConfig[],
-    backgroundColor = '#FFFFFF'
+    backgroundColor = '#FFFFFF',
+    grid?: BoardGridSettings
   ): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const targetW = Math.max(1, Math.round(vw * dpr));
@@ -1987,6 +2234,11 @@ export class InfiniteCanvasEngine {
     ctx.rotate(camera.rotation);
     ctx.translate(-camera.x, -camera.y);
 
+    const visibleBounds = getVisibleWorldBounds(vw, vh, camera, 32);
+
+    // Procedural board ruling lines (underneath all paint layers, locked to paper world space)
+    this.drawBoardGrid(ctx, visibleBounds, camera.zoom, grid);
+
     // Subtle luminance-adaptive origin anchor mark at world (0,0)
     const bgRgb = hexToRgb(backgroundColor);
     const luminance = 0.299 * bgRgb.r + 0.587 * bgRgb.g + 0.114 * bgRgb.b;
@@ -2005,8 +2257,8 @@ export class InfiniteCanvasEngine {
     ctx.stroke();
     ctx.restore();
 
-    const visibleBounds = getVisibleWorldBounds(vw, vh, camera, 32);
-    const {minTx, maxTx, minTy, maxTy} = getTileRangeForBounds(visibleBounds);
+    const visibleTileRange = getTileRangeForBounds(visibleBounds);
+    const screenScale = camera.zoom * dpr;
 
     for (const layer of layers) {
       if (!layer.visible || layer.opacity <= 0) continue;
@@ -2014,16 +2266,10 @@ export class InfiniteCanvasEngine {
 
       ctx.save();
       ctx.globalAlpha = layer.opacity;
-      if (tileMap && tileMap.size > 0) {
-        for (let ty = minTy; ty <= maxTy; ty++) {
-          for (let tx = minTx; tx <= maxTx; tx++) {
-            const tile = tileMap.get(tileLocalKey(tx, ty));
-            if (tile) {
-              ctx.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
-            }
-          }
-        }
-      }
+      this.drawTileMapSeamless(ctx, tileMap, visibleTileRange, {
+        maxStitchDim: 2560,
+        desiredScreenScale: screenScale,
+      });
 
       // Live watercolor preview layer before stroke commits
       if (
@@ -2033,12 +2279,15 @@ export class InfiniteCanvasEngine {
       ) {
         ctx.globalAlpha =
           layer.opacity * clamp(this.activeStroke.settings.opacity, 0.08, 0.92);
-        for (const [lKey, wTile] of this.activeStroke.watercolorTiles.entries()) {
-          const {tx, ty} = parseTileLocalKey(lKey);
-          if (tx >= minTx && tx <= maxTx && ty >= minTy && ty <= maxTy) {
-            ctx.drawImage(wTile, tx * TILE_SIZE, ty * TILE_SIZE);
+        this.drawTileMapSeamless(
+          ctx,
+          this.activeStroke.watercolorTiles,
+          visibleTileRange,
+          {
+            maxStitchDim: 2560,
+            desiredScreenScale: screenScale,
           }
-        }
+        );
       }
 
       // Live floating selection transform preview at each target layer's exact z-order
@@ -2069,7 +2318,7 @@ export class InfiniteCanvasEngine {
 
   /**
    * Exports either the entire current viewport OR a user-selected screen crop rect.
-   * Respects current zoom, pan, rotation, layer visibility, and opacity.
+   * Respects current zoom, pan, rotation, layer visibility, opacity, and optional ruling lines.
    */
   public async exportImage(params: {
     cropRect: CropRectScreen | null;
@@ -2080,6 +2329,8 @@ export class InfiniteCanvasEngine {
     format: ExportFormat;
     includeBackground: boolean;
     backgroundColor: string;
+    grid?: BoardGridSettings;
+    includeGrid?: boolean;
   }): Promise<{blob: Blob; width: number; height: number; previewUrl: string}> {
     const {
       cropRect,
@@ -2090,6 +2341,8 @@ export class InfiniteCanvasEngine {
       format,
       includeBackground,
       backgroundColor,
+      grid,
+      includeGrid,
     } = params;
     const rect: CropRectScreen = cropRect ?? {x: 0, y: 0, width: vw, height: vh};
 
@@ -2132,7 +2385,12 @@ export class InfiniteCanvasEngine {
       camera
     );
     const bounds = getBoundsOfPoints(worldCorners);
-    const {minTx, maxTx, minTy, maxTy} = getTileRangeForBounds(bounds, 1);
+
+    if (includeGrid && grid?.visible) {
+      this.drawBoardGrid(ctx, bounds, camera.zoom, grid);
+    }
+
+    const exportTileRange = getTileRangeForBounds(bounds, 1);
 
     for (const layer of layers) {
       if (!layer.visible || layer.opacity <= 0) continue;
@@ -2141,14 +2399,9 @@ export class InfiniteCanvasEngine {
 
       ctx.save();
       ctx.globalAlpha = layer.opacity;
-      for (let ty = minTy; ty <= maxTy; ty++) {
-        for (let tx = minTx; tx <= maxTx; tx++) {
-          const tile = tileMap.get(tileLocalKey(tx, ty));
-          if (tile) {
-            ctx.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
-          }
-        }
-      }
+      this.drawTileMapSeamless(ctx, tileMap, exportTileRange, {
+        maxStitchDim: 3072,
+      });
       ctx.restore();
     }
 
@@ -2169,7 +2422,8 @@ export class InfiniteCanvasEngine {
     vh: number,
     camera: CameraState,
     layers: LayerConfig[],
-    backgroundColor = '#FFFFFF'
+    backgroundColor = '#FFFFFF',
+    grid?: BoardGridSettings
   ): string {
     const thumbW = 320;
     const thumbH = 200;
@@ -2192,22 +2446,21 @@ export class InfiniteCanvasEngine {
     ctx.translate(-camera.x, -camera.y);
 
     const visibleBounds = getVisibleWorldBounds(vw, vh, camera, 120);
-    const {minTx, maxTx, minTy, maxTy} = getTileRangeForBounds(visibleBounds);
+    this.drawBoardGrid(ctx, visibleBounds, camera.zoom * fitScale, grid);
+
+    const thumbTileRange = getTileRangeForBounds(visibleBounds);
+    const thumbScale = camera.zoom * fitScale;
 
     for (const layer of layers) {
       if (!layer.visible || layer.opacity <= 0) continue;
       const tileMap = this.layerTiles.get(layer.id);
-      if (!tileMap) continue;
+      if (!tileMap || tileMap.size === 0) continue;
       ctx.save();
       ctx.globalAlpha = layer.opacity;
-      for (let ty = minTy; ty <= maxTy; ty++) {
-        for (let tx = minTx; tx <= maxTx; tx++) {
-          const tile = tileMap.get(tileLocalKey(tx, ty));
-          if (tile) {
-            ctx.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
-          }
-        }
-      }
+      this.drawTileMapSeamless(ctx, tileMap, thumbTileRange, {
+        maxStitchDim: 1536,
+        desiredScreenScale: thumbScale,
+      });
       ctx.restore();
     }
 
@@ -2226,7 +2479,8 @@ export class InfiniteCanvasEngine {
   }
 
   public async flushDirtyTiles(): Promise<void> {
-    if (!this.boardId || this.dirtyTileKeys.size === 0) return;
+    const targetBoardId = this.boardId;
+    if (!targetBoardId || this.dirtyTileKeys.size === 0) return;
 
     const pendingKeys = Array.from(this.dirtyTileKeys);
     this.dirtyTileKeys.clear();
@@ -2235,12 +2489,22 @@ export class InfiniteCanvasEngine {
     const toDelete: string[] = [];
     const now = Date.now();
 
+    // Snapshot tile references synchronously before async blob encoding so
+    // a board switch mid-flush can never mis-key or drop another board's tiles.
+    const snapshotJobs: Array<{
+      layerId: LayerId;
+      tx: number;
+      ty: number;
+      dbKey: string;
+      tile: HTMLCanvasElement;
+    }> = [];
+
     for (const composite of pendingKeys) {
       const [layerIdStr, txStr, tyStr] = composite.split('|');
       const layerId = layerIdStr as LayerId;
       const tx = Number(txStr);
       const ty = Number(tyStr);
-      const dbKey = makeTileDbKey(this.boardId, layerId, tx, ty);
+      const dbKey = makeTileDbKey(targetBoardId, layerId, tx, ty);
       const layerMap = this.layerTiles.get(layerId);
       const tile = layerMap?.get(tileLocalKey(tx, ty));
 
@@ -2250,14 +2514,18 @@ export class InfiniteCanvasEngine {
         continue;
       }
 
-      const blob = await canvasToBlob(tile, 'image/png');
+      snapshotJobs.push({layerId, tx, ty, dbKey, tile});
+    }
+
+    for (const job of snapshotJobs) {
+      const blob = await canvasToBlob(job.tile, 'image/png');
       if (blob) {
         toSave.push({
-          key: dbKey,
-          boardId: this.boardId,
-          layerId,
-          tx,
-          ty,
+          key: job.dbKey,
+          boardId: targetBoardId,
+          layerId: job.layerId,
+          tx: job.tx,
+          ty: job.ty,
           blob,
           updatedAt: now,
         });
@@ -2265,6 +2533,8 @@ export class InfiniteCanvasEngine {
     }
 
     await saveTilesBatch(toSave, toDelete);
-    this.onDirtyChange?.();
+    if (this.boardId === targetBoardId) {
+      this.onDirtyChange?.();
+    }
   }
 }
