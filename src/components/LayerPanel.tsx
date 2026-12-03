@@ -6,6 +6,7 @@ import {
   EyeOff,
   Grid3x3,
   Grip,
+  ImagePlus,
   Lock,
   LockOpen,
   Pencil,
@@ -19,6 +20,7 @@ import {
   GRID_COLOR_PRESETS,
   LayerConfig,
   LayerId,
+  isLayerEditable,
 } from '../types/board';
 
 const GRID_TYPE_OPTIONS: ReadonlyArray<{
@@ -42,6 +44,8 @@ interface LayerPanelProps {
   onChangeOpacity: (id: LayerId, opacity: number) => void;
   onRenameLayer: (id: LayerId, newName: string) => void;
   onClearLayer: (id: LayerId) => void;
+  onRequestInsertImage: (id: LayerId) => void;
+  onDropImagesOnLayer: (id: LayerId, files: FileList) => void;
   onChangeBackgroundColor: (color: string) => void;
   onUpdateGrid: (partial: Partial<BoardGridSettings>) => void;
   onClose?: () => void;
@@ -58,6 +62,8 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   onChangeOpacity,
   onRenameLayer,
   onClearLayer,
+  onRequestInsertImage,
+  onDropImagesOnLayer,
   onChangeBackgroundColor,
   onUpdateGrid,
   onClose,
@@ -65,11 +71,13 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   const [editingId, setEditingId] = useState<LayerId | null>(null);
   const [draftName, setDraftName] = useState('');
   const [confirmClearId, setConfirmClearId] = useState<LayerId | null>(null);
+  const [dragOverLayerId, setDragOverLayerId] = useState<LayerId | null>(null);
 
   // Display top-to-bottom: Layer 4 -> Layer 3 -> Layer 2 -> Layer 1
   const orderedLayers = [...layers].reverse();
   const activeLayer =
     layers.find((l) => l.id === activeLayerId) ?? layers[0];
+  const activeLayerEditable = isLayerEditable(activeLayer);
 
   const startEditing = (layer: LayerConfig) => {
     setEditingId(layer.id);
@@ -86,14 +94,14 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   };
 
   return (
-    <div className="w-[272px] sm:w-[288px] max-h-[calc(100dvh-148px)] overflow-y-auto rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/8 p-4 text-zinc-900">
+    <div className="w-[288px] sm:w-[304px] max-h-[calc(100dvh-148px)] overflow-y-auto rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/8 p-4 text-zinc-900">
       <div className="flex items-center justify-between pb-3 border-b border-zinc-100">
         <div>
           <h2 className="text-sm font-semibold tracking-tight text-zinc-900">
             レイヤー
           </h2>
           <p className="text-[11px] text-zinc-500 mt-0.5">
-            固定 4 層 · 名称変更のみ可能
+            固定 4 層 · 各層へ画像を挿入・ドロップ可
           </p>
         </div>
         {onClose && (
@@ -113,6 +121,8 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
         {orderedLayers.map((layer) => {
           const isActive = layer.id === activeLayerId;
           const isEditing = editingId === layer.id;
+          const editable = isLayerEditable(layer);
+          const isDragOver = dragOverLayerId === layer.id;
 
           return (
             <div
@@ -120,18 +130,47 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
               onClick={() => {
                 if (!isEditing) onSelectLayer(layer.id);
               }}
-              className={`group flex items-center gap-2 rounded-xl px-2.5 py-1.5 min-h-[46px] border transition-colors cursor-pointer ${
-                isActive
-                  ? 'bg-zinc-900 text-white border-zinc-900'
-                  : 'bg-zinc-50/70 text-zinc-800 border-transparent hover:bg-zinc-100'
+              onDragOver={(e) => {
+                if (!e.dataTransfer?.types?.includes('Files')) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = editable ? 'copy' : 'none';
+                if (dragOverLayerId !== layer.id) {
+                  setDragOverLayerId(layer.id);
+                }
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                  setDragOverLayerId((cur) => (cur === layer.id ? null : cur));
+                }
+              }}
+              onDrop={(e) => {
+                if (!e.dataTransfer?.files?.length) return;
+                e.preventDefault();
+                e.stopPropagation();
+                setDragOverLayerId(null);
+                onDropImagesOnLayer(layer.id, e.dataTransfer.files);
+              }}
+              className={`group flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 min-h-[46px] border transition-colors cursor-pointer ${
+                isDragOver
+                  ? editable
+                    ? 'bg-blue-50 text-blue-950 border-blue-500 ring-2 ring-blue-500/25'
+                    : 'bg-amber-50 text-amber-950 border-amber-400 ring-2 ring-amber-400/25'
+                  : isActive
+                    ? 'bg-zinc-900 text-white border-zinc-900'
+                    : 'bg-zinc-50/70 text-zinc-800 border-transparent hover:bg-zinc-100'
               }`}
             >
               {/* Fixed Layer Number */}
               <span
                 className={`w-6 h-6 shrink-0 rounded-md flex items-center justify-center text-xs font-mono font-semibold tabular-nums ${
-                  isActive
-                    ? 'bg-white/15 text-white'
-                    : 'bg-zinc-200/80 text-zinc-700'
+                  isDragOver
+                    ? editable
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-amber-500 text-white'
+                    : isActive
+                      ? 'bg-white/15 text-white'
+                      : 'bg-zinc-200/80 text-zinc-700'
                 }`}
               >
                 {layer.index}
@@ -193,6 +232,38 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                 )}
               </div>
 
+              {/* Quick Per-Layer Image Insert Trigger */}
+              {!isEditing && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRequestInsertImage(layer.id);
+                  }}
+                  aria-label={`${layer.name}に画像を挿入`}
+                  title={
+                    editable
+                      ? `${layer.name}に画像を挿入（ドロップも可）`
+                      : !layer.visible
+                        ? '非表示のため画像挿入不可'
+                        : 'ロック中のため画像挿入不可'
+                  }
+                  className={`min-w-[32px] min-h-[34px] flex items-center justify-center rounded-lg transition-colors ${
+                    !editable
+                      ? isActive
+                        ? 'text-zinc-500 opacity-50'
+                        : 'text-zinc-300 opacity-60'
+                      : isDragOver
+                        ? 'text-blue-700 bg-blue-100'
+                        : isActive
+                          ? 'text-zinc-300 hover:text-white hover:bg-white/10'
+                          : 'text-zinc-500 hover:text-zinc-900 hover:bg-zinc-200/70'
+                  }`}
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                </button>
+              )}
+
               {/* Rename Trigger */}
               {!isEditing && (
                 <button
@@ -203,8 +274,8 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                   }}
                   aria-label={`${layer.name}の名称を変更`}
                   title="名称を変更"
-                  className={`min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg transition-colors ${
-                    isActive
+                  className={`min-w-[30px] min-h-[34px] flex items-center justify-center rounded-lg transition-colors ${
+                    isActive && !isDragOver
                       ? 'text-zinc-300 hover:text-white hover:bg-white/10'
                       : 'text-zinc-400 hover:text-zinc-800 hover:bg-zinc-200/70'
                   }`}
@@ -308,55 +379,80 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
           />
         </div>
 
-        {confirmClearId === activeLayer.id && !activeLayer.locked ? (
-          <div className="flex items-center justify-between gap-2 rounded-xl bg-red-50 border border-red-200 px-3 py-2">
-            <span className="text-[11px] font-medium text-red-700">
-              描画をすべて消去しますか？
-            </span>
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setConfirmClearId(null)}
-                className="px-2 py-1 text-[11px] font-medium text-zinc-700 rounded-md hover:bg-white transition-colors"
-              >
-                戻る
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onClearLayer(activeLayer.id);
-                  setConfirmClearId(null);
-                }}
-                className="px-2.5 py-1 text-[11px] font-semibold text-white bg-red-600 rounded-md hover:bg-red-700 transition-colors"
-              >
-                消去
-              </button>
-            </div>
-          </div>
-        ) : (
+        <div className="space-y-2">
           <button
             type="button"
-            disabled={Boolean(activeLayer.locked)}
-            onClick={() => setConfirmClearId(activeLayer.id)}
-            className={`w-full min-h-[38px] flex items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition-colors ${
-              activeLayer.locked
-                ? 'border-zinc-200 text-zinc-400 bg-zinc-50 cursor-not-allowed'
-                : 'border-zinc-200 text-zinc-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50/50'
+            onClick={() => onRequestInsertImage(activeLayer.id)}
+            className={`w-full min-h-[40px] px-3 flex items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeLayerEditable
+                ? 'border-zinc-900 bg-zinc-900 text-white hover:bg-zinc-800 active:scale-[0.99]'
+                : 'border-zinc-200 bg-zinc-50 text-zinc-400 hover:bg-zinc-100'
             }`}
           >
-            {activeLayer.locked ? (
-              <>
-                <Lock className="w-3.5 h-3.5" />
-                <span>ロック中のためクリア不可</span>
-              </>
-            ) : (
-              <>
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>このレイヤーの描画をクリア</span>
-              </>
-            )}
+            <ImagePlus className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {activeLayerEditable
+                ? 'このレイヤーに画像を挿入'
+                : !activeLayer.visible
+                  ? '非表示のため画像挿入不可'
+                  : 'ロック中のため画像挿入不可'}
+            </span>
           </button>
-        )}
+
+          {confirmClearId === activeLayer.id && !activeLayer.locked ? (
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-red-50 border border-red-200 px-3 py-2">
+              <span className="text-[11px] font-medium text-red-700">
+                描画をすべて消去しますか？
+              </span>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearId(null)}
+                  className="px-2 py-1 text-[11px] font-medium text-zinc-700 rounded-md hover:bg-white transition-colors"
+                >
+                  戻る
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearLayer(activeLayer.id);
+                    setConfirmClearId(null);
+                  }}
+                  className="px-2.5 py-1 text-[11px] font-semibold text-white bg-red-600 rounded-md hover:bg-red-700 transition-colors"
+                >
+                  消去
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={Boolean(activeLayer.locked)}
+              onClick={() => setConfirmClearId(activeLayer.id)}
+              className={`w-full min-h-[38px] flex items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition-colors ${
+                activeLayer.locked
+                  ? 'border-zinc-200 text-zinc-400 bg-zinc-50 cursor-not-allowed'
+                  : 'border-zinc-200 text-zinc-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50/50'
+              }`}
+            >
+              {activeLayer.locked ? (
+                <>
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>ロック中のためクリア不可</span>
+                </>
+              ) : (
+                <>
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>このレイヤーの描画をクリア</span>
+                </>
+              )}
+            </button>
+          )}
+
+          <p className="text-[11px] text-zinc-400 leading-relaxed">
+            画像はキャンバス全面や各レイヤー行へのドラッグ＆ドロップでも挿入できます。
+          </p>
+        </div>
       </div>
 
       {/* Board Background Color (Paper Base — Non-Drawable) */}

@@ -6,13 +6,17 @@ import {
   DEFAULT_CANVAS_BG,
   DockPosition,
   FIXED_LAYER_IDS,
+  GlobalPressureSettings,
   LayerConfig,
   LayerId,
   TileRecord,
+  ToolBrushProfileMap,
   createDefaultCamera,
   createDefaultGridSettings,
   createDefaultLayers,
+  resolveToolBrushProfileMap,
 } from '../types/board';
+import {resolveGlobalPressureSettings} from '../engine/strokeDynamics';
 import {
   ShortcutMap,
   sanitizeShortcutMap,
@@ -34,6 +38,8 @@ export interface BackupAppSettings {
   shortcuts: ShortcutMap;
   dockPosition: DockPosition;
   stylusOnlyMode: boolean;
+  globalPressure?: GlobalPressureSettings;
+  toolBrushProfiles?: ToolBrushProfileMap;
 }
 
 interface ManifestTileEntry {
@@ -212,11 +218,22 @@ function sanitizeSettings(raw: unknown): BackupAppSettings | undefined {
       ? (obj.dockPosition as DockPosition)
       : 'bottom';
 
-  return {
+  const settings: BackupAppSettings = {
     shortcuts: sanitizeShortcutMap(obj.shortcuts),
     dockPosition: dockPos,
     stylusOnlyMode: Boolean(obj.stylusOnlyMode),
   };
+  if (obj.globalPressure && typeof obj.globalPressure === 'object') {
+    settings.globalPressure = resolveGlobalPressureSettings(
+      obj.globalPressure as Partial<GlobalPressureSettings>
+    );
+  }
+  if (obj.toolBrushProfiles && typeof obj.toolBrushProfiles === 'object') {
+    settings.toolBrushProfiles = resolveToolBrushProfileMap(
+      obj.toolBrushProfiles as Partial<ToolBrushProfileMap>
+    );
+  }
+  return settings;
 }
 
 function generateFreshBoardId(index: number): string {

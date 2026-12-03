@@ -23,6 +23,9 @@ export type ShortcutActionId =
   | 'resetView'
   | 'undo'
   | 'redo'
+  | 'copySelection'
+  | 'cutSelection'
+  | 'pasteSelection'
   | 'deselect'
   | 'exportImage'
   | 'toggleShortcuts';
@@ -324,6 +327,24 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     category: '編集・保存',
     label: 'やり直す',
     defaultBinding: {code: 'KeyZ', key: 'Z', mod: true, shift: true, alt: false},
+  },
+  {
+    id: 'copySelection',
+    category: '編集・保存',
+    label: '選択範囲をコピー',
+    defaultBinding: {code: 'KeyC', key: 'C', mod: true, shift: false, alt: false},
+  },
+  {
+    id: 'cutSelection',
+    category: '編集・保存',
+    label: '選択範囲を切り取り',
+    defaultBinding: {code: 'KeyX', key: 'X', mod: true, shift: false, alt: false},
+  },
+  {
+    id: 'pasteSelection',
+    category: '編集・保存',
+    label: 'クリップボードからペースト',
+    defaultBinding: {code: 'KeyV', key: 'V', mod: true, shift: false, alt: false},
   },
   {
     id: 'deselect',

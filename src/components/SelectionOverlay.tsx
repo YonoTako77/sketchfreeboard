@@ -2,15 +2,19 @@ import React, {useEffect, useRef, useState} from 'react';
 import {
   Check,
   ChevronDown,
-  Copy,
+  ClipboardCopy,
+  ClipboardPaste,
+  CopyPlus,
   FlipHorizontal2,
   FlipVertical2,
+  ImagePlus,
   Layers,
   Lock,
   Move,
   PaintBucket,
   RotateCcw,
   RotateCw,
+  Scissors,
   Trash2,
   X,
 } from 'lucide-react';
@@ -38,8 +42,12 @@ export interface ActiveTransformSession {
   targetLayerIds: LayerId[];
   sourceBounds: WorldBounds;
   originCenter: Point2D;
+  initialCenter?: Point2D;
+  initialRotation?: number;
   transform: SelectionTransform;
-  mode: 'move' | 'duplicate';
+  mode: 'move' | 'duplicate' | 'paste' | 'image';
+  queueIndex?: number;
+  queueTotal?: number;
 }
 
 interface SelectionOverlayProps {
@@ -48,6 +56,9 @@ interface SelectionOverlayProps {
   camera: CameraState;
   dockPosition: DockPosition;
   isDockCollapsed: boolean;
+  hasClipboard?: boolean;
+  copyShortcutHint?: string;
+  cutShortcutHint?: string;
   layers: readonly LayerConfig[];
   activeLayerId: LayerId;
   selectionLayerScope: SelectionLayerScope;
@@ -66,6 +77,8 @@ interface SelectionOverlayProps {
     e: React.PointerEvent
   ) => void;
   onEnterTransform: () => void;
+  onCopySelection: () => void;
+  onCutSelection: () => void;
   onFillSelection: () => void;
   onDuplicateSelection: () => void;
   onFlipHorizontalInstant: () => void;
@@ -75,6 +88,7 @@ interface SelectionOverlayProps {
   onFlipVertical: () => void;
   onResetTransform: () => void;
   onCancelTransform: () => void;
+  onAbortImageQueue?: () => void;
   onCommitTransform: () => void;
 }
 
@@ -97,6 +111,9 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   camera,
   dockPosition,
   isDockCollapsed,
+  hasClipboard = false,
+  copyShortcutHint,
+  cutShortcutHint,
   layers,
   activeLayerId,
   selectionLayerScope,
@@ -111,6 +128,8 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   onToggleSelectionCustomLayer,
   onStartTransformHandle,
   onEnterTransform,
+  onCopySelection,
+  onCutSelection,
   onFillSelection,
   onDuplicateSelection,
   onFlipHorizontalInstant,
@@ -120,6 +139,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   onFlipVertical,
   onResetTransform,
   onCancelTransform,
+  onAbortImageQueue,
   onCommitTransform,
 }) => {
   const [isTargetMenuOpen, setIsTargetMenuOpen] = useState(false);
@@ -186,15 +206,24 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
 
   const showActionBar = Boolean(anchorBounds && !hasDraft);
 
-  const safeTop = dockPosition === 'top' && !isDockCollapsed ? 82 : 14;
-  const safeBottom = dockPosition === 'bottom' && !isDockCollapsed ? 88 : 16;
+  const pasteBarAtTop = hasClipboard && !transformSession && dockPosition === 'bottom';
+  const pasteBarAtBottom = hasClipboard && !transformSession && dockPosition !== 'bottom';
+
+  const safeTop = Math.max(
+    dockPosition === 'top' && !isDockCollapsed ? 82 : 14,
+    pasteBarAtTop ? 80 : 14
+  );
+  const safeBottom = Math.max(
+    dockPosition === 'bottom' && !isDockCollapsed ? 88 : 16,
+    pasteBarAtBottom ? 80 : 16
+  );
   const safeLeft = dockPosition === 'left' && !isDockCollapsed ? 84 : 12;
   const safeRight = dockPosition === 'right' && !isDockCollapsed ? 84 : 12;
 
   const estimatedBarHeight = 54;
   const estimatedBarWidth = Math.min(
     vw - safeLeft - safeRight,
-    transformSession ? 410 : 540
+    transformSession ? 440 : 660
   );
 
   let barLeft = vw * 0.5;
@@ -235,6 +264,15 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   const targetCount = resolvedTargetLayerIds.length;
   const isMultiLayerMode = selectionLayerScope !== 'active';
   const activeLayerObj = layers.find((l) => l.id === activeLayerId);
+  const singleTargetLayerObj =
+    transformSession &&
+    (transformSession.mode === 'paste' || transformSession.mode === 'image')
+      ? layers.find((l) => l.id === transformSession.targetLayerIds[0])
+      : undefined;
+  const hasQueuedRemaining =
+    transformSession?.mode === 'image' &&
+    (transformSession.queueTotal ?? 0) > 1 &&
+    (transformSession.queueIndex ?? 0) < (transformSession.queueTotal ?? 0);
 
   const targetTriggerLabel =
     selectionLayerScope === 'active'
@@ -557,14 +595,14 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
               <p className="text-[11px] text-zinc-500 leading-relaxed pt-1 border-t border-zinc-100">
                 {selectionLayerScope === 'active'
                   ? `${activeLayerObj?.name ?? '現在のレイヤー'}のみ編集します。`
-                  : '移動・変形・反転・複製・消去を対象レイヤーへ一括反映します（塗りは現在のみ・非表示/ロックは自動保護）。'}
+                  : '移動・変形・コピー・切り取り・反転・複製・消去を対象レイヤーへ一括反映します（塗りは現在のみ・非表示/ロックは自動保護）。'}
               </p>
             </div>
           )}
 
           {/* Main Floating Action Bar */}
           <div
-            className="rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/12 p-1 flex items-center gap-0.5"
+            className="rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/12 p-1 flex items-center gap-0.5 overflow-x-auto max-w-[calc(100vw-24px)]"
             role="toolbar"
             aria-label={
               transformSession ? '選択範囲の変形メニュー' : '選択範囲の編集メニュー'
@@ -572,20 +610,63 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
           >
             {transformSession ? (
               <>
-                {transformSession.targetLayerIds.length > 1 && (
+                {transformSession.mode === 'paste' && singleTargetLayerObj && (
                   <>
                     <div
-                      className="px-2.5 flex items-center gap-1 text-xs font-medium text-zinc-600 whitespace-nowrap shrink-0"
-                      title={`${transformSession.targetLayerIds.length}枚のレイヤーを同時変形中`}
+                      className="px-2.5 flex items-center gap-1.5 text-xs font-medium text-zinc-600 whitespace-nowrap shrink-0"
+                      title={`${singleTargetLayerObj.name} へペースト配置中`}
                     >
-                      <Layers className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                      <ClipboardPaste className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                       <span className="font-mono tabular-nums text-zinc-900">
-                        {transformSession.targetLayerIds.length}層
+                        L{singleTargetLayerObj.index}
+                      </span>
+                      <span className="hidden sm:inline text-zinc-600">
+                        へ貼付
                       </span>
                     </div>
                     <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
                   </>
                 )}
+
+                {transformSession.mode === 'image' && singleTargetLayerObj && (
+                  <>
+                    <div
+                      className="px-2.5 flex items-center gap-1.5 text-xs font-medium text-zinc-600 whitespace-nowrap shrink-0"
+                      title={`${singleTargetLayerObj.name} へ画像挿入中`}
+                    >
+                      <ImagePlus className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                      <span className="font-mono tabular-nums text-zinc-900">
+                        L{singleTargetLayerObj.index}
+                      </span>
+                      <span className="hidden sm:inline text-zinc-600">
+                        へ画像
+                      </span>
+                      {(transformSession.queueTotal ?? 0) > 1 && (
+                        <span className="font-mono tabular-nums text-[11px] font-semibold text-blue-600">
+                          {transformSession.queueIndex}/{transformSession.queueTotal}
+                        </span>
+                      )}
+                    </div>
+                    <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
+                  </>
+                )}
+
+                {transformSession.mode !== 'paste' &&
+                  transformSession.mode !== 'image' &&
+                  transformSession.targetLayerIds.length > 1 && (
+                    <>
+                      <div
+                        className="px-2.5 flex items-center gap-1 text-xs font-medium text-zinc-600 whitespace-nowrap shrink-0"
+                        title={`${transformSession.targetLayerIds.length}枚のレイヤーを同時変形中`}
+                      >
+                        <Layers className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                        <span className="font-mono tabular-nums text-zinc-900">
+                          {transformSession.targetLayerIds.length}層
+                        </span>
+                      </div>
+                      <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
+                    </>
+                  )}
 
                 <button
                   type="button"
@@ -622,26 +703,52 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
 
                 <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
 
+                {hasQueuedRemaining && onAbortImageQueue && (
+                  <button
+                    type="button"
+                    onClick={onAbortImageQueue}
+                    title="残りの画像挿入をすべて中止"
+                    aria-label="残りの画像挿入をすべて中止"
+                    className="min-h-[44px] px-2.5 flex items-center justify-center rounded-xl text-xs font-medium text-red-600 hover:bg-red-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <span>残り中止</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={onCancelTransform}
-                  title="キャンセル (Esc)"
-                  aria-label="変形をキャンセル"
+                  title={
+                    hasQueuedRemaining
+                      ? 'この画像をスキップして次へ (Esc)'
+                      : 'キャンセル (Esc)'
+                  }
+                  aria-label={
+                    hasQueuedRemaining
+                      ? 'この画像をスキップ'
+                      : '変形をキャンセル'
+                  }
                   className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1 rounded-xl text-xs font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
                 >
                   <X className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">取消</span>
+                  <span className="hidden sm:inline">
+                    {hasQueuedRemaining ? 'スキップ' : '取消'}
+                  </span>
                 </button>
 
                 <button
                   type="button"
                   onClick={onCommitTransform}
-                  title="変形を確定 (Enter)"
+                  title={
+                    hasQueuedRemaining
+                      ? 'この画像を確定して次へ (Enter)'
+                      : '変形を確定 (Enter)'
+                  }
                   aria-label="変形を確定"
                   className="min-h-[44px] px-3.5 flex items-center justify-center gap-1.5 rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 active:scale-[0.98] transition whitespace-nowrap shrink-0"
                 >
                   <Check className="w-4 h-4 shrink-0" />
-                  <span>確定</span>
+                  <span>{hasQueuedRemaining ? '確定して次へ' : '確定'}</span>
                 </button>
               </>
             ) : (
@@ -688,7 +795,61 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
                   className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 active:scale-[0.98] transition whitespace-nowrap shrink-0"
                 >
                   <Move className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">移動・変形</span>
+                  <span className="hidden md:inline">移動・変形</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTargetMenuOpen(false);
+                    onCopySelection();
+                  }}
+                  title={
+                    targetCount > 1
+                      ? `対象 ${targetCount} 層を統合してコピー${copyShortcutHint ? ` (${copyShortcutHint})` : ''}`
+                      : `選択範囲をコピー${copyShortcutHint ? ` (${copyShortcutHint})` : ''}`
+                  }
+                  aria-label="選択範囲をコピー"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ClipboardCopy className="w-4 h-4 shrink-0" />
+                  <span className="hidden md:inline">コピー</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTargetMenuOpen(false);
+                    onCutSelection();
+                  }}
+                  title={
+                    targetCount > 1
+                      ? `対象 ${targetCount} 層を統合して切り取り${cutShortcutHint ? ` (${cutShortcutHint})` : ''}`
+                      : `選択範囲を切り取り${cutShortcutHint ? ` (${cutShortcutHint})` : ''}`
+                  }
+                  aria-label="選択範囲を切り取り"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Scissors className="w-4 h-4 shrink-0" />
+                  <span className="hidden md:inline">切り取り</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTargetMenuOpen(false);
+                    onDuplicateSelection();
+                  }}
+                  title={
+                    targetCount > 1
+                      ? `対象 ${targetCount} 層をまとめて複製して移動`
+                      : '選択範囲を複製して移動'
+                  }
+                  aria-label="選択範囲を複製"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <CopyPlus className="w-4 h-4 shrink-0" />
+                  <span className="hidden lg:inline">複製</span>
                 </button>
 
                 <button
@@ -706,25 +867,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
                   className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
                 >
                   <PaintBucket className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">塗り</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsTargetMenuOpen(false);
-                    onDuplicateSelection();
-                  }}
-                  title={
-                    targetCount > 1
-                      ? `対象 ${targetCount} 層をまとめて複製して移動`
-                      : '選択範囲を複製して移動'
-                  }
-                  aria-label="選択範囲を複製"
-                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Copy className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">複製</span>
+                  <span className="hidden lg:inline">塗り</span>
                 </button>
 
                 <button
@@ -742,7 +885,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
                   className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
                 >
                   <FlipHorizontal2 className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">反転</span>
+                  <span className="hidden lg:inline">反転</span>
                 </button>
 
                 <button
@@ -760,7 +903,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
                   className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-red-50 hover:text-red-600 transition-colors whitespace-nowrap shrink-0"
                 >
                   <Trash2 className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">消去</span>
+                  <span className="hidden lg:inline">消去</span>
                 </button>
 
                 <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />

@@ -30,6 +30,38 @@ export type SelectionLayerScope = 'active' | 'visible' | 'custom';
 
 export type EyedropperSource = 'all' | 'active';
 
+export type PressureCurvePreset =
+  | 'soft'
+  | 'standard'
+  | 'firm'
+  | 's-curve'
+  | 'custom';
+
+export interface PressureCurvePoint {
+  x: number; // 0..1 (input pressure)
+  y: number; // 0..1 (output pressure)
+}
+
+export interface GlobalPressureSettings {
+  preset: PressureCurvePreset;
+  cp1: PressureCurvePoint;
+  cp2: PressureCurvePoint;
+  lowLatencyPreview: boolean;
+}
+
+export interface ToolBrushProfile {
+  size: number;
+  opacity: number;
+  smoothing: number; // 0..100 (velocity-adaptive stabilizer)
+  pressureEnabled: boolean;
+  pressureSizeEnabled: boolean;
+  pressureMinSize: number; // 0.05..1
+  pressureOpacityEnabled: boolean;
+  pressureMinOpacity: number; // 0.05..1
+  taperEnabled: boolean;
+  taperStrength: number; // 0..1
+}
+
 export interface BrushSettings {
   color: string;
   size: number; // px in world units
@@ -41,7 +73,14 @@ export interface BrushSettings {
   fillTolerance: number; // 0 to 100
   selectionShape: SelectionShape;
   eyedropperSource: EyedropperSource;
+  smoothing: number; // 0 to 100
   pressureEnabled: boolean;
+  pressureSizeEnabled: boolean;
+  pressureMinSize: number; // 0.05 to 1
+  pressureOpacityEnabled: boolean;
+  pressureMinOpacity: number; // 0.05 to 1
+  taperEnabled: boolean;
+  taperStrength: number; // 0 to 1
 }
 
 export interface CameraState {
@@ -254,6 +293,167 @@ export const DEFAULT_TOOL_OPACITIES: Record<ToolType, number> = {
   eraser: 1,
   hand: 1,
 };
+
+export type BrushProfileKey =
+  | 'pen-pencil'
+  | 'pen-ink'
+  | 'watercolor'
+  | 'oil'
+  | 'spray'
+  | 'eraser';
+
+export type ToolBrushProfileMap = Record<BrushProfileKey, ToolBrushProfile>;
+
+export function getBrushProfileKey(
+  tool: ToolType,
+  penVariant: PenVariant
+): BrushProfileKey | null {
+  if (tool === 'pen') {
+    return penVariant === 'ink' ? 'pen-ink' : 'pen-pencil';
+  }
+  if (
+    tool === 'watercolor' ||
+    tool === 'oil' ||
+    tool === 'spray' ||
+    tool === 'eraser'
+  ) {
+    return tool;
+  }
+  return null;
+}
+
+export function createDefaultToolBrushProfiles(): ToolBrushProfileMap {
+  return {
+    'pen-pencil': {
+      size: DEFAULT_TOOL_SIZES.pen,
+      opacity: DEFAULT_TOOL_OPACITIES.pen,
+      smoothing: 22,
+      pressureEnabled: true,
+      pressureSizeEnabled: true,
+      pressureMinSize: 0.2,
+      pressureOpacityEnabled: true,
+      pressureMinOpacity: 0.25,
+      taperEnabled: true,
+      taperStrength: 0.45,
+    },
+    'pen-ink': {
+      size: DEFAULT_TOOL_SIZES.pen,
+      opacity: DEFAULT_TOOL_OPACITIES.pen,
+      smoothing: 34,
+      pressureEnabled: true,
+      pressureSizeEnabled: true,
+      pressureMinSize: 0.12,
+      pressureOpacityEnabled: false,
+      pressureMinOpacity: 0.5,
+      taperEnabled: true,
+      taperStrength: 0.55,
+    },
+    watercolor: {
+      size: DEFAULT_TOOL_SIZES.watercolor,
+      opacity: DEFAULT_TOOL_OPACITIES.watercolor,
+      smoothing: 20,
+      pressureEnabled: true,
+      pressureSizeEnabled: true,
+      pressureMinSize: 0.35,
+      pressureOpacityEnabled: true,
+      pressureMinOpacity: 0.25,
+      taperEnabled: true,
+      taperStrength: 0.25,
+    },
+    oil: {
+      size: DEFAULT_TOOL_SIZES.oil,
+      opacity: DEFAULT_TOOL_OPACITIES.oil,
+      smoothing: 24,
+      pressureEnabled: true,
+      pressureSizeEnabled: true,
+      pressureMinSize: 0.3,
+      pressureOpacityEnabled: false,
+      pressureMinOpacity: 0.4,
+      taperEnabled: true,
+      taperStrength: 0.2,
+    },
+    spray: {
+      size: DEFAULT_TOOL_SIZES.spray,
+      opacity: DEFAULT_TOOL_OPACITIES.spray,
+      smoothing: 14,
+      pressureEnabled: true,
+      pressureSizeEnabled: true,
+      pressureMinSize: 0.4,
+      pressureOpacityEnabled: true,
+      pressureMinOpacity: 0.25,
+      taperEnabled: false,
+      taperStrength: 0.2,
+    },
+    eraser: {
+      size: DEFAULT_TOOL_SIZES.eraser,
+      opacity: DEFAULT_TOOL_OPACITIES.eraser,
+      smoothing: 16,
+      pressureEnabled: false,
+      pressureSizeEnabled: true,
+      pressureMinSize: 0.35,
+      pressureOpacityEnabled: false,
+      pressureMinOpacity: 0.4,
+      taperEnabled: false,
+      taperStrength: 0.15,
+    },
+  };
+}
+
+export function resolveToolBrushProfileMap(
+  raw?: Partial<Record<BrushProfileKey, Partial<ToolBrushProfile>>> | null
+): ToolBrushProfileMap {
+  const defaults = createDefaultToolBrushProfiles();
+  if (!raw || typeof raw !== 'object') return defaults;
+  const clampNum = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.min(max, Math.max(min, v))
+      : fb;
+
+  const keys: BrushProfileKey[] = [
+    'pen-pencil',
+    'pen-ink',
+    'watercolor',
+    'oil',
+    'spray',
+    'eraser',
+  ];
+  const out = {...defaults};
+  for (const key of keys) {
+    const src = raw[key];
+    if (!src || typeof src !== 'object') continue;
+    const def = defaults[key];
+    out[key] = {
+      size: Math.round(clampNum(src.size, 1, 120, def.size)),
+      opacity: clampNum(src.opacity, 0.05, 1, def.opacity),
+      smoothing: Math.round(clampNum(src.smoothing, 0, 100, def.smoothing)),
+      pressureEnabled:
+        typeof src.pressureEnabled === 'boolean'
+          ? src.pressureEnabled
+          : def.pressureEnabled,
+      pressureSizeEnabled:
+        typeof src.pressureSizeEnabled === 'boolean'
+          ? src.pressureSizeEnabled
+          : def.pressureSizeEnabled,
+      pressureMinSize: clampNum(src.pressureMinSize, 0.05, 1, def.pressureMinSize),
+      pressureOpacityEnabled:
+        typeof src.pressureOpacityEnabled === 'boolean'
+          ? src.pressureOpacityEnabled
+          : def.pressureOpacityEnabled,
+      pressureMinOpacity: clampNum(
+        src.pressureMinOpacity,
+        0.05,
+        1,
+        def.pressureMinOpacity
+      ),
+      taperEnabled:
+        typeof src.taperEnabled === 'boolean'
+          ? src.taperEnabled
+          : def.taperEnabled,
+      taperStrength: clampNum(src.taperStrength, 0, 1, def.taperStrength),
+    };
+  }
+  return out;
+}
 
 export const PRESET_SWATCHES: readonly string[] = [
   '#111827', // Sumi Ink

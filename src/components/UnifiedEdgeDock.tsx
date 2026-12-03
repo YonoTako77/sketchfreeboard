@@ -49,6 +49,7 @@ import {
   DockPosition,
   EyedropperSource,
   FillMode,
+  GlobalPressureSettings,
   LayerId,
   PRESET_SWATCHES,
   PenVariant,
@@ -59,6 +60,7 @@ import {
   resolveBoardGridSettings,
 } from '../types/board';
 import {radToDeg} from '../engine/cameraMath';
+import {PRESSURE_CURVE_PRESETS} from '../engine/strokeDynamics';
 import {LayerPanel} from './LayerPanel';
 import {PWAInstallButton} from './PWAInstallButton';
 
@@ -74,6 +76,7 @@ interface UnifiedEdgeDockProps {
   activeTool: ToolType;
   lastCreativeTool: CreativeToolType;
   brushSettings: BrushSettings;
+  globalPressure: GlobalPressureSettings;
   selectionLayerScope: SelectionLayerScope;
   selectionCustomLayerIds: readonly LayerId[];
   resolvedSelectionTargetLayerIds: readonly LayerId[];
@@ -103,6 +106,8 @@ interface UnifiedEdgeDockProps {
   onChangeLayerOpacity: (id: LayerId, opacity: number) => void;
   onRenameLayer: (id: LayerId, name: string) => void;
   onClearLayer: (id: LayerId) => void;
+  onRequestInsertImage: (id: LayerId) => void;
+  onDropImagesOnLayer: (id: LayerId, files: FileList) => void;
   onChangeBackgroundColor: (color: string) => void;
   onUpdateBoardGrid: (partial: Partial<BoardGridSettings>) => void;
   onUndo: () => void;
@@ -115,6 +120,7 @@ interface UnifiedEdgeDockProps {
   onOpenDataTransfer: () => void;
   onOpenExportModal: () => void;
   onOpenShortcutModal: () => void;
+  onOpenPressureCurveModal: () => void;
 }
 
 const CREATIVE_TOOLS: Array<{
@@ -257,6 +263,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   activeTool,
   lastCreativeTool,
   brushSettings,
+  globalPressure,
   selectionLayerScope,
   selectionCustomLayerIds,
   resolvedSelectionTargetLayerIds,
@@ -279,6 +286,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onChangeLayerOpacity,
   onRenameLayer,
   onClearLayer,
+  onRequestInsertImage,
+  onDropImagesOnLayer,
   onChangeBackgroundColor,
   onUpdateBoardGrid,
   onUndo,
@@ -291,6 +300,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onOpenDataTransfer,
   onOpenExportModal,
   onOpenShortcutModal,
+  onOpenPressureCurveModal,
 }) => {
   const isVertical = dockPosition === 'left' || dockPosition === 'right';
   const zoomPercent = Math.round(camera.zoom * 100);
@@ -879,33 +889,309 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 )}
 
                 {showBrushSize && (
-                  <div className="flex items-center justify-between pt-1">
-                    <span className="text-xs text-zinc-700 font-medium">
-                      スタイラス筆圧感知
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={brushSettings.pressureEnabled}
-                      onClick={() =>
-                        onUpdateBrushSettings({
-                          pressureEnabled: !brushSettings.pressureEnabled,
-                        })
-                      }
-                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-                        brushSettings.pressureEnabled
-                          ? 'bg-zinc-900'
-                          : 'bg-zinc-200'
-                      }`}
-                    >
-                      <span
-                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
-                          brushSettings.pressureEnabled
-                            ? 'translate-x-6'
-                            : 'translate-x-1'
-                        }`}
+                  <div className="space-y-3 pt-2 border-t border-zinc-100">
+                    {/* Velocity-Adaptive Stabilizer */}
+                    <div>
+                      <div className="flex items-center justify-between text-xs mb-1.5">
+                        <span className="text-zinc-600 font-medium">
+                          手ぶれ補正
+                        </span>
+                        <span className="font-mono tabular-nums text-zinc-900 font-medium">
+                          {brushSettings.smoothing === 0
+                            ? 'OFF'
+                            : `${brushSettings.smoothing}%`}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={brushSettings.smoothing}
+                        onChange={(e) =>
+                          onUpdateBrushSettings({
+                            smoothing: Number(e.target.value),
+                          })
+                        }
+                        className="studio-slider w-full"
+                        aria-label="手ぶれ補正"
                       />
-                    </button>
+                    </div>
+
+                    {/* Start & End Taper (入り抜き) */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs text-zinc-700 font-medium">
+                          入り抜き（テーパー）
+                        </span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={brushSettings.taperEnabled}
+                          onClick={() =>
+                            onUpdateBrushSettings({
+                              taperEnabled: !brushSettings.taperEnabled,
+                            })
+                          }
+                          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                            brushSettings.taperEnabled
+                              ? 'bg-zinc-900'
+                              : 'bg-zinc-200'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                              brushSettings.taperEnabled
+                                ? 'translate-x-6'
+                                : 'translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                      {brushSettings.taperEnabled && (
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] mb-1">
+                            <span className="text-zinc-500">入り抜きの強さ</span>
+                            <span className="font-mono tabular-nums text-zinc-800">
+                              {Math.round(brushSettings.taperStrength * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={10}
+                            max={100}
+                            step={5}
+                            value={Math.round(brushSettings.taperStrength * 100)}
+                            onChange={(e) =>
+                              onUpdateBrushSettings({
+                                taperStrength: Number(e.target.value) / 100,
+                              })
+                            }
+                            className="studio-slider w-full"
+                            aria-label="入り抜きの強さ"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Pressure Dynamics & Shared Curve Launcher */}
+                    <div className="space-y-2.5 pt-2 border-t border-zinc-100">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs text-zinc-700 font-medium">
+                          スタイラス筆圧感知
+                        </span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={brushSettings.pressureEnabled}
+                          onClick={() =>
+                            onUpdateBrushSettings({
+                              pressureEnabled: !brushSettings.pressureEnabled,
+                            })
+                          }
+                          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                            brushSettings.pressureEnabled
+                              ? 'bg-zinc-900'
+                              : 'bg-zinc-200'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                              brushSettings.pressureEnabled
+                                ? 'translate-x-6'
+                                : 'translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      {brushSettings.pressureEnabled && (
+                        <div className="space-y-2.5">
+                          {/* Pressure -> Size */}
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-medium text-zinc-600">
+                                太さに反映
+                              </span>
+                              <div className="flex items-center gap-2">
+                                {brushSettings.pressureSizeEnabled && (
+                                  <span className="text-[11px] font-mono tabular-nums text-zinc-500">
+                                    最小{' '}
+                                    {Math.round(
+                                      brushSettings.pressureMinSize * 100
+                                    )}
+                                    %
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-label="筆圧を太さに反映"
+                                  aria-checked={
+                                    brushSettings.pressureSizeEnabled
+                                  }
+                                  onClick={() =>
+                                    onUpdateBrushSettings({
+                                      pressureSizeEnabled:
+                                        !brushSettings.pressureSizeEnabled,
+                                    })
+                                  }
+                                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                                    brushSettings.pressureSizeEnabled
+                                      ? 'bg-zinc-900'
+                                      : 'bg-zinc-200'
+                                  }`}
+                                >
+                                  <span
+                                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                                      brushSettings.pressureSizeEnabled
+                                        ? 'translate-x-4.5'
+                                        : 'translate-x-0.5'
+                                    }`}
+                                  />
+                                </button>
+                              </div>
+                            </div>
+                            {brushSettings.pressureSizeEnabled && (
+                              <input
+                                type="range"
+                                min={5}
+                                max={95}
+                                step={5}
+                                value={Math.round(
+                                  brushSettings.pressureMinSize * 100
+                                )}
+                                onChange={(e) =>
+                                  onUpdateBrushSettings({
+                                    pressureMinSize:
+                                      Number(e.target.value) / 100,
+                                  })
+                                }
+                                className="studio-slider w-full"
+                                aria-label="筆圧時の最小サイズ"
+                              />
+                            )}
+                          </div>
+
+                          {/* Pressure -> Opacity (applicable to pen, watercolor, spray, eraser) */}
+                          {activeTool !== 'oil' && (
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[11px] font-medium text-zinc-600">
+                                  濃さ（不透明度）に反映
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  {brushSettings.pressureOpacityEnabled && (
+                                    <span className="text-[11px] font-mono tabular-nums text-zinc-500">
+                                      最小{' '}
+                                      {Math.round(
+                                        brushSettings.pressureMinOpacity * 100
+                                      )}
+                                      %
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-label="筆圧を濃さに反映"
+                                    aria-checked={
+                                      brushSettings.pressureOpacityEnabled
+                                    }
+                                    onClick={() =>
+                                      onUpdateBrushSettings({
+                                        pressureOpacityEnabled:
+                                          !brushSettings.pressureOpacityEnabled,
+                                      })
+                                    }
+                                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                                      brushSettings.pressureOpacityEnabled
+                                        ? 'bg-zinc-900'
+                                        : 'bg-zinc-200'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                                        brushSettings.pressureOpacityEnabled
+                                          ? 'translate-x-4.5'
+                                          : 'translate-x-0.5'
+                                      }`}
+                                    />
+                                  </button>
+                                </div>
+                              </div>
+                              {brushSettings.pressureOpacityEnabled && (
+                                <input
+                                  type="range"
+                                  min={5}
+                                  max={95}
+                                  step={5}
+                                  value={Math.round(
+                                    brushSettings.pressureMinOpacity * 100
+                                  )}
+                                  onChange={(e) =>
+                                    onUpdateBrushSettings({
+                                      pressureMinOpacity:
+                                        Number(e.target.value) / 100,
+                                    })
+                                  }
+                                  className="studio-slider w-full"
+                                  aria-label="筆圧時の最小濃さ"
+                                />
+                              )}
+                            </div>
+                          )}
+
+                          {/* Global Shared Pressure Curve Editor Launcher with Mini Live Curve */}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSetActivePopover(null);
+                              onOpenPressureCurveModal();
+                            }}
+                            className="w-full min-h-[42px] flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-left transition-colors"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <svg
+                                viewBox="0 0 32 24"
+                                className="w-8 h-6 shrink-0 rounded bg-white border border-zinc-200"
+                                aria-hidden="true"
+                              >
+                                <line
+                                  x1="3"
+                                  y1="21"
+                                  x2="29"
+                                  y2="3"
+                                  stroke="#E4E4E7"
+                                  strokeWidth="1"
+                                  strokeDasharray="2 2"
+                                />
+                                <path
+                                  d={`M 3 21 C ${(3 + globalPressure.cp1.x * 26).toFixed(1)} ${(21 - globalPressure.cp1.y * 18).toFixed(1)}, ${(3 + globalPressure.cp2.x * 26).toFixed(1)} ${(21 - globalPressure.cp2.y * 18).toFixed(1)}, 29 3`}
+                                  fill="none"
+                                  stroke="#18181B"
+                                  strokeWidth="1.8"
+                                  strokeLinecap="round"
+                                />
+                              </svg>
+                              <div className="min-w-0">
+                                <div className="text-xs font-medium text-zinc-900 whitespace-nowrap">
+                                  筆圧カーブを調整
+                                </div>
+                                <div className="text-[10px] text-zinc-500 truncate">
+                                  全ツール共通 ·{' '}
+                                  {globalPressure.preset === 'custom'
+                                    ? 'カスタム'
+                                    : PRESSURE_CURVE_PRESETS[
+                                        globalPressure.preset
+                                      ].label}
+                                </div>
+                              </div>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-zinc-400 shrink-0" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -970,6 +1256,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               onChangeOpacity={onChangeLayerOpacity}
               onRenameLayer={onRenameLayer}
               onClearLayer={onClearLayer}
+              onRequestInsertImage={onRequestInsertImage}
+              onDropImagesOnLayer={onDropImagesOnLayer}
               onChangeBackgroundColor={onChangeBackgroundColor}
               onUpdateGrid={onUpdateBoardGrid}
               onClose={() => onSetActivePopover(null)}

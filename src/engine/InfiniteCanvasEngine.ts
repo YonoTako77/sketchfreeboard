@@ -6,6 +6,7 @@ import {
   ExportFormat,
   EyedropperSource,
   FIXED_LAYER_IDS,
+  GlobalPressureSettings,
   LayerConfig,
   LayerId,
   TileRecord,
@@ -36,6 +37,13 @@ import {
   getBoundsCenter,
   transformSelectionRegion,
 } from './selectionMath';
+import {
+  OneEuroPointFilter,
+  computeStrokeDynamicsFactors,
+  createDefaultGlobalPressureSettings,
+  evaluatePressureCurve,
+  fillVariableWidthCapsule,
+} from './strokeDynamics';
 
 interface TileSnapshot {
   layerId: LayerId;
@@ -79,14 +87,41 @@ interface ActiveStrokeState {
   layerId: LayerId;
   tool: ToolType;
   settings: BrushSettings;
+  globalPressure: GlobalPressureSettings;
+  hasRealPressure: boolean;
+  zoom: number;
+  stabilizer: OneEuroPointFilter;
+  lastRawWorld: Point2D;
+  predictedPoints: Point2D[];
   lastWorld: Point2D;
   lastMid: Point2D;
+  lastDrawnPoint: Point2D;
+  lastDrawnRadius: number;
+  lastDrawnOpacityFactor: number;
+  lastDirection: Point2D;
+  lastSpeedScreenPxPerSec: number;
+  rawSmoothedPressure: number;
   lastPressure: number;
   lastTimestamp: number;
+  totalDist: number;
   residualDist: number;
+  hasMoved: boolean;
   oilState: OilStrokeState | null;
   watercolorTiles: Map<string, HTMLCanvasElement> | null;
+  inkBufferTiles: Map<string, HTMLCanvasElement> | null;
   activeHistory: HistoryEntry;
+}
+
+export interface ClipboardSelectionData {
+  sourceCanvas: HTMLCanvasElement;
+  sourceBounds: WorldBounds;
+  originCenter: Point2D;
+  baseRegion: SelectionRegion;
+  sourceBoardId: string;
+  sourceLayerCount: number;
+  wasCut: boolean;
+  previewDataUrl: string;
+  copiedAt: number;
 }
 
 interface FloatingTransformLayerEntry {
@@ -98,10 +133,11 @@ interface FloatingTransformLayerEntry {
 interface FloatingTransformBuffer {
   layerIds: LayerId[];
   entries: Map<LayerId, FloatingTransformLayerEntry>;
-  mode: 'move' | 'duplicate';
+  mode: 'move' | 'duplicate' | 'paste' | 'image';
   sourceBounds: WorldBounds;
   originCenter: Point2D;
   baseRegion: SelectionRegion;
+  previousSelectionMask: SelectionRegion | null;
   transform: SelectionTransform;
   historyEntry: HistoryEntry;
 }
@@ -165,6 +201,32 @@ function canvasHasVisiblePixels(canvas: HTMLCanvasElement): boolean {
     if (data[i] !== 0) return true;
   }
   return false;
+}
+
+function createClipboardPreviewDataUrl(
+  sourceCanvas: HTMLCanvasElement
+): string {
+  const thumbSize = 56;
+  const pad = 4;
+  const inner = thumbSize - pad * 2;
+  const c = document.createElement('canvas');
+  c.width = thumbSize;
+  c.height = thumbSize;
+  const ctx = c.getContext('2d');
+  if (!ctx) return '';
+
+  const sw = Math.max(1, sourceCanvas.width);
+  const sh = Math.max(1, sourceCanvas.height);
+  const scale = Math.min(inner / sw, inner / sh);
+  const dw = Math.max(1, sw * scale);
+  const dh = Math.max(1, sh * scale);
+  const dx = (thumbSize - dw) * 0.5;
+  const dy = (thumbSize - dh) * 0.5;
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(sourceCanvas, 0, 0, sw, sh, dx, dy, dw, dh);
+  return c.toDataURL('image/png');
 }
 
 function canvasToBlob(
@@ -699,7 +761,8 @@ export class InfiniteCanvasEngine {
     stroke: ActiveStrokeState,
     x: number,
     y: number,
-    pressure: number
+    curvedPressure: number,
+    taperFactor = 1
   ): void {
     const oil = stroke.oilState;
     if (!oil) return;
@@ -710,10 +773,18 @@ export class InfiniteCanvasEngine {
     if (stepLen < 0.15) return;
 
     const {settings, layerId, activeHistory} = stroke;
-    const pressureScale = settings.pressureEnabled
-      ? 0.42 + pressure * 0.78
-      : 1;
-    const radius = Math.max(1.1, settings.size * 0.5 * pressureScale);
+    const {sizeFactor} = computeStrokeDynamicsFactors({
+      curvedPressure,
+      hasRealPressure: stroke.hasRealPressure,
+      pressureEnabled: settings.pressureEnabled,
+      pressureSizeEnabled: settings.pressureSizeEnabled,
+      pressureMinSize: settings.pressureMinSize,
+      pressureOpacityEnabled: false,
+      pressureMinOpacity: settings.pressureMinOpacity,
+      taperFactor,
+      taperEnabled: settings.taperEnabled,
+    });
+    const radius = Math.max(0.85, settings.size * 0.5 * sizeFactor);
 
     oil.totalDist += stepLen;
     oil.distSinceSample += stepLen;
@@ -1275,39 +1346,111 @@ export class InfiniteCanvasEngine {
     }
   }
 
+  private computeStartTaperFactor(
+    settings: BrushSettings,
+    totalDist: number
+  ): number {
+    if (!settings.taperEnabled || settings.taperStrength <= 0.01) return 1;
+    const taperLen = Math.max(
+      7,
+      settings.size * (1.5 + settings.taperStrength * 3.4)
+    );
+    if (totalDist >= taperLen) return 1;
+    const p = clamp(totalDist / taperLen, 0, 1);
+    const smooth = p * p * (3 - 2 * p);
+    const minTip = Math.max(0.16, 1 - 0.82 * settings.taperStrength);
+    return minTip + (1 - minTip) * smooth;
+  }
+
   public beginStroke(
     layerId: LayerId,
     tool: ToolType,
     settings: BrushSettings,
     worldPos: Point2D,
-    pressure: number
+    pressure: number,
+    options?: {
+      globalPressure?: GlobalPressureSettings;
+      hasRealPressure?: boolean;
+      zoom?: number;
+      timestamp?: number;
+    }
   ): void {
-    const effectivePressure = settings.pressureEnabled
-      ? clamp(pressure > 0 ? pressure : 0.5, 0.12, 1)
-      : 0.75;
+    const globalPressure =
+      options?.globalPressure ?? createDefaultGlobalPressureSettings();
+    const hasRealPressure = options?.hasRealPressure ?? false;
+    const zoom = Math.max(0.1, options?.zoom ?? 1);
+    const now = options?.timestamp ?? performance.now();
 
-    const oilInitialRadius = Math.max(
-      1.1,
-      settings.size *
-        0.5 *
-        (settings.pressureEnabled ? 0.42 + effectivePressure * 0.78 : 1)
+    const rawInputPressure = hasRealPressure
+      ? clamp(pressure > 0 ? pressure : 0.35, 0.02, 1)
+      : 0.72;
+    const curvedPressure = hasRealPressure
+      ? evaluatePressureCurve(
+          rawInputPressure,
+          globalPressure.cp1,
+          globalPressure.cp2
+        )
+      : 0.72;
+
+    const initialTaper =
+      settings.taperEnabled && settings.taperStrength > 0.01
+        ? Math.max(0.28, 1 - 0.62 * settings.taperStrength)
+        : 1;
+
+    const initialDynamics = computeStrokeDynamicsFactors({
+      curvedPressure,
+      hasRealPressure,
+      pressureEnabled: settings.pressureEnabled,
+      pressureSizeEnabled: settings.pressureSizeEnabled,
+      pressureMinSize: settings.pressureMinSize,
+      pressureOpacityEnabled: settings.pressureOpacityEnabled,
+      pressureMinOpacity: settings.pressureMinOpacity,
+      taperFactor: initialTaper,
+      taperEnabled: settings.taperEnabled,
+    });
+
+    const initialRadius = Math.max(
+      0.35,
+      settings.size * 0.5 * initialDynamics.sizeFactor
     );
+
+    const oilInitialRadius = Math.max(1.1, initialRadius);
     const oilState =
       tool === 'oil'
         ? this.createOilStrokeState(layerId, settings, worldPos, oilInitialRadius)
         : null;
 
+    const useInkBuffer =
+      tool === 'pen' &&
+      settings.penVariant === 'ink' &&
+      settings.opacity < 0.995;
+
     this.activeStroke = {
       layerId,
       tool,
       settings: {...settings},
+      globalPressure,
+      hasRealPressure,
+      zoom,
+      stabilizer: new OneEuroPointFilter(worldPos, now, settings.smoothing),
+      lastRawWorld: {...worldPos},
+      predictedPoints: [],
       lastWorld: {...worldPos},
       lastMid: {...worldPos},
-      lastPressure: effectivePressure,
-      lastTimestamp: performance.now(),
+      lastDrawnPoint: {...worldPos},
+      lastDrawnRadius: initialRadius,
+      lastDrawnOpacityFactor: initialDynamics.opacityFactor,
+      lastDirection: {x: 1, y: 0},
+      lastSpeedScreenPxPerSec: 0,
+      rawSmoothedPressure: rawInputPressure,
+      lastPressure: curvedPressure,
+      lastTimestamp: now,
+      totalDist: 0,
       residualDist: 0,
+      hasMoved: false,
       oilState,
       watercolorTiles: tool === 'watercolor' ? new Map() : null,
+      inkBufferTiles: useInkBuffer ? new Map() : null,
       activeHistory: {tiles: new Map()},
     };
 
@@ -1324,67 +1467,195 @@ export class InfiniteCanvasEngine {
         this.activeStroke,
         worldPos.x,
         worldPos.y,
-        effectivePressure,
-        0
+        curvedPressure,
+        0,
+        initialTaper,
+        true
       );
     }
   }
 
-  public continueStroke(worldPos: Point2D, pressure: number): void {
+  private renderQuadraticStrokeSegment(
+    stroke: ActiveStrokeState,
+    p0: Point2D,
+    p1: Point2D,
+    p2: Point2D,
+    startPressure: number,
+    endPressure: number,
+    endTaperMultiplierStart = 1,
+    endTaperMultiplierEnd = 1
+  ): void {
+    // Accurate 4-chord arc length estimate for the quadratic Bezier curve
+    let curveLen = 0;
+    let prevX = p0.x;
+    let prevY = p0.y;
+    const probeSamples = 4;
+    for (let k = 1; k <= probeSamples; k++) {
+      const t = k / probeSamples;
+      const omt = 1 - t;
+      const qx = omt * omt * p0.x + 2 * omt * t * p1.x + t * t * p2.x;
+      const qy = omt * omt * p0.y + 2 * omt * t * p1.y + t * t * p2.y;
+      curveLen += Math.hypot(qx - prevX, qy - prevY);
+      prevX = qx;
+      prevY = qy;
+    }
+
+    const minSeg = Math.min(0.22, 0.3 / Math.max(1, stroke.zoom));
+    if (curveLen < minSeg) return;
+
+    const baseRadius = Math.max(0.5, stroke.settings.size * 0.5);
+    const zoomInv = 1 / Math.max(1, stroke.zoom);
+    let stepDist = clamp(baseRadius * 0.22, 0.32 * zoomInv, 2.4);
+    if (stroke.tool === 'pen' && stroke.settings.penVariant === 'ink') {
+      // Smooth variable-width capsules stay crisp even at wider sub-steps while preserving fine curves
+      stepDist = clamp(baseRadius * 0.28, 0.35 * zoomInv, 2.8);
+    } else if (stroke.tool === 'eraser') {
+      stepDist = clamp(baseRadius * 0.28, 0.45 * zoomInv, 3.2);
+    } else if (stroke.tool === 'watercolor') {
+      stepDist = Math.max(1.0, baseRadius * 0.26);
+    } else if (stroke.tool === 'oil') {
+      stepDist = clamp(baseRadius * 0.25, 1.2, 4.2);
+    } else if (stroke.tool === 'spray') {
+      stepDist = Math.max(1.8, baseRadius * 0.34);
+    }
+
+    // Carry over arc-length residual so spacing stays mathematically uniform across pointer intervals
+    let distCursor = stepDist - stroke.residualDist;
+    if (distCursor < 0) distCursor = 0;
+
+    let sampled = false;
+    while (distCursor <= curveLen) {
+      const t = clamp(distCursor / curveLen, 0, 1);
+      const omt = 1 - t;
+      const x = omt * omt * p0.x + 2 * omt * t * p1.x + t * t * p2.x;
+      const y = omt * omt * p0.y + 2 * omt * t * p1.y + t * t * p2.y;
+
+      const interpPressure =
+        startPressure + (endPressure - startPressure) * t;
+
+      const ddx = x - stroke.lastDrawnPoint.x;
+      const ddy = y - stroke.lastDrawnPoint.y;
+      const hop = Math.hypot(ddx, ddy);
+      if (hop > 0.01) {
+        stroke.totalDist += hop;
+        stroke.lastDirection = {x: ddx / hop, y: ddy / hop};
+      }
+
+      const startTaper = this.computeStartTaperFactor(
+        stroke.settings,
+        stroke.totalDist
+      );
+      const endTaper =
+        endTaperMultiplierStart +
+        (endTaperMultiplierEnd - endTaperMultiplierStart) * t;
+      const combinedTaper = startTaper * endTaper;
+      const angle = Math.atan2(stroke.lastDirection.y, stroke.lastDirection.x);
+
+      if (stroke.tool === 'oil') {
+        this.advanceOilStroke(stroke, x, y, interpPressure, combinedTaper);
+        stroke.lastDrawnPoint = {x, y};
+      } else {
+        this.stampDab(
+          stroke,
+          x,
+          y,
+          interpPressure,
+          angle,
+          combinedTaper,
+          false
+        );
+      }
+      sampled = true;
+      distCursor += stepDist;
+    }
+
+    if (sampled) {
+      stroke.residualDist = clamp(
+        curveLen - (distCursor - stepDist),
+        0,
+        stepDist
+      );
+    } else {
+      stroke.residualDist = clamp(stroke.residualDist + curveLen, 0, stepDist);
+    }
+  }
+
+  public continueStroke(
+    worldPos: Point2D,
+    pressure: number,
+    options?: {
+      zoom?: number;
+      timestamp?: number;
+      predictedWorldPoints?: Point2D[];
+    }
+  ): void {
     const stroke = this.activeStroke;
     if (!stroke) return;
 
-    const now = performance.now();
-    const effectivePressure = stroke.settings.pressureEnabled
-      ? clamp(pressure > 0 ? pressure : 0.5, 0.12, 1)
-      : 0.75;
+    const now = options?.timestamp ?? performance.now();
+    if (options?.zoom) {
+      stroke.zoom = Math.max(0.1, options.zoom);
+    }
+    stroke.lastRawWorld = {...worldPos};
+    stroke.predictedPoints = options?.predictedWorldPoints
+      ? options.predictedWorldPoints.map((pt) => ({...pt}))
+      : [];
+
+    // 1) Velocity-adaptive One-Euro pointer stabilization
+    const {point: filteredWorld, speedScreenPxPerSec} =
+      stroke.stabilizer.filter(worldPos, now, stroke.zoom);
+    stroke.lastSpeedScreenPxPerSec = speedScreenPxPerSec;
+
+    // 2) Smooth input pressure slightly to prevent touch-down / lift spikes, then apply global curve
+    let curvedPressure = stroke.lastPressure;
+    if (stroke.hasRealPressure) {
+      const clampedRaw = clamp(pressure > 0 ? pressure : 0.02, 0.02, 1);
+      // Responsive on pressure increase, smoothly damped on release to avoid jitter drops
+      const pAlpha = clampedRaw >= stroke.rawSmoothedPressure ? 0.56 : 0.36;
+      stroke.rawSmoothedPressure =
+        stroke.rawSmoothedPressure +
+        (clampedRaw - stroke.rawSmoothedPressure) * pAlpha;
+      curvedPressure = evaluatePressureCurve(
+        stroke.rawSmoothedPressure,
+        stroke.globalPressure.cp1,
+        stroke.globalPressure.cp2
+      );
+    } else {
+      curvedPressure = 0.72;
+    }
 
     const p0 = stroke.lastMid;
     const p1 = stroke.lastWorld;
     const p2 = {
-      x: (p1.x + worldPos.x) * 0.5,
-      y: (p1.y + worldPos.y) * 0.5,
+      x: (p1.x + filteredWorld.x) * 0.5,
+      y: (p1.y + filteredWorld.y) * 0.5,
     };
 
-    const segDist = Math.hypot(p2.x - p0.x, p2.y - p0.y);
-    if (segDist < 0.25) {
-      stroke.lastWorld = {...worldPos};
+    const moveFromLast = Math.hypot(
+      filteredWorld.x - p1.x,
+      filteredWorld.y - p1.y
+    );
+    const minMove = Math.min(0.22, 0.3 / Math.max(1, stroke.zoom));
+    if (moveFromLast < minMove) {
+      stroke.lastTimestamp = now;
       return;
     }
 
-    const baseRadius = Math.max(0.75, stroke.settings.size * 0.5);
-    let stepDist = Math.max(0.7, baseRadius * 0.22);
-    if (stroke.tool === 'watercolor') {
-      stepDist = Math.max(1.2, baseRadius * 0.28);
-    } else if (stroke.tool === 'oil') {
-      // Continuous bristle ribbons stay silky smooth at balanced substeps
-      stepDist = Math.max(1.4, Math.min(4.5, baseRadius * 0.26));
-    } else if (stroke.tool === 'spray') {
-      stepDist = Math.max(2.0, baseRadius * 0.35);
-    }
-
-    const steps = Math.max(1, Math.ceil(segDist / stepDist));
-    const angle = Math.atan2(worldPos.y - p1.y, worldPos.x - p1.x);
-
-    for (let i = 1; i <= steps; i++) {
-      const t = i / steps;
-      const omt = 1 - t;
-      // Quadratic Bezier interpolation for silky-smooth curves
-      const x = omt * omt * p0.x + 2 * omt * t * p1.x + t * t * p2.x;
-      const y = omt * omt * p0.y + 2 * omt * t * p1.y + t * t * p2.y;
-      const interpPressure =
-        stroke.lastPressure + (effectivePressure - stroke.lastPressure) * t;
-
-      if (stroke.tool === 'oil') {
-        this.advanceOilStroke(stroke, x, y, interpPressure);
-      } else {
-        this.stampDab(stroke, x, y, interpPressure, angle);
-      }
-    }
+    stroke.hasMoved = true;
+    this.renderQuadraticStrokeSegment(
+      stroke,
+      p0,
+      p1,
+      p2,
+      stroke.lastPressure,
+      curvedPressure,
+      1,
+      1
+    );
 
     stroke.lastMid = p2;
-    stroke.lastWorld = {...worldPos};
-    stroke.lastPressure = effectivePressure;
+    stroke.lastWorld = {...filteredWorld};
+    stroke.lastPressure = curvedPressure;
     stroke.lastTimestamp = now;
   }
 
@@ -1392,58 +1663,130 @@ export class InfiniteCanvasEngine {
     stroke: ActiveStrokeState,
     x: number,
     y: number,
-    pressure: number,
-    angle: number
+    curvedPressure: number,
+    _angle: number,
+    taperFactor = 1,
+    isInitialTouch = false
   ): void {
     const {tool, settings, layerId, activeHistory} = stroke;
-    const pressureScale = settings.pressureEnabled
-      ? 0.35 + pressure * 0.85
-      : 1;
-    const radius = Math.max(0.6, settings.size * 0.5 * pressureScale);
+    const {sizeFactor, opacityFactor} = computeStrokeDynamicsFactors({
+      curvedPressure,
+      hasRealPressure: stroke.hasRealPressure,
+      pressureEnabled: settings.pressureEnabled,
+      pressureSizeEnabled: settings.pressureSizeEnabled,
+      pressureMinSize: settings.pressureMinSize,
+      pressureOpacityEnabled: settings.pressureOpacityEnabled,
+      pressureMinOpacity: settings.pressureMinOpacity,
+      taperFactor,
+      taperEnabled: settings.taperEnabled,
+    });
+
+    const radius = Math.max(0.35, settings.size * 0.5 * sizeFactor);
+    const prevX = stroke.lastDrawnPoint.x;
+    const prevY = stroke.lastDrawnPoint.y;
+    const prevR = stroke.lastDrawnRadius;
 
     if (tool === 'eraser') {
-      const r = radius + 1.5;
+      const minX = Math.min(prevX - prevR, x - radius) - 1.5;
+      const minY = Math.min(prevY - prevR, y - radius) - 1.5;
+      const maxX = Math.max(prevX + prevR, x + radius) + 1.5;
+      const maxY = Math.max(prevY + prevR, y + radius) + 1.5;
+      const effAlpha = clamp(settings.opacity * opacityFactor, 0.05, 1);
+
       this.drawAcrossTiles(
         layerId,
-        {minX: x - r, minY: y - r, maxX: x + r, maxY: y + r},
+        {minX, minY, maxX, maxY},
         activeHistory,
         null,
         (ctx) => {
           ctx.globalCompositeOperation = 'destination-out';
-          ctx.fillStyle = `rgba(0,0,0,${settings.opacity})`;
-          ctx.beginPath();
-          ctx.arc(x, y, radius, 0, Math.PI * 2);
-          ctx.fill();
+          ctx.fillStyle = `rgba(0,0,0,${effAlpha})`;
+          if (isInitialTouch) {
+            ctx.beginPath();
+            ctx.arc(x, y, radius, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            fillVariableWidthCapsule(ctx, prevX, prevY, prevR, x, y, radius);
+          }
         }
       );
+      stroke.lastDrawnPoint = {x, y};
+      stroke.lastDrawnRadius = radius;
+      stroke.lastDrawnOpacityFactor = opacityFactor;
       return;
     }
 
     if (tool === 'pen') {
       if (settings.penVariant === 'ink') {
-        const r = radius + 1;
-        this.drawAcrossTiles(
-          layerId,
-          {minX: x - r, minY: y - r, maxX: x + r, maxY: y + r},
-          activeHistory,
-          null,
-          (ctx) => {
-            ctx.globalAlpha = settings.opacity;
-            ctx.fillStyle = settings.color;
-            ctx.beginPath();
-            ctx.arc(x, y, radius, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        );
+        const minX = Math.min(prevX - prevR, x - radius) - 1.5;
+        const minY = Math.min(prevY - prevR, y - radius) - 1.5;
+        const maxX = Math.max(prevX + prevR, x + radius) + 1.5;
+        const maxY = Math.max(prevY + prevR, y + radius) + 1.5;
+
+        if (stroke.inkBufferTiles) {
+          // Semi-transparent ink accumulates smoothly into a stroke tile buffer to avoid beaded overlaps
+          const bufAlpha = clamp(opacityFactor, 0.08, 1);
+          this.drawAcrossTiles(
+            layerId,
+            {minX, minY, maxX, maxY},
+            null,
+            stroke.inkBufferTiles,
+            (ctx) => {
+              ctx.globalAlpha = bufAlpha;
+              ctx.fillStyle = settings.color;
+              if (isInitialTouch) {
+                ctx.beginPath();
+                ctx.arc(x, y, radius, 0, Math.PI * 2);
+                ctx.fill();
+              } else {
+                fillVariableWidthCapsule(
+                  ctx,
+                  prevX,
+                  prevY,
+                  prevR,
+                  x,
+                  y,
+                  radius
+                );
+              }
+            }
+          );
+        } else {
+          const effAlpha = clamp(settings.opacity * opacityFactor, 0.05, 1);
+          this.drawAcrossTiles(
+            layerId,
+            {minX, minY, maxX, maxY},
+            activeHistory,
+            null,
+            (ctx) => {
+              ctx.globalAlpha = effAlpha;
+              ctx.fillStyle = settings.color;
+              if (isInitialTouch) {
+                ctx.beginPath();
+                ctx.arc(x, y, radius, 0, Math.PI * 2);
+                ctx.fill();
+              } else {
+                fillVariableWidthCapsule(
+                  ctx,
+                  prevX,
+                  prevY,
+                  prevR,
+                  x,
+                  y,
+                  radius
+                );
+              }
+            }
+          );
+        }
+        stroke.lastDrawnPoint = {x, y};
+        stroke.lastDrawnRadius = radius;
+        stroke.lastDrawnOpacityFactor = opacityFactor;
       } else {
-        // Textured graphite pencil
+        // Textured graphite pencil with smooth pressure + opacity dynamics
         const stamp = this.getTintedPencilStamp(settings.color);
-        const drawR = Math.max(1.2, radius * 1.15);
-        const alpha = clamp(
-          settings.opacity * (0.35 + pressure * 0.65),
-          0.08,
-          0.95
-        );
+        const drawR = Math.max(0.85, radius * 1.15);
+        const alpha = clamp(settings.opacity * opacityFactor * 0.92, 0.06, 0.95);
         const rot = ((x * 13 + y * 29) % 360) * (Math.PI / 180);
         this.drawAcrossTiles(
           layerId,
@@ -1462,6 +1805,9 @@ export class InfiniteCanvasEngine {
             ctx.drawImage(stamp, -drawR, -drawR, drawR * 2, drawR * 2);
           }
         );
+        stroke.lastDrawnPoint = {x, y};
+        stroke.lastDrawnRadius = radius;
+        stroke.lastDrawnOpacityFactor = opacityFactor;
       }
       return;
     }
@@ -1470,6 +1816,7 @@ export class InfiniteCanvasEngine {
       // Accumulate smoothly on temporary stroke buffer to avoid ugly dot overlaps
       const softR = radius * 1.18;
       const rgb = hexToRgb(settings.color);
+      const wcScale = clamp(opacityFactor, 0.15, 1);
       this.drawAcrossTiles(
         layerId,
         {
@@ -1481,10 +1828,26 @@ export class InfiniteCanvasEngine {
         null,
         stroke.watercolorTiles,
         (ctx) => {
-          const grad = ctx.createRadialGradient(x, y, softR * 0.15, x, y, softR);
-          grad.addColorStop(0, `rgba(${rgb.r},${rgb.g},${rgb.b},0.18)`);
-          grad.addColorStop(0.72, `rgba(${rgb.r},${rgb.g},${rgb.b},0.26)`);
-          grad.addColorStop(0.92, `rgba(${rgb.r},${rgb.g},${rgb.b},0.32)`);
+          const grad = ctx.createRadialGradient(
+            x,
+            y,
+            softR * 0.15,
+            x,
+            y,
+            softR
+          );
+          grad.addColorStop(
+            0,
+            `rgba(${rgb.r},${rgb.g},${rgb.b},${(0.18 * wcScale).toFixed(3)})`
+          );
+          grad.addColorStop(
+            0.72,
+            `rgba(${rgb.r},${rgb.g},${rgb.b},${(0.26 * wcScale).toFixed(3)})`
+          );
+          grad.addColorStop(
+            0.92,
+            `rgba(${rgb.r},${rgb.g},${rgb.b},${(0.32 * wcScale).toFixed(3)})`
+          );
           grad.addColorStop(1, `rgba(${rgb.r},${rgb.g},${rgb.b},0)`);
           ctx.fillStyle = grad;
           ctx.beginPath();
@@ -1492,26 +1855,26 @@ export class InfiniteCanvasEngine {
           ctx.fill();
         }
       );
+      stroke.lastDrawnPoint = {x, y};
+      stroke.lastDrawnRadius = radius;
+      stroke.lastDrawnOpacityFactor = opacityFactor;
       return;
     }
 
     if (tool === 'oil') {
-      // Handled continuously via renderOilInitialTouch & advanceOilStroke
       return;
     }
 
     if (tool === 'spray') {
       const sprayRadius = Math.max(4, radius * 1.45);
       const particleCount = Math.round(
-        clamp(sprayRadius * 1.15 * (0.4 + pressure * 0.9), 8, 70)
+        clamp(sprayRadius * 1.15 * (0.4 + curvedPressure * 0.9), 8, 70)
       );
       const pad = sprayRadius + 3;
 
-      // Precompute particles so all tiles spanning the spray get identical droplets
       const particles: Array<{px: number; py: number; pr: number; pa: number}> =
         [];
       for (let i = 0; i < particleCount; i++) {
-        // Box-Muller / soft Gaussian radial distribution
         const u1 = Math.max(0.0001, Math.random());
         const u2 = Math.random();
         const gaussR =
@@ -1521,7 +1884,9 @@ export class InfiniteCanvasEngine {
         const py = y + Math.sin(theta) * gaussR;
         const pr = 0.45 + Math.random() * clamp(radius * 0.09, 0.6, 2.2);
         const pa =
-          settings.opacity * (0.25 + (1 - gaussR / sprayRadius) * 0.65);
+          settings.opacity *
+          opacityFactor *
+          (0.25 + (1 - gaussR / sprayRadius) * 0.65);
         particles.push({px, py, pr, pa});
       }
 
@@ -1540,12 +1905,90 @@ export class InfiniteCanvasEngine {
           }
         }
       );
+      stroke.lastDrawnPoint = {x, y};
+      stroke.lastDrawnRadius = radius;
+      stroke.lastDrawnOpacityFactor = opacityFactor;
     }
   }
 
   public endStroke(): void {
     const stroke = this.activeStroke;
     if (!stroke) return;
+
+    stroke.predictedPoints = [];
+
+    // Flush remaining un-drawn Bezier tail with natural end taper (抜き) so strokes never clip short
+    if (stroke.hasMoved) {
+      const p0 = stroke.lastMid;
+      const p1 = stroke.lastWorld;
+      let targetEnd = stroke.lastRawWorld;
+
+      const tailDist = Math.hypot(targetEnd.x - p0.x, targetEnd.y - p0.y);
+      const taperOn =
+        stroke.settings.taperEnabled && stroke.settings.taperStrength > 0.01;
+
+      // On fast flicks with taper enabled, add a crisp micro-flick tail along the exit vector
+      if (
+        taperOn &&
+        stroke.lastSpeedScreenPxPerSec > 260 &&
+        stroke.totalDist > stroke.settings.size * 0.75
+      ) {
+        const flickBoost = clamp(
+          ((stroke.lastSpeedScreenPxPerSec - 260) / 1400) *
+            stroke.settings.size *
+            1.25 *
+            stroke.settings.taperStrength,
+          0,
+          Math.max(4, stroke.settings.size * 1.4)
+        );
+        targetEnd = {
+          x: targetEnd.x + stroke.lastDirection.x * flickBoost,
+          y: targetEnd.y + stroke.lastDirection.y * flickBoost,
+        };
+      }
+
+      const finalTailLen = Math.hypot(targetEnd.x - p0.x, targetEnd.y - p0.y);
+      if (finalTailLen > Math.min(0.2, 0.28 / Math.max(1, stroke.zoom))) {
+        const endTaperTarget = taperOn
+          ? Math.max(0.08, 1 - 0.9 * stroke.settings.taperStrength)
+          : 1;
+        const endPressure = stroke.hasRealPressure
+          ? stroke.lastPressure * (taperOn ? 0.45 : 0.85)
+          : stroke.lastPressure;
+        this.renderQuadraticStrokeSegment(
+          stroke,
+          p0,
+          tailDist > 0.5 ? p1 : {x: (p0.x + targetEnd.x) * 0.5, y: (p0.y + targetEnd.y) * 0.5},
+          targetEnd,
+          stroke.lastPressure,
+          endPressure,
+          1,
+          endTaperTarget
+        );
+      }
+    }
+
+    // Commit temporary semi-transparent ink stroke tiles onto actual layer tiles once
+    if (stroke.inkBufferTiles) {
+      for (const [lKey, iTile] of stroke.inkBufferTiles.entries()) {
+        const {tx, ty} = parseTileLocalKey(lKey);
+        this.snapshotTileForHistory(
+          stroke.activeHistory,
+          stroke.layerId,
+          tx,
+          ty
+        );
+        const destTile = this.getOrCreateTile(stroke.layerId, tx, ty);
+        const ctx = destTile.getContext('2d', {willReadFrequently: true});
+        if (ctx) {
+          ctx.save();
+          ctx.globalAlpha = clamp(stroke.settings.opacity, 0.05, 1);
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.drawImage(iTile, 0, 0);
+          ctx.restore();
+        }
+      }
+    }
 
     // Commit temporary watercolor stroke tiles onto actual layer tiles once
     if (stroke.tool === 'watercolor' && stroke.watercolorTiles) {
@@ -1851,6 +2294,7 @@ export class InfiniteCanvasEngine {
       sourceBounds,
       originCenter,
       baseRegion: region,
+      previousSelectionMask: region,
       transform,
       historyEntry,
     };
@@ -1861,6 +2305,279 @@ export class InfiniteCanvasEngine {
       originCenter,
       transform: {...transform},
       hasAnyPixels,
+    };
+  }
+
+  /**
+   * Captures selection pixels across one or more target layers flattened in
+   * ascending z-order (honoring layer opacity) into an in-memory clipboard buffer.
+   * In 'cut' mode, erases captured selection pixels across all touched target layers
+   * as 1 atomic Undo step. Returns null if no visible pixels exist in the selection.
+   */
+  public extractSelectionClipboard(
+    targetLayers: readonly LayerId[],
+    layers: readonly LayerConfig[],
+    region: SelectionRegion,
+    boardId: string,
+    mode: 'copy' | 'cut'
+  ): ClipboardSelectionData | null {
+    if (region.worldPoints.length < 3 || targetLayers.length === 0) {
+      return null;
+    }
+
+    const targetSet = new Set(targetLayers);
+    const orderedLayers = layers.filter((layer) => targetSet.has(layer.id));
+    if (orderedLayers.length === 0) return null;
+
+    const sourceBounds: WorldBounds = {
+      minX: Math.floor(region.bounds.minX),
+      minY: Math.floor(region.bounds.minY),
+      maxX: Math.ceil(region.bounds.maxX),
+      maxY: Math.ceil(region.bounds.maxY),
+    };
+    const worldW = Math.max(1, sourceBounds.maxX - sourceBounds.minX);
+    const worldH = Math.max(1, sourceBounds.maxY - sourceBounds.minY);
+
+    const maxDim = 2400;
+    const scale = Math.min(1, maxDim / Math.max(worldW, worldH));
+    const bufW = Math.max(1, Math.round(worldW * scale));
+    const bufH = Math.max(1, Math.round(worldH * scale));
+
+    const sourceCanvas = document.createElement('canvas');
+    sourceCanvas.width = bufW;
+    sourceCanvas.height = bufH;
+    const sCtx = sourceCanvas.getContext('2d', {willReadFrequently: true});
+    if (!sCtx) return null;
+
+    const tileRange = getTileRangeForBounds(sourceBounds);
+    const layersWithTiles: LayerId[] = [];
+
+    sCtx.save();
+    sCtx.scale(scale, scale);
+    sCtx.translate(-sourceBounds.minX, -sourceBounds.minY);
+    this.applyPolygonClip(sCtx, region.worldPoints);
+
+    for (const layer of orderedLayers) {
+      if (layer.opacity <= 0) continue;
+      const layerMap = this.layerTiles.get(layer.id);
+      if (!layerMap || layerMap.size === 0) continue;
+
+      let hasIntersectingTile = false;
+      for (
+        let ty = tileRange.minTy;
+        ty <= tileRange.maxTy && !hasIntersectingTile;
+        ty++
+      ) {
+        for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+          if (layerMap.has(tileLocalKey(tx, ty))) {
+            hasIntersectingTile = true;
+            break;
+          }
+        }
+      }
+      if (!hasIntersectingTile) continue;
+
+      layersWithTiles.push(layer.id);
+      sCtx.save();
+      sCtx.globalAlpha = clamp(layer.opacity, 0, 1);
+      this.drawTileMapSeamless(sCtx, layerMap, tileRange, {
+        maxStitchDim: 3072,
+        desiredScreenScale: scale,
+      });
+      sCtx.restore();
+    }
+    sCtx.restore();
+
+    if (layersWithTiles.length === 0 || !canvasHasVisiblePixels(sourceCanvas)) {
+      return null;
+    }
+
+    if (mode === 'cut') {
+      const pad = 2;
+      const clearBounds: WorldBounds = {
+        minX: sourceBounds.minX - pad,
+        minY: sourceBounds.minY - pad,
+        maxX: sourceBounds.maxX + pad,
+        maxY: sourceBounds.maxY + pad,
+      };
+      const entry: HistoryEntry = {tiles: new Map()};
+      for (const layerId of layersWithTiles) {
+        this.drawAcrossTiles(
+          layerId,
+          clearBounds,
+          entry,
+          null,
+          (ctx) => {
+            ctx.globalCompositeOperation = 'destination-out';
+            ctx.fillStyle = '#000000';
+            ctx.beginPath();
+            ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
+            for (let i = 1; i < region.worldPoints.length; i++) {
+              ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
+            }
+            ctx.closePath();
+            ctx.fill();
+          },
+          true
+        );
+      }
+      this.finalizeHistoryEntry(entry);
+    }
+
+    const originCenter = getBoundsCenter(sourceBounds);
+    const clonedRegion: SelectionRegion = {
+      shape: region.shape,
+      worldPoints: region.worldPoints.map((pt) => ({x: pt.x, y: pt.y})),
+      bounds: {...region.bounds},
+    };
+
+    return {
+      sourceCanvas,
+      sourceBounds,
+      originCenter,
+      baseRegion: clonedRegion,
+      sourceBoardId: boardId,
+      sourceLayerCount: orderedLayers.length,
+      wasCut: mode === 'cut',
+      previewDataUrl: createClipboardPreviewDataUrl(sourceCanvas),
+      copiedAt: Date.now(),
+    };
+  }
+
+  /**
+   * Starts a non-destructive floating transform session from clipboard data
+   * targeting a single user-selected destination layer.
+   * Cancelling leaves all tiles untouched; committing writes to targetLayerId in 1 Undo step.
+   */
+  public beginPasteTransform(
+    targetLayerId: LayerId,
+    clipboard: ClipboardSelectionData,
+    pasteCenterWorld: Point2D
+  ): {
+    layerIds: LayerId[];
+    sourceBounds: WorldBounds;
+    originCenter: Point2D;
+    transform: SelectionTransform;
+    hasAnyPixels: boolean;
+  } | null {
+    if (this.floatingTransform) {
+      this.commitSelectionTransform();
+    }
+
+    const previousSelectionMask = this.selectionMask;
+    const sourceBounds: WorldBounds = {...clipboard.sourceBounds};
+    const originCenter: Point2D = {...clipboard.originCenter};
+    const transform = createIdentityTransform(sourceBounds);
+    transform.centerX = pasteCenterWorld.x;
+    transform.centerY = pasteCenterWorld.y;
+
+    const entries = new Map<LayerId, FloatingTransformLayerEntry>();
+    entries.set(targetLayerId, {
+      layerId: targetLayerId,
+      sourceCanvas: clipboard.sourceCanvas,
+      hasPixels: true,
+    });
+
+    this.floatingTransform = {
+      layerIds: [targetLayerId],
+      entries,
+      mode: 'paste',
+      sourceBounds,
+      originCenter,
+      baseRegion: clipboard.baseRegion,
+      previousSelectionMask,
+      transform,
+      historyEntry: {tiles: new Map()},
+    };
+
+    return {
+      layerIds: [targetLayerId],
+      sourceBounds,
+      originCenter,
+      transform: {...transform},
+      hasAnyPixels: true,
+    };
+  }
+
+  /**
+   * Starts a non-destructive floating transform session for a locally imported image
+   * targeting a single user-selected layer.
+   * Cancelling leaves all tiles untouched; committing rasterizes to targetLayerId
+   * as 1 atomic Undo step and clears the selection mask so drawing can resume immediately.
+   */
+  public beginImageInsertTransform(
+    targetLayerId: LayerId,
+    sourceCanvas: HTMLCanvasElement,
+    worldWidth: number,
+    worldHeight: number,
+    centerWorld: Point2D,
+    initialRotation = 0
+  ): {
+    layerIds: LayerId[];
+    sourceBounds: WorldBounds;
+    originCenter: Point2D;
+    baseRegion: SelectionRegion;
+    transform: SelectionTransform;
+  } | null {
+    if (this.floatingTransform) {
+      this.commitSelectionTransform();
+    }
+
+    const previousSelectionMask = this.selectionMask;
+    const halfW = Math.max(4, worldWidth * 0.5);
+    const halfH = Math.max(4, worldHeight * 0.5);
+
+    const sourceBounds: WorldBounds = {
+      minX: centerWorld.x - halfW,
+      minY: centerWorld.y - halfH,
+      maxX: centerWorld.x + halfW,
+      maxY: centerWorld.y + halfH,
+    };
+    const originCenter: Point2D = {
+      x: centerWorld.x,
+      y: centerWorld.y,
+    };
+    const baseRegion: SelectionRegion = {
+      shape: 'rect',
+      worldPoints: [
+        {x: sourceBounds.minX, y: sourceBounds.minY},
+        {x: sourceBounds.maxX, y: sourceBounds.minY},
+        {x: sourceBounds.maxX, y: sourceBounds.maxY},
+        {x: sourceBounds.minX, y: sourceBounds.maxY},
+      ],
+      bounds: {...sourceBounds},
+    };
+
+    const transform = createIdentityTransform(sourceBounds);
+    transform.centerX = centerWorld.x;
+    transform.centerY = centerWorld.y;
+    transform.rotation = initialRotation;
+
+    const entries = new Map<LayerId, FloatingTransformLayerEntry>();
+    entries.set(targetLayerId, {
+      layerId: targetLayerId,
+      sourceCanvas,
+      hasPixels: true,
+    });
+
+    this.floatingTransform = {
+      layerIds: [targetLayerId],
+      entries,
+      mode: 'image',
+      sourceBounds,
+      originCenter,
+      baseRegion,
+      previousSelectionMask,
+      transform,
+      historyEntry: {tiles: new Map()},
+    };
+
+    return {
+      layerIds: [targetLayerId],
+      sourceBounds,
+      originCenter,
+      baseRegion,
+      transform: {...transform},
     };
   }
 
@@ -1912,6 +2629,10 @@ export class InfiniteCanvasEngine {
     }
 
     this.finalizeHistoryEntry(ft.historyEntry);
+    if (ft.mode === 'image') {
+      this.selectionMask = null;
+      return null;
+    }
     this.selectionMask = nextRegion;
     return nextRegion;
   }
@@ -1921,8 +2642,8 @@ export class InfiniteCanvasEngine {
     if (!ft) return null;
     this.floatingTransform = null;
     this.rollbackHistoryEntry(ft.historyEntry);
-    this.selectionMask = ft.baseRegion;
-    return ft.baseRegion;
+    this.selectionMask = ft.previousSelectionMask;
+    return ft.previousSelectionMask;
   }
 
   public flipSelectionInstant(
@@ -2271,6 +2992,25 @@ export class InfiniteCanvasEngine {
         desiredScreenScale: screenScale,
       });
 
+      // Live semi-transparent ink preview layer before stroke commits
+      if (
+        this.activeStroke &&
+        this.activeStroke.layerId === layer.id &&
+        this.activeStroke.inkBufferTiles
+      ) {
+        ctx.globalAlpha =
+          layer.opacity * clamp(this.activeStroke.settings.opacity, 0.05, 1);
+        this.drawTileMapSeamless(
+          ctx,
+          this.activeStroke.inkBufferTiles,
+          visibleTileRange,
+          {
+            maxStitchDim: 2560,
+            desiredScreenScale: screenScale,
+          }
+        );
+      }
+
       // Live watercolor preview layer before stroke commits
       if (
         this.activeStroke &&
@@ -2288,6 +3028,61 @@ export class InfiniteCanvasEngine {
             desiredScreenScale: screenScale,
           }
         );
+      }
+
+      // Zero-lag transient chase & predicted tip preview for pen strokes
+      if (
+        this.activeStroke &&
+        this.activeStroke.layerId === layer.id &&
+        this.activeStroke.hasMoved &&
+        this.activeStroke.tool === 'pen' &&
+        this.activeStroke.globalPressure.lowLatencyPreview
+      ) {
+        const s = this.activeStroke;
+        const previewChain: Point2D[] = [s.lastDrawnPoint];
+        const pushIfDistinct = (pt: Point2D) => {
+          const prev = previewChain[previewChain.length - 1];
+          if (Math.hypot(pt.x - prev.x, pt.y - prev.y) > 0.35 / Math.max(1, camera.zoom)) {
+            previewChain.push(pt);
+          }
+        };
+        pushIfDistinct(s.lastWorld);
+        pushIfDistinct(s.lastRawWorld);
+        // Append up to 2 predicted pointer positions for ultra-responsive stylus feel
+        for (let pi = 0; pi < Math.min(2, s.predictedPoints.length); pi++) {
+          pushIfDistinct(s.predictedPoints[pi]);
+        }
+
+        if (previewChain.length >= 2) {
+          ctx.save();
+          const previewOpacity =
+            s.settings.penVariant === 'pencil'
+              ? clamp(
+                  layer.opacity *
+                    s.settings.opacity *
+                    s.lastDrawnOpacityFactor *
+                    0.78,
+                  0.06,
+                  0.9
+                )
+              : clamp(
+                  layer.opacity * s.settings.opacity * s.lastDrawnOpacityFactor,
+                  0.06,
+                  1
+                );
+          ctx.globalAlpha = previewOpacity;
+          ctx.fillStyle = s.settings.color;
+          const rBase = Math.max(0.35, s.lastDrawnRadius);
+          for (let ci = 0; ci < previewChain.length - 1; ci++) {
+            const a = previewChain[ci];
+            const b = previewChain[ci + 1];
+            const rA = ci === 0 ? rBase : rBase * 0.95;
+            const rB =
+              ci === previewChain.length - 2 ? rBase * 0.88 : rBase * 0.95;
+            fillVariableWidthCapsule(ctx, a.x, a.y, rA, b.x, b.y, rB);
+          }
+          ctx.restore();
+        }
       }
 
       // Live floating selection transform preview at each target layer's exact z-order

@@ -6,6 +6,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import {EyeOff, ImagePlus, Lock} from 'lucide-react';
 import {
   BoardGridSettings,
   BoardRecord,
@@ -13,20 +14,24 @@ import {
   CameraState,
   CreativeToolType,
   CropRectScreen,
-  DEFAULT_TOOL_OPACITIES,
-  DEFAULT_TOOL_SIZES,
   DockPopover,
   DockPosition,
   ExportScope,
   FIXED_LAYER_IDS,
+  GlobalPressureSettings,
   LayerConfig,
   LayerId,
   SelectionLayerScope,
+  ToolBrushProfileMap,
   ToolType,
   createDefaultCamera,
+  createDefaultToolBrushProfiles,
   createNewBoard,
+  getBrushProfileKey,
+  isLayerEditable,
   resolveBoardGridSettings,
   resolveSelectionTargetLayerIds,
+  resolveToolBrushProfileMap,
 } from './types/board';
 import {
   deleteBoard,
@@ -46,7 +51,19 @@ import {
   packBackupArchive,
   prepareImportRecords,
 } from './storage/backupArchive';
-import {InfiniteCanvasEngine} from './engine/InfiniteCanvasEngine';
+import {
+  ClipboardSelectionData,
+  InfiniteCanvasEngine,
+} from './engine/InfiniteCanvasEngine';
+import {
+  computeAutoFitWorldSize,
+  decodeImageFileToCanvas,
+  extractImageFilesFromList,
+} from './engine/imageImport';
+import {
+  createDefaultGlobalPressureSettings,
+  resolveGlobalPressureSettings,
+} from './engine/strokeDynamics';
 import {
   MAX_ZOOM,
   MIN_ZOOM,
@@ -56,6 +73,7 @@ import {
   getScreenRectWorldCorners,
   normalizeAngleRad,
   screenToWorld,
+  worldToScreen,
 } from './engine/cameraMath';
 import {
   SelectionRegion,
@@ -70,10 +88,12 @@ import {
   worldDeltaToLocalAxes,
 } from './engine/selectionMath';
 import {BoardLibraryDrawer} from './components/BoardLibraryDrawer';
+import {ClipboardPasteBar} from './components/ClipboardPasteBar';
 import {CropSelectionOverlay} from './components/CropSelectionOverlay';
 import {DataTransferModal} from './components/DataTransferModal';
 import {ExportModal} from './components/ExportModal';
 import {OfflineIndicator} from './components/PWAInstallButton';
+import {PressureCurveModal} from './components/PressureCurveModal';
 import {
   ActiveTransformSession,
   SelectionOverlay,
@@ -95,6 +115,58 @@ import {
 
 const DOCK_POS_STORAGE_KEY = 'shiroboard-dock-pos-v1';
 const STYLUS_ONLY_STORAGE_KEY = 'shiroboard-stylus-only-v1';
+const GLOBAL_PRESSURE_STORAGE_KEY = 'shiroboard-global-pressure-v1';
+const TOOL_PROFILES_STORAGE_KEY = 'shiroboard-tool-profiles-v1';
+
+function loadInitialGlobalPressure(): GlobalPressureSettings {
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(GLOBAL_PRESSURE_STORAGE_KEY);
+      if (raw) {
+        return resolveGlobalPressureSettings(JSON.parse(raw));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return createDefaultGlobalPressureSettings();
+}
+
+function saveGlobalPressureToStorage(settings: GlobalPressureSettings): void {
+  try {
+    window.localStorage.setItem(
+      GLOBAL_PRESSURE_STORAGE_KEY,
+      JSON.stringify(settings)
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadInitialToolProfiles(): ToolBrushProfileMap {
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(TOOL_PROFILES_STORAGE_KEY);
+      if (raw) {
+        return resolveToolBrushProfileMap(JSON.parse(raw));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return createDefaultToolBrushProfiles();
+}
+
+function saveToolProfilesToStorage(profiles: ToolBrushProfileMap): void {
+  try {
+    window.localStorage.setItem(
+      TOOL_PROFILES_STORAGE_KEY,
+      JSON.stringify(profiles)
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function isSizedBrushTool(tool: ToolType): boolean {
   return (
@@ -179,6 +251,12 @@ interface FillOverlayState {
   points: Point2D[]; // Screen coordinates while dragging
 }
 
+interface QueuedImageItem {
+  file: File;
+  targetLayerId: LayerId;
+  dropWorld?: Point2D;
+}
+
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<InfiniteCanvasEngine | null>(null);
@@ -195,52 +273,38 @@ export default function App() {
   const [activeLayerId, setActiveLayerId] = useState<LayerId>('layer-1');
   const [camera, setCamera] = useState<CameraState>(createDefaultCamera);
 
-  // Tool & Brush state (remember per-tool size/opacity naturally)
+  // Tool & Brush state (remember per-tool smoothing, pressure, taper, size & opacity)
   const [activeTool, setActiveTool] = useState<ToolType>('pen');
   const [lastCreativeTool, setLastCreativeTool] =
     useState<CreativeToolType>('pen');
   const lastColorToolRef = useRef<CreativeToolType>('pen');
-  const toolMemoryRef = useRef<
-    Record<ToolType, {size: number; opacity: number}>
-  >({
-    pen: {size: DEFAULT_TOOL_SIZES.pen, opacity: DEFAULT_TOOL_OPACITIES.pen},
-    watercolor: {
-      size: DEFAULT_TOOL_SIZES.watercolor,
-      opacity: DEFAULT_TOOL_OPACITIES.watercolor,
-    },
-    oil: {size: DEFAULT_TOOL_SIZES.oil, opacity: DEFAULT_TOOL_OPACITIES.oil},
-    spray: {
-      size: DEFAULT_TOOL_SIZES.spray,
-      opacity: DEFAULT_TOOL_OPACITIES.spray,
-    },
-    fill: {size: DEFAULT_TOOL_SIZES.fill, opacity: DEFAULT_TOOL_OPACITIES.fill},
-    select: {
-      size: DEFAULT_TOOL_SIZES.select,
-      opacity: DEFAULT_TOOL_OPACITIES.select,
-    },
-    eyedropper: {
-      size: DEFAULT_TOOL_SIZES.eyedropper,
-      opacity: DEFAULT_TOOL_OPACITIES.eyedropper,
-    },
-    eraser: {
-      size: DEFAULT_TOOL_SIZES.eraser,
-      opacity: DEFAULT_TOOL_OPACITIES.eraser,
-    },
-    hand: {size: DEFAULT_TOOL_SIZES.hand, opacity: DEFAULT_TOOL_OPACITIES.hand},
-  });
+  const toolProfilesRef = useRef<ToolBrushProfileMap>(loadInitialToolProfiles());
+  const [globalPressure, setGlobalPressure] = useState<GlobalPressureSettings>(
+    loadInitialGlobalPressure
+  );
 
-  const [brushSettings, setBrushSettings] = useState<BrushSettings>({
-    color: '#111827',
-    size: DEFAULT_TOOL_SIZES.pen,
-    opacity: DEFAULT_TOOL_OPACITIES.pen,
-    penVariant: 'pencil',
-    oilMix: 0.58,
-    oilLoad: 0.72,
-    fillMode: 'bucket',
-    fillTolerance: 28,
-    selectionShape: 'lasso',
-    eyedropperSource: 'all',
-    pressureEnabled: true,
+  const [brushSettings, setBrushSettings] = useState<BrushSettings>(() => {
+    const initialPen = toolProfilesRef.current['pen-pencil'];
+    return {
+      color: '#111827',
+      size: initialPen.size,
+      opacity: initialPen.opacity,
+      penVariant: 'pencil',
+      oilMix: 0.58,
+      oilLoad: 0.72,
+      fillMode: 'bucket',
+      fillTolerance: 28,
+      selectionShape: 'lasso',
+      eyedropperSource: 'all',
+      smoothing: initialPen.smoothing,
+      pressureEnabled: initialPen.pressureEnabled,
+      pressureSizeEnabled: initialPen.pressureSizeEnabled,
+      pressureMinSize: initialPen.pressureMinSize,
+      pressureOpacityEnabled: initialPen.pressureOpacityEnabled,
+      pressureMinOpacity: initialPen.pressureMinOpacity,
+      taperEnabled: initialPen.taperEnabled,
+      taperStrength: initialPen.taperStrength,
+    };
   });
 
   // History flags
@@ -261,6 +325,7 @@ export default function App() {
   const [showBoardDrawer, setShowBoardDrawer] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showShortcutModal, setShowShortcutModal] = useState(false);
+  const [showPressureCurveModal, setShowPressureCurveModal] = useState(false);
   const [showDataTransferModal, setShowDataTransferModal] = useState(false);
   const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
   const [isExportingBackup, setIsExportingBackup] = useState(false);
@@ -301,6 +366,29 @@ export default function App() {
     LayerId[]
   >(() => [...FIXED_LAYER_IDS]);
 
+  // Session-wide in-memory Clipboard (survives board switches for cross-board paste)
+  const [clipboard, setClipboard] = useState<ClipboardSelectionData | null>(
+    null
+  );
+  const [pasteTargetLayerId, setPasteTargetLayerId] =
+    useState<LayerId>('layer-1');
+  const pasteTargetManuallySetRef = useRef(false);
+
+  // Per-Layer Image Insertion Queue & Full-Canvas Drag-and-Drop state
+  const imageFileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingImageTargetLayerRef = useRef<LayerId>('layer-1');
+  const imageQueueRef = useRef<{
+    items: QueuedImageItem[];
+    total: number;
+    processed: number;
+    generation: number;
+  }>({items: [], total: 0, processed: 0, generation: 0});
+  const startNextQueuedImageRef = useRef<
+    (expectedGen: number) => Promise<void>
+  >(async () => {});
+  const canvasDragDepthRef = useRef(0);
+  const [isCanvasDragOver, setIsCanvasDragOver] = useState(false);
+
   const resolvedSelectionTargetLayerIds = useMemo(() => {
     if (!activeBoard) return [];
     return resolveSelectionTargetLayerIds(
@@ -321,6 +409,7 @@ export default function App() {
     showExportModal ||
     showBoardDrawer ||
     showShortcutModal ||
+    showPressureCurveModal ||
     showDataTransferModal;
 
   // Live refs for 60fps pointer/RAF loops without stale closures
@@ -334,6 +423,8 @@ export default function App() {
   activeToolRef.current = activeTool;
   const brushSettingsRef = useRef(brushSettings);
   brushSettingsRef.current = brushSettings;
+  const globalPressureRef = useRef(globalPressure);
+  globalPressureRef.current = globalPressure;
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
   const spacePressedRef = useRef(spacePressed);
@@ -356,6 +447,10 @@ export default function App() {
   selectionLayerScopeRef.current = selectionLayerScope;
   const selectionCustomLayerIdsRef = useRef(selectionCustomLayerIds);
   selectionCustomLayerIdsRef.current = selectionCustomLayerIds;
+  const clipboardRef = useRef(clipboard);
+  clipboardRef.current = clipboard;
+  const pasteTargetLayerIdRef = useRef(pasteTargetLayerId);
+  pasteTargetLayerIdRef.current = pasteTargetLayerId;
   const isTouchDeviceRef = useRef(isTouchDevice);
   isTouchDeviceRef.current = isTouchDevice;
   const stylusOnlyModeRef = useRef(stylusOnlyMode);
@@ -701,42 +796,108 @@ export default function App() {
     engineRef.current?.setSelectionMask(region);
   }, []);
 
+  const clearImageQueue = useCallback(() => {
+    imageQueueRef.current = {
+      items: [],
+      total: 0,
+      processed: 0,
+      generation: imageQueueRef.current.generation + 1,
+    };
+  }, []);
+
   const commitActiveTransform = useCallback(
     (silent = false): SelectionRegion | null => {
       const currentSession = transformSessionRef.current;
       if (!currentSession) return activeSelectionRef.current;
       const targetCount = currentSession.targetLayerIds.length;
+      const shouldAdvanceQueue =
+        !silent &&
+        currentSession.mode === 'image' &&
+        imageQueueRef.current.items.length > 0;
+      if (silent && currentSession.mode === 'image') {
+        clearImageQueue();
+      }
       const committed = engineRef.current?.commitSelectionTransform() ?? null;
       transformSessionRef.current = null;
       setTransformSession(null);
       setActiveTransformHandle(null);
       applySelectionState(committed);
       requestRender();
-      if (!silent && targetCount > 1) {
-        showToast(`${targetCount}枚のレイヤーに変形を反映しました`);
+      if (!silent) {
+        if (currentSession.mode === 'image') {
+          if (!shouldAdvanceQueue) {
+            const destLayer = activeBoardRef.current?.layers.find(
+              (l) => l.id === currentSession.targetLayerIds[0]
+            );
+            showToast(
+              `${destLayer?.name ?? '指定レイヤー'}へ画像を確定しました`
+            );
+          }
+        } else if (currentSession.mode === 'paste') {
+          const destLayer = activeBoardRef.current?.layers.find(
+            (l) => l.id === currentSession.targetLayerIds[0]
+          );
+          showToast(
+            `${destLayer?.name ?? '指定レイヤー'}へ貼り付けを確定しました`
+          );
+        } else if (targetCount > 1) {
+          showToast(`${targetCount}枚のレイヤーに変形を反映しました`);
+        }
+      }
+      if (shouldAdvanceQueue) {
+        void startNextQueuedImageRef.current(imageQueueRef.current.generation);
       }
       return committed;
     },
-    [applySelectionState, requestRender, showToast]
+    [applySelectionState, clearImageQueue, requestRender, showToast]
   );
 
   const cancelActiveTransform = useCallback(() => {
-    if (!transformSessionRef.current) return;
+    const currentSession = transformSessionRef.current;
+    if (!currentSession) return;
+    const hasQueuedImages =
+      currentSession.mode === 'image' && imageQueueRef.current.items.length > 0;
     const restored = engineRef.current?.cancelSelectionTransform() ?? null;
     transformSessionRef.current = null;
     setTransformSession(null);
     setActiveTransformHandle(null);
     applySelectionState(restored);
     requestRender();
+    if (hasQueuedImages) {
+      void startNextQueuedImageRef.current(imageQueueRef.current.generation);
+    }
   }, [applySelectionState, requestRender]);
 
   const clearActiveSelection = useCallback(() => {
+    clearImageQueue();
     if (transformSessionRef.current) {
       commitActiveTransform(true);
     }
     setSelectionDraftScreenPoints(null);
     applySelectionState(null);
-  }, [applySelectionState, commitActiveTransform]);
+  }, [applySelectionState, clearImageQueue, commitActiveTransform]);
+
+  // Keep paste destination layer valid across board switches (auto-fallback if hidden/locked)
+  useEffect(() => {
+    if (!activeBoard) return;
+    pasteTargetManuallySetRef.current = false;
+    const currentTarget = activeBoard.layers.find(
+      (l) => l.id === pasteTargetLayerIdRef.current
+    );
+    if (currentTarget && isLayerEditable(currentTarget)) return;
+    const activeLayerObj = activeBoard.layers.find(
+      (l) => l.id === activeLayerIdRef.current
+    );
+    const fallback =
+      (activeLayerObj && isLayerEditable(activeLayerObj)
+        ? activeLayerObj
+        : activeBoard.layers.find((l) => isLayerEditable(l))) ??
+      activeBoard.layers[0];
+    if (fallback) {
+      pasteTargetLayerIdRef.current = fallback.id;
+      setPasteTargetLayerId(fallback.id);
+    }
+  }, [activeBoard?.id]);
 
   const handleSelectLayer = useCallback(
     (id: LayerId) => {
@@ -744,9 +905,30 @@ export default function App() {
         commitActiveTransform(true);
       }
       setActiveLayerId(id);
+      if (!pasteTargetManuallySetRef.current) {
+        const layerObj = activeBoardRef.current?.layers.find(
+          (l) => l.id === id
+        );
+        if (layerObj && isLayerEditable(layerObj)) {
+          pasteTargetLayerIdRef.current = id;
+          setPasteTargetLayerId(id);
+        }
+      }
     },
     [commitActiveTransform]
   );
+
+  const handleChangePasteTargetLayer = useCallback((id: LayerId) => {
+    pasteTargetManuallySetRef.current = true;
+    pasteTargetLayerIdRef.current = id;
+    setPasteTargetLayerId(id);
+  }, []);
+
+  const handleClearClipboard = useCallback(() => {
+    clipboardRef.current = null;
+    setClipboard(null);
+    pasteTargetManuallySetRef.current = false;
+  }, []);
 
   const handleChangeSelectionLayerScope = useCallback(
     (scope: SelectionLayerScope) => {
@@ -964,6 +1146,8 @@ export default function App() {
         shortcuts: shortcutsRef.current,
         dockPosition: dockPositionRef.current,
         stylusOnlyMode: stylusOnlyModeRef.current,
+        globalPressure: globalPressureRef.current,
+        toolBrushProfiles: toolProfilesRef.current,
       };
       const blob = packBackupArchive({
         scope: 'full',
@@ -1056,6 +1240,28 @@ export default function App() {
           );
         } catch {
           // ignore storage errors
+        }
+
+        if (preview.settings.globalPressure) {
+          setGlobalPressure(preview.settings.globalPressure);
+          globalPressureRef.current = preview.settings.globalPressure;
+          saveGlobalPressureToStorage(preview.settings.globalPressure);
+        }
+
+        if (preview.settings.toolBrushProfiles) {
+          toolProfilesRef.current = preview.settings.toolBrushProfiles;
+          saveToolProfilesToStorage(preview.settings.toolBrushProfiles);
+          const curKey = getBrushProfileKey(
+            activeToolRef.current,
+            brushSettingsRef.current.penVariant
+          );
+          if (curKey) {
+            const prof = preview.settings.toolBrushProfiles[curKey];
+            setBrushSettings((prev) => ({
+              ...prev,
+              ...prof,
+            }));
+          }
         }
       }
 
@@ -1150,13 +1356,14 @@ export default function App() {
         return;
       }
       if (transformSessionRef.current) {
+        clearImageQueue();
         cancelActiveTransform();
       }
       engineRef.current?.clearLayer(id);
       requestRender();
       showToast('レイヤーの描画をクリアしました');
     },
-    [cancelActiveTransform, requestRender, showToast]
+    [cancelActiveTransform, clearImageQueue, requestRender, showToast]
   );
 
   // Selection Action Bar Operations
@@ -1227,6 +1434,10 @@ export default function App() {
         targetLayerIds: started.layerIds,
         sourceBounds: started.sourceBounds,
         originCenter: started.originCenter,
+        initialCenter: {
+          x: started.transform.centerX,
+          y: started.transform.centerY,
+        },
         transform: started.transform,
         mode,
       };
@@ -1245,6 +1456,545 @@ export default function App() {
     },
     [requestRender, resolveEditableSelectionTargets, showToast]
   );
+
+  const handleCopyOrCutSelection = useCallback(
+    (mode: 'copy' | 'cut') => {
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+      const engine = engineRef.current;
+      const board = activeBoardRef.current;
+      const region = activeSelectionRef.current;
+      if (!engine || !board) return;
+      if (!region) {
+        showToast(
+          mode === 'cut'
+            ? '選択範囲を作成してから切り取ってください'
+            : '選択範囲を作成してからコピーしてください'
+        );
+        return;
+      }
+
+      const targets = resolveEditableSelectionTargets();
+      if (targets.length === 0) return;
+
+      const extracted = engine.extractSelectionClipboard(
+        targets,
+        board.layers,
+        region,
+        board.id,
+        mode
+      );
+      if (!extracted) {
+        showToast('選択範囲に描画がありません');
+        return;
+      }
+
+      clipboardRef.current = extracted;
+      setClipboard(extracted);
+      pasteTargetManuallySetRef.current = false;
+
+      const activeLayerObj = board.layers.find(
+        (l) => l.id === activeLayerIdRef.current
+      );
+      const defaultPasteLayer =
+        (activeLayerObj && isLayerEditable(activeLayerObj)
+          ? activeLayerObj
+          : board.layers.find((l) => isLayerEditable(l))) ?? board.layers[0];
+      if (defaultPasteLayer) {
+        pasteTargetLayerIdRef.current = defaultPasteLayer.id;
+        setPasteTargetLayerId(defaultPasteLayer.id);
+      }
+
+      if (mode === 'cut') {
+        requestRender();
+      }
+
+      if (mode === 'cut') {
+        showToast(
+          extracted.sourceLayerCount > 1
+            ? `${extracted.sourceLayerCount}層を統合して切り取りました`
+            : '選択範囲を切り取りました'
+        );
+      } else {
+        showToast(
+          extracted.sourceLayerCount > 1
+            ? `${extracted.sourceLayerCount}層を統合してコピーしました`
+            : '選択範囲をコピーしました'
+        );
+      }
+    },
+    [
+      commitActiveTransform,
+      requestRender,
+      resolveEditableSelectionTargets,
+      showToast,
+    ]
+  );
+
+  const handleCopySelection = useCallback(() => {
+    handleCopyOrCutSelection('copy');
+  }, [handleCopyOrCutSelection]);
+
+  const handleCutSelection = useCallback(() => {
+    handleCopyOrCutSelection('cut');
+  }, [handleCopyOrCutSelection]);
+
+  const handlePasteFromClipboard = useCallback(
+    (explicitLayerId?: LayerId) => {
+      const clip = clipboardRef.current;
+      const board = activeBoardRef.current;
+      const engine = engineRef.current;
+      if (!board || !engine) return;
+      if (!clip) {
+        showToast('クリップボードが空です');
+        return;
+      }
+
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+
+      const targetId = explicitLayerId ?? pasteTargetLayerIdRef.current;
+      const targetLayer = board.layers.find((l) => l.id === targetId);
+      if (!targetLayer) return;
+      if (!targetLayer.visible) {
+        showToast(
+          `${targetLayer.name} は非表示です（貼り付け先を変更してください）`
+        );
+        return;
+      }
+      if (targetLayer.locked) {
+        showToast(
+          `${targetLayer.name} はロック中です（貼り付け先を変更してください）`
+        );
+        return;
+      }
+
+      const cam = cameraRef.current;
+      const {vw, vh} = viewportRef.current;
+      let pasteCenterWorld: Point2D = {x: cam.x, y: cam.y};
+
+      if (clip.sourceBoardId === board.id) {
+        const originScreen = worldToScreen(
+          clip.originCenter.x,
+          clip.originCenter.y,
+          vw,
+          vh,
+          cam
+        );
+        const margin = 40;
+        const isOriginVisible =
+          originScreen.x >= margin &&
+          originScreen.x <= vw - margin &&
+          originScreen.y >= margin &&
+          originScreen.y <= vh - margin;
+
+        if (isOriginVisible) {
+          if (clip.wasCut) {
+            pasteCenterWorld = {...clip.originCenter};
+          } else {
+            const offsetWorld = 16 / Math.max(0.25, cam.zoom);
+            pasteCenterWorld = {
+              x: clip.originCenter.x + offsetWorld,
+              y: clip.originCenter.y + offsetWorld,
+            };
+          }
+        }
+      }
+
+      const started = engine.beginPasteTransform(
+        targetLayer.id,
+        clip,
+        pasteCenterWorld
+      );
+      if (!started) return;
+
+      activeLayerIdRef.current = targetLayer.id;
+      setActiveLayerId(targetLayer.id);
+      pasteTargetLayerIdRef.current = targetLayer.id;
+      setPasteTargetLayerId(targetLayer.id);
+
+      // Update React selection outline to match pasted shape while engine keeps previousSelectionMask for Cancel
+      activeSelectionRef.current = clip.baseRegion;
+      setActiveSelection(clip.baseRegion);
+
+      const session: ActiveTransformSession = {
+        targetLayerIds: started.layerIds,
+        sourceBounds: started.sourceBounds,
+        originCenter: started.originCenter,
+        initialCenter: {...pasteCenterWorld},
+        transform: started.transform,
+        mode: 'paste',
+      };
+      transformSessionRef.current = session;
+      setTransformSession(session);
+      requestRender();
+      showToast(`${targetLayer.name}へペーストしました（位置調整後に確定）`);
+    },
+    [commitActiveTransform, requestRender, showToast]
+  );
+
+  // Per-Layer Image Insertion (File Picker + Canvas / Layer Row Drag & Drop + Sequential Queue)
+  const startNextQueuedImage = useCallback(
+    async (expectedGen: number) => {
+      while (imageQueueRef.current.generation === expectedGen) {
+        const nextItem = imageQueueRef.current.items.shift();
+        if (!nextItem) {
+          imageQueueRef.current.total = 0;
+          imageQueueRef.current.processed = 0;
+          return;
+        }
+
+        const board = activeBoardRef.current;
+        const engine = engineRef.current;
+        if (!board || !engine) {
+          clearImageQueue();
+          return;
+        }
+
+        const targetLayer = board.layers.find(
+          (l) => l.id === nextItem.targetLayerId
+        );
+        if (!targetLayer || !isLayerEditable(targetLayer)) {
+          imageQueueRef.current.processed += 1;
+          showToast(
+            targetLayer && !targetLayer.visible
+              ? `${targetLayer.name} は非表示のためスキップしました`
+              : `${targetLayer?.name ?? '指定レイヤー'} はロック中のためスキップしました`
+          );
+          continue;
+        }
+
+        let decoded;
+        try {
+          decoded = await decodeImageFileToCanvas(nextItem.file, 2400);
+        } catch {
+          if (imageQueueRef.current.generation !== expectedGen) return;
+          imageQueueRef.current.processed += 1;
+          showToast(`画像を読み込めませんでした（${nextItem.file.name}）`);
+          continue;
+        }
+
+        if (imageQueueRef.current.generation !== expectedGen) {
+          return;
+        }
+
+        const currentBoard = activeBoardRef.current;
+        const currentEngine = engineRef.current;
+        if (!currentBoard || !currentEngine) {
+          clearImageQueue();
+          return;
+        }
+
+        const freshLayer = currentBoard.layers.find(
+          (l) => l.id === nextItem.targetLayerId
+        );
+        if (!freshLayer || !isLayerEditable(freshLayer)) {
+          imageQueueRef.current.processed += 1;
+          continue;
+        }
+
+        const cam = cameraRef.current;
+        const {vw, vh} = viewportRef.current;
+        const {worldWidth, worldHeight} = computeAutoFitWorldSize(
+          decoded.naturalWidth,
+          decoded.naturalHeight,
+          vw,
+          vh,
+          cam.zoom,
+          0.72
+        );
+
+        const centerWorld: Point2D = nextItem.dropWorld
+          ? {...nextItem.dropWorld}
+          : {x: cam.x, y: cam.y};
+        const initialRotation = normalizeAngleRad(-cam.rotation);
+
+        const started = currentEngine.beginImageInsertTransform(
+          freshLayer.id,
+          decoded.canvas,
+          worldWidth,
+          worldHeight,
+          centerWorld,
+          initialRotation
+        );
+        if (!started) {
+          imageQueueRef.current.processed += 1;
+          continue;
+        }
+
+        imageQueueRef.current.processed += 1;
+        const queueIndex = imageQueueRef.current.processed;
+        const queueTotal = Math.max(queueIndex, imageQueueRef.current.total);
+
+        activeLayerIdRef.current = freshLayer.id;
+        setActiveLayerId(freshLayer.id);
+        setActivePopover(null);
+
+        activeSelectionRef.current = started.baseRegion;
+        setActiveSelection(started.baseRegion);
+
+        const session: ActiveTransformSession = {
+          targetLayerIds: started.layerIds,
+          sourceBounds: started.sourceBounds,
+          originCenter: started.originCenter,
+          initialCenter: {...centerWorld},
+          initialRotation,
+          transform: started.transform,
+          mode: 'image',
+          queueIndex: queueTotal > 1 ? queueIndex : undefined,
+          queueTotal: queueTotal > 1 ? queueTotal : undefined,
+        };
+        transformSessionRef.current = session;
+        setTransformSession(session);
+        requestRender();
+
+        if (queueTotal > 1) {
+          showToast(
+            `${freshLayer.name}へ画像を配置（${queueIndex}/${queueTotal}・調整後に確定）`
+          );
+        } else {
+          showToast(
+            `${freshLayer.name}へ画像を挿入しました（位置・サイズ調整後に確定）`
+          );
+        }
+        return;
+      }
+    },
+    [clearImageQueue, requestRender, showToast]
+  );
+  startNextQueuedImageRef.current = startNextQueuedImage;
+
+  const enqueueImageFiles = useCallback(
+    (
+      files: FileList | readonly File[],
+      targetLayerId: LayerId,
+      dropWorld?: Point2D
+    ) => {
+      const board = activeBoardRef.current;
+      if (!board) return;
+
+      const {valid, skippedCount} = extractImageFilesFromList(files);
+      if (valid.length === 0) {
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          if (f && f.name.toLowerCase().endsWith('.shiroboard')) {
+            setPendingImportFile(f);
+            setShowDataTransferModal(true);
+            return;
+          }
+        }
+        showToast(
+          '対応していないファイル形式です（PNG / JPEG / WebP 等の画像に対応）'
+        );
+        return;
+      }
+
+      const targetLayer = board.layers.find((l) => l.id === targetLayerId);
+      if (!targetLayer) return;
+      if (!targetLayer.visible) {
+        showToast(
+          `${targetLayer.name} は非表示です（表示ONで画像を挿入できます）`
+        );
+        return;
+      }
+      if (targetLayer.locked) {
+        showToast(
+          `${targetLayer.name} はロック中です（ロック解除で画像を挿入できます）`
+        );
+        return;
+      }
+
+      if (skippedCount > 0) {
+        showToast(`画像以外のファイル ${skippedCount} 件を除外しました`);
+      }
+
+      const newItems: QueuedImageItem[] = valid.map((file, idx) => {
+        let itemDropWorld = dropWorld;
+        if (dropWorld && idx > 0) {
+          const stepWorld = (18 * idx) / Math.max(0.25, cameraRef.current.zoom);
+          itemDropWorld = {
+            x: dropWorld.x + stepWorld,
+            y: dropWorld.y + stepWorld,
+          };
+        }
+        return {
+          file,
+          targetLayerId,
+          dropWorld: itemDropWorld,
+        };
+      });
+
+      if (transformSessionRef.current?.mode === 'image') {
+        imageQueueRef.current.items.push(...newItems);
+        imageQueueRef.current.total =
+          Math.max(1, imageQueueRef.current.total) + newItems.length;
+        const cur = transformSessionRef.current;
+        if (cur) {
+          const updatedSession: ActiveTransformSession = {
+            ...cur,
+            queueIndex: cur.queueIndex ?? imageQueueRef.current.processed,
+            queueTotal: imageQueueRef.current.total,
+          };
+          transformSessionRef.current = updatedSession;
+          setTransformSession(updatedSession);
+        }
+        showToast(`挿入待ちキューに ${newItems.length} 枚追加しました`);
+        return;
+      }
+
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+
+      const nextGen = imageQueueRef.current.generation + 1;
+      imageQueueRef.current = {
+        items: newItems,
+        total: newItems.length,
+        processed: 0,
+        generation: nextGen,
+      };
+      void startNextQueuedImage(nextGen);
+    },
+    [commitActiveTransform, showToast, startNextQueuedImage]
+  );
+
+  const handleRequestInsertImage = useCallback(
+    (layerId: LayerId) => {
+      const board = activeBoardRef.current;
+      if (!board) return;
+      const targetLayer = board.layers.find((l) => l.id === layerId);
+      if (!targetLayer) return;
+      if (!targetLayer.visible) {
+        showToast(
+          `${targetLayer.name} は非表示です（表示ONで画像を挿入できます）`
+        );
+        return;
+      }
+      if (targetLayer.locked) {
+        showToast(
+          `${targetLayer.name} はロック中です（ロック解除で画像を挿入できます）`
+        );
+        return;
+      }
+      pendingImageTargetLayerRef.current = layerId;
+      const input = imageFileInputRef.current;
+      if (input) {
+        input.value = '';
+        input.click();
+      }
+    },
+    [showToast]
+  );
+
+  const handleImageFileInputChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = e.target.files;
+      if (!files || files.length === 0) return;
+      const fileArray = Array.from(files);
+      e.target.value = '';
+      enqueueImageFiles(fileArray, pendingImageTargetLayerRef.current);
+    },
+    [enqueueImageFiles]
+  );
+
+  const handleDropImagesOnLayer = useCallback(
+    (layerId: LayerId, files: FileList | File[]) => {
+      canvasDragDepthRef.current = 0;
+      setIsCanvasDragOver(false);
+      enqueueImageFiles(files, layerId);
+    },
+    [enqueueImageFiles]
+  );
+
+  const handleAbortImageQueue = useCallback(() => {
+    const remaining = imageQueueRef.current.items.length;
+    clearImageQueue();
+    if (transformSessionRef.current?.mode === 'image') {
+      cancelActiveTransform();
+    }
+    showToast(
+      remaining > 0
+        ? `残りの画像挿入（計 ${remaining + 1} 枚）を中止しました`
+        : '画像挿入を中止しました'
+    );
+  }, [cancelActiveTransform, clearImageQueue, showToast]);
+
+  const isFileDragEvent = useCallback((e: React.DragEvent): boolean => {
+    return Array.from(e.dataTransfer?.types ?? []).includes('Files');
+  }, []);
+
+  const handleCanvasDragEnter = useCallback(
+    (e: React.DragEvent) => {
+      if (isOverlayBlockingRef.current || !isFileDragEvent(e)) return;
+      e.preventDefault();
+      canvasDragDepthRef.current += 1;
+      if (canvasDragDepthRef.current === 1) {
+        setIsCanvasDragOver(true);
+      }
+    },
+    [isFileDragEvent]
+  );
+
+  const handleCanvasDragOver = useCallback(
+    (e: React.DragEvent) => {
+      if (isOverlayBlockingRef.current || !isFileDragEvent(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    },
+    [isFileDragEvent]
+  );
+
+  const handleCanvasDragLeave = useCallback(
+    (e: React.DragEvent) => {
+      if (isOverlayBlockingRef.current || !isFileDragEvent(e)) return;
+      e.preventDefault();
+      canvasDragDepthRef.current = Math.max(0, canvasDragDepthRef.current - 1);
+      if (canvasDragDepthRef.current === 0) {
+        setIsCanvasDragOver(false);
+      }
+    },
+    [isFileDragEvent]
+  );
+
+  const handleCanvasDrop = useCallback(
+    (e: React.DragEvent) => {
+      if (isOverlayBlockingRef.current || !isFileDragEvent(e)) return;
+      e.preventDefault();
+      canvasDragDepthRef.current = 0;
+      setIsCanvasDragOver(false);
+      const files = e.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      const dropWorld = screenToWorld(
+        e.clientX,
+        e.clientY,
+        viewportRef.current.vw,
+        viewportRef.current.vh,
+        cameraRef.current
+      );
+      enqueueImageFiles(files, activeLayerIdRef.current, dropWorld);
+    },
+    [enqueueImageFiles, isFileDragEvent]
+  );
+
+  useEffect(() => {
+    if (isOverlayBlocking) {
+      canvasDragDepthRef.current = 0;
+      setIsCanvasDragOver(false);
+    }
+  }, [isOverlayBlocking]);
+
+  useEffect(() => {
+    const resetDragOverlay = () => {
+      canvasDragDepthRef.current = 0;
+      setIsCanvasDragOver(false);
+    };
+    window.addEventListener('blur', resetDragOverlay);
+    return () => {
+      window.removeEventListener('blur', resetDragOverlay);
+    };
+  }, []);
 
   const handleFillSelection = useCallback(() => {
     if (!ensureActiveLayerEditable()) return;
@@ -1341,6 +2091,13 @@ export default function App() {
     const engine = engineRef.current;
     if (!session || !engine) return;
     const identity = createIdentityTransform(session.sourceBounds);
+    if (session.initialCenter) {
+      identity.centerX = session.initialCenter.x;
+      identity.centerY = session.initialCenter.y;
+    }
+    if (typeof session.initialRotation === 'number') {
+      identity.rotation = session.initialRotation;
+    }
     const nextSession: ActiveTransformSession = {
       ...session,
       transform: identity,
@@ -1572,6 +2329,7 @@ export default function App() {
   const handleSelectTool = useCallback(
     (tool: ToolType, keepPopoverOpen = false) => {
       if (tool !== 'select' && transformSessionRef.current) {
+        clearImageQueue();
         commitActiveTransform();
       }
       setActiveTool(tool);
@@ -1588,12 +2346,24 @@ export default function App() {
         }
         setLastCreativeTool(tool);
       }
-      if (tool !== 'hand' && tool !== 'eyedropper' && tool !== 'select') {
-        const mem = toolMemoryRef.current[tool];
+      const profileKey = getBrushProfileKey(
+        tool,
+        brushSettingsRef.current.penVariant
+      );
+      if (profileKey) {
+        const prof = toolProfilesRef.current[profileKey];
         setBrushSettings((prev) => ({
           ...prev,
-          size: mem.size,
-          opacity: mem.opacity,
+          size: prof.size,
+          opacity: prof.opacity,
+          smoothing: prof.smoothing,
+          pressureEnabled: prof.pressureEnabled,
+          pressureSizeEnabled: prof.pressureSizeEnabled,
+          pressureMinSize: prof.pressureMinSize,
+          pressureOpacityEnabled: prof.pressureOpacityEnabled,
+          pressureMinOpacity: prof.pressureMinOpacity,
+          taperEnabled: prof.taperEnabled,
+          taperStrength: prof.taperStrength,
         }));
       }
       if (!keepPopoverOpen) {
@@ -1604,7 +2374,7 @@ export default function App() {
         }
       }
     },
-    [commitActiveTransform]
+    [clearImageQueue, commitActiveTransform]
   );
 
   const performEyedropperPick = useCallback(
@@ -1640,13 +2410,23 @@ export default function App() {
         }));
       } else {
         const returnTool = lastColorToolRef.current;
-        const mem = toolMemoryRef.current[returnTool];
-        setBrushSettings((prev) => ({
-          ...prev,
-          color: picked,
-          size: mem.size,
-          opacity: mem.opacity,
-        }));
+        const returnKey = getBrushProfileKey(
+          returnTool,
+          brushSettingsRef.current.penVariant
+        );
+        const prof = returnKey ? toolProfilesRef.current[returnKey] : null;
+        setBrushSettings((prev) =>
+          prof
+            ? {
+                ...prev,
+                color: picked,
+                ...prof,
+              }
+            : {
+                ...prev,
+                color: picked,
+              }
+        );
         setActiveTool(returnTool);
       }
       showToast(`${picked.toUpperCase()} を取得しました`, picked);
@@ -1687,16 +2467,81 @@ export default function App() {
     saveShortcuts(defaults);
   }, []);
 
+  const handleChangeGlobalPressure = useCallback(
+    (next: GlobalPressureSettings) => {
+      globalPressureRef.current = next;
+      setGlobalPressure(next);
+      saveGlobalPressureToStorage(next);
+    },
+    []
+  );
+
   const handleUpdateBrushSettings = useCallback(
     (partial: Partial<BrushSettings>) => {
       setBrushSettings((prev) => {
-        const next = {...prev, ...partial};
         const currentTool = activeToolRef.current;
-        if (partial.size !== undefined || partial.opacity !== undefined) {
-          toolMemoryRef.current[currentTool] = {
-            size: next.size,
-            opacity: next.opacity,
+
+        // Switching between pencil and ink recalls each pen variant's tailored profile
+        if (
+          currentTool === 'pen' &&
+          partial.penVariant !== undefined &&
+          partial.penVariant !== prev.penVariant
+        ) {
+          const nextKey = getBrushProfileKey('pen', partial.penVariant);
+          const nextProf = nextKey ? toolProfilesRef.current[nextKey] : null;
+          const next: BrushSettings = nextProf
+            ? {
+                ...prev,
+                ...partial,
+                size: nextProf.size,
+                opacity: nextProf.opacity,
+                smoothing: nextProf.smoothing,
+                pressureEnabled: nextProf.pressureEnabled,
+                pressureSizeEnabled: nextProf.pressureSizeEnabled,
+                pressureMinSize: nextProf.pressureMinSize,
+                pressureOpacityEnabled: nextProf.pressureOpacityEnabled,
+                pressureMinOpacity: nextProf.pressureMinOpacity,
+                taperEnabled: nextProf.taperEnabled,
+                taperStrength: nextProf.taperStrength,
+              }
+            : {...prev, ...partial};
+          brushSettingsRef.current = next;
+          return next;
+        }
+
+        const next = {...prev, ...partial};
+        brushSettingsRef.current = next;
+
+        const profileKey = getBrushProfileKey(currentTool, next.penVariant);
+        if (
+          profileKey &&
+          (partial.size !== undefined ||
+            partial.opacity !== undefined ||
+            partial.smoothing !== undefined ||
+            partial.pressureEnabled !== undefined ||
+            partial.pressureSizeEnabled !== undefined ||
+            partial.pressureMinSize !== undefined ||
+            partial.pressureOpacityEnabled !== undefined ||
+            partial.pressureMinOpacity !== undefined ||
+            partial.taperEnabled !== undefined ||
+            partial.taperStrength !== undefined)
+        ) {
+          toolProfilesRef.current = {
+            ...toolProfilesRef.current,
+            [profileKey]: {
+              size: next.size,
+              opacity: next.opacity,
+              smoothing: next.smoothing,
+              pressureEnabled: next.pressureEnabled,
+              pressureSizeEnabled: next.pressureSizeEnabled,
+              pressureMinSize: next.pressureMinSize,
+              pressureOpacityEnabled: next.pressureOpacityEnabled,
+              pressureMinOpacity: next.pressureMinOpacity,
+              taperEnabled: next.taperEnabled,
+              taperStrength: next.taperStrength,
+            },
           };
+          saveToolProfilesToStorage(toolProfilesRef.current);
         }
         return next;
       });
@@ -1735,10 +2580,17 @@ export default function App() {
         const nextSize = clamp(prev.size + direction * step, 1, 120);
         const next = {...prev, size: nextSize};
         brushSettingsRef.current = next;
-        toolMemoryRef.current[targetTool] = {
-          size: nextSize,
-          opacity: toolMemoryRef.current[targetTool]?.opacity ?? next.opacity,
-        };
+        const profileKey = getBrushProfileKey(targetTool, next.penVariant);
+        if (profileKey) {
+          toolProfilesRef.current = {
+            ...toolProfilesRef.current,
+            [profileKey]: {
+              ...toolProfilesRef.current[profileKey],
+              size: nextSize,
+            },
+          };
+          saveToolProfilesToStorage(toolProfilesRef.current);
+        }
         showBrushSizeHud(nextSize, next.color, targetTool === 'eraser');
         return next;
       });
@@ -1988,6 +2840,24 @@ export default function App() {
         return;
       }
 
+      if (!isOverlayBlockingRef.current) {
+        if (matchesKeyBinding(e, map.copySelection)) {
+          e.preventDefault();
+          handleCopySelection();
+          return;
+        }
+        if (matchesKeyBinding(e, map.cutSelection)) {
+          e.preventDefault();
+          handleCutSelection();
+          return;
+        }
+        if (matchesKeyBinding(e, map.pasteSelection)) {
+          e.preventDefault();
+          handlePasteFromClipboard();
+          return;
+        }
+      }
+
       if (matchesKeyBinding(e, map.deselect)) {
         e.preventDefault();
         clearActiveSelection();
@@ -2082,6 +2952,9 @@ export default function App() {
     clearActiveSelection,
     commitActiveTransform,
     handleClearSelectionPixels,
+    handleCopySelection,
+    handleCutSelection,
+    handlePasteFromClipboard,
     handleRedo,
     handleResetRotation,
     handleResetView,
@@ -2290,8 +3163,9 @@ export default function App() {
 
     // Clicking outside the floating transform box commits the transform cleanly
     if (transformSessionRef.current) {
+      const wasImageMode = transformSessionRef.current.mode === 'image';
       commitActiveTransform();
-      if (tool !== 'select') {
+      if (tool !== 'select' || wasImageMode) {
         return;
       }
     }
@@ -2404,19 +3278,23 @@ export default function App() {
     state.strokeStartedAt = performance.now();
     setIsActivelyDrawing(true);
 
-    const pressure =
-      e.pointerType === 'pen'
-        ? e.pressure
-        : e.pointerType === 'touch' && e.pressure > 0 && e.pressure !== 0.5
-          ? e.pressure
-          : 0.65;
+    const hasRealPressure =
+      e.pointerType === 'pen' ||
+      (e.pointerType === 'touch' && e.pressure > 0 && e.pressure !== 0.5);
+    const pressure = hasRealPressure ? e.pressure : 0.72;
 
     engine.beginStroke(
       activeLayerIdRef.current,
       tool,
       brushSettingsRef.current,
       worldPos,
-      pressure
+      pressure,
+      {
+        globalPressure: globalPressureRef.current,
+        hasRealPressure,
+        zoom: cameraRef.current.zoom,
+        timestamp: performance.now(),
+      }
     );
     requestRender();
   };
@@ -2598,7 +3476,28 @@ export default function App() {
           : [nativeEvent];
       const list = events.length > 0 ? events : [nativeEvent];
 
-      for (const ev of list) {
+      let predictedWorldPoints: Point2D[] | undefined;
+      if (
+        globalPressureRef.current.lowLatencyPreview &&
+        typeof nativeEvent.getPredictedEvents === 'function'
+      ) {
+        const predicted = nativeEvent.getPredictedEvents();
+        if (predicted.length > 0) {
+          predictedWorldPoints = predicted.slice(0, 2).map((pev) =>
+            screenToWorld(
+              pev.clientX,
+              pev.clientY,
+              viewportRef.current.vw,
+              viewportRef.current.vh,
+              cameraRef.current
+            )
+          );
+        }
+      }
+
+      const nowMs = performance.now();
+      for (let i = 0; i < list.length; i++) {
+        const ev = list[i];
         const worldPos = screenToWorld(
           ev.clientX,
           ev.clientY,
@@ -2606,13 +3505,16 @@ export default function App() {
           viewportRef.current.vh,
           cameraRef.current
         );
-        const pressure =
-          ev.pointerType === 'pen'
-            ? ev.pressure
-            : ev.pointerType === 'touch' && ev.pressure > 0 && ev.pressure !== 0.5
-              ? ev.pressure
-              : 0.65;
-        engine.continueStroke(worldPos, pressure);
+        const hasRealPressure =
+          ev.pointerType === 'pen' ||
+          (ev.pointerType === 'touch' && ev.pressure > 0 && ev.pressure !== 0.5);
+        const pressure = hasRealPressure ? ev.pressure : 0.72;
+        const isLast = i === list.length - 1;
+        engine.continueStroke(worldPos, pressure, {
+          zoom: cameraRef.current.zoom,
+          timestamp: nowMs,
+          predictedWorldPoints: isLast ? predictedWorldPoints : undefined,
+        });
       }
       requestRender();
     }
@@ -2920,11 +3822,32 @@ export default function App() {
         ? 'cursor-none'
         : 'cursor-crosshair';
 
+  const activeLayerObj = useMemo(
+    () => activeBoard?.layers.find((l) => l.id === activeLayerId) ?? null,
+    [activeBoard, activeLayerId]
+  );
+  const isActiveLayerEditableForDrop = activeLayerObj
+    ? isLayerEditable(activeLayerObj)
+    : false;
+
   return (
     <div
       className="relative w-screen h-[100dvh] overflow-hidden select-none"
       style={{backgroundColor: activeBoard?.backgroundColor ?? '#FFFFFF'}}
+      onDragEnter={handleCanvasDragEnter}
+      onDragOver={handleCanvasDragOver}
+      onDragLeave={handleCanvasDragLeave}
+      onDrop={handleCanvasDrop}
     >
+      {/* Hidden Multi-Image Picker Input for Per-Layer Image Insertion */}
+      <input
+        ref={imageFileInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="hidden"
+        onChange={handleImageFileInputChange}
+      />
       {/* Infinite Canvas Viewport */}
       <canvas
         ref={canvasRef}
@@ -3007,6 +3930,9 @@ export default function App() {
           camera={camera}
           dockPosition={dockPosition}
           isDockCollapsed={isDockCollapsed}
+          hasClipboard={Boolean(clipboard)}
+          copyShortcutHint={formatKeyBinding(shortcuts.copySelection, isMac)}
+          cutShortcutHint={formatKeyBinding(shortcuts.cutSelection, isMac)}
           layers={activeBoard.layers}
           activeLayerId={activeLayerId}
           selectionLayerScope={selectionLayerScope}
@@ -3026,6 +3952,8 @@ export default function App() {
           onEnterTransform={() => {
             handleEnterTransform('move');
           }}
+          onCopySelection={handleCopySelection}
+          onCutSelection={handleCutSelection}
           onFillSelection={handleFillSelection}
           onDuplicateSelection={() => {
             handleEnterTransform('duplicate');
@@ -3040,6 +3968,77 @@ export default function App() {
           onCommitTransform={() => {
             commitActiveTransform();
           }}
+          onAbortImageQueue={handleAbortImageQueue}
+        />
+      )}
+
+      {/* Full-Canvas Drag & Drop Visual Feedback Overlay (stays below LayerPanel z-30 so layer rows remain directly droppable) */}
+      {isCanvasDragOver && !isOverlayBlocking && activeBoard && activeLayerObj && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-[28] pointer-events-none flex items-center justify-center p-6 bg-zinc-950/12 backdrop-blur-[1.5px]"
+        >
+          <div
+            className={`w-full max-w-md rounded-2xl border-2 border-dashed px-6 py-7 text-center shadow-2xl transition-colors ${
+              isActiveLayerEditableForDrop
+                ? 'border-blue-500 bg-white/95 text-zinc-900'
+                : 'border-amber-500 bg-white/95 text-zinc-900'
+            }`}
+          >
+            <div
+              className={`mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl ${
+                isActiveLayerEditableForDrop
+                  ? 'bg-blue-50 text-blue-600'
+                  : 'bg-amber-50 text-amber-600'
+              }`}
+            >
+              {isActiveLayerEditableForDrop ? (
+                <ImagePlus className="w-6 h-6" />
+              ) : !activeLayerObj.visible ? (
+                <EyeOff className="w-6 h-6" />
+              ) : (
+                <Lock className="w-6 h-6" />
+              )}
+            </div>
+            {isActiveLayerEditableForDrop ? (
+              <>
+                <p className="text-sm font-semibold text-zinc-900">
+                  {activeLayerObj.name} へ画像をドロップして挿入
+                </p>
+                <p className="mt-1.5 text-xs text-zinc-500 leading-relaxed">
+                  ドロップした位置に配置し、サイズ・回転を調整して確定できます
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="text-sm font-semibold text-amber-800">
+                  {activeLayerObj.name} は
+                  {!activeLayerObj.visible ? '非表示' : 'ロック中'}です
+                </p>
+                <p className="mt-1.5 text-xs text-zinc-600 leading-relaxed">
+                  {activePopover === 'layers'
+                    ? 'レイヤーパネルの他のレイヤー行へ直接ドロップして挿入できます'
+                    : '別のレイヤーを選択するか、表示・ロックを解除してからドロップしてください'}
+                </p>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Floating Clipboard Paste Bar (persists across deselect & board switches) */}
+      {clipboard && !transformSession && !isOverlayBlocking && activeBoard && (
+        <ClipboardPasteBar
+          clipboard={clipboard}
+          layers={activeBoard.layers}
+          activeLayerId={activeLayerId}
+          targetLayerId={pasteTargetLayerId}
+          dockPosition={dockPosition}
+          isInteracting={isActivelyDrawing}
+          pasteShortcutHint={formatKeyBinding(shortcuts.pasteSelection, isMac)}
+          onChangeTargetLayer={handleChangePasteTargetLayer}
+          onPaste={(layerId) => handlePasteFromClipboard(layerId)}
+          onClearClipboard={handleClearClipboard}
         />
       )}
 
@@ -3057,6 +4056,7 @@ export default function App() {
           activeTool={activeTool}
           lastCreativeTool={lastCreativeTool}
           brushSettings={brushSettings}
+          globalPressure={globalPressure}
           selectionLayerScope={selectionLayerScope}
           selectionCustomLayerIds={selectionCustomLayerIds}
           resolvedSelectionTargetLayerIds={resolvedSelectionTargetLayerIds}
@@ -3082,6 +4082,8 @@ export default function App() {
           onChangeLayerOpacity={handleChangeLayerOpacity}
           onRenameLayer={handleRenameLayer}
           onClearLayer={handleClearLayer}
+          onRequestInsertImage={handleRequestInsertImage}
+          onDropImagesOnLayer={handleDropImagesOnLayer}
           onChangeBackgroundColor={handleChangeBackgroundColor}
           onUpdateBoardGrid={handleUpdateBoardGrid}
           onUndo={handleUndo}
@@ -3100,6 +4102,7 @@ export default function App() {
             setShowExportModal(true);
           }}
           onOpenShortcutModal={() => setShowShortcutModal(true)}
+          onOpenPressureCurveModal={() => setShowPressureCurveModal(true)}
         />
       )}
 
@@ -3184,7 +4187,13 @@ export default function App() {
           role="status"
           aria-live="polite"
           className={`fixed ${
-            dockPosition === 'top' && !isDockCollapsed ? 'top-[74px]' : 'top-4'
+            (dockPosition === 'top' && !isDockCollapsed) ||
+            (dockPosition === 'bottom' &&
+              Boolean(clipboard) &&
+              !transformSession &&
+              !isOverlayBlocking)
+              ? 'top-[74px]'
+              : 'top-4'
           } left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 rounded-xl bg-zinc-900/92 text-white px-3.5 py-2 text-xs font-medium shadow-lg pointer-events-none`}
         >
           <span
@@ -3208,7 +4217,13 @@ export default function App() {
         <div
           role="status"
           className={`fixed ${
-            dockPosition === 'top' && !isDockCollapsed ? 'top-[74px]' : 'top-4'
+            (dockPosition === 'top' && !isDockCollapsed) ||
+            (dockPosition === 'bottom' &&
+              Boolean(clipboard) &&
+              !transformSession &&
+              !isOverlayBlocking)
+              ? 'top-[74px]'
+              : 'top-4'
           } left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-24px)] flex items-center gap-2 rounded-xl bg-zinc-900/95 text-white px-3.5 py-2 text-xs font-medium shadow-lg pointer-events-none`}
         >
           {toastState.swatch && (
@@ -3231,6 +4246,15 @@ export default function App() {
         onUpdateShortcut={handleUpdateShortcut}
         onResetDefaults={handleResetShortcuts}
         onClose={() => setShowShortcutModal(false)}
+      />
+
+      {/* Global Pressure Curve & Low-Latency Preview Editor Modal */}
+      <PressureCurveModal
+        isOpen={showPressureCurveModal}
+        globalPressure={globalPressure}
+        activeBrush={brushSettings}
+        onChangeGlobalPressure={handleChangeGlobalPressure}
+        onClose={() => setShowPressureCurveModal(false)}
       />
 
       {/* Offline Status Indicator */}
