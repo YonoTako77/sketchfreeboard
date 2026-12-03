@@ -14,6 +14,7 @@ import {
   CameraState,
   CreativeToolType,
   CropRectScreen,
+  DEFAULT_HISTORY_LIMIT,
   DockPopover,
   DockPosition,
   ExportScope,
@@ -32,6 +33,7 @@ import {
   createNextLayer,
   getBrushProfileKey,
   isLayerEditable,
+  normalizeHistoryLimit,
   reindexLayers,
   resolveBoardGridSettings,
   resolveSelectionTargetLayerIds,
@@ -122,6 +124,42 @@ const DOCK_POS_STORAGE_KEY = 'shiroboard-dock-pos-v1';
 const STYLUS_ONLY_STORAGE_KEY = 'shiroboard-stylus-only-v1';
 const GLOBAL_PRESSURE_STORAGE_KEY = 'shiroboard-global-pressure-v1';
 const TOOL_PROFILES_STORAGE_KEY = 'shiroboard-tool-profiles-v1';
+const HISTORY_LIMIT_STORAGE_KEY = 'shiroboard-history-limit-v1';
+
+function loadInitialHistoryLimit(): number {
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(HISTORY_LIMIT_STORAGE_KEY);
+      if (raw !== null) {
+        return normalizeHistoryLimit(Number(raw));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return DEFAULT_HISTORY_LIMIT;
+}
+
+function saveHistoryLimitToStorage(limit: number): void {
+  try {
+    window.localStorage.setItem(HISTORY_LIMIT_STORAGE_KEY, String(limit));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isModifierKeyCode(code: string): boolean {
+  return (
+    code === 'MetaLeft' ||
+    code === 'MetaRight' ||
+    code === 'ControlLeft' ||
+    code === 'ControlRight' ||
+    code === 'ShiftLeft' ||
+    code === 'ShiftRight' ||
+    code === 'AltLeft' ||
+    code === 'AltRight'
+  );
+}
 
 function loadInitialGlobalPressure(): GlobalPressureSettings {
   if (typeof window !== 'undefined') {
@@ -312,9 +350,16 @@ export default function App() {
     };
   });
 
-  // History flags
+  // History flags & configurable limit
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
+  const [undoCount, setUndoCount] = useState(0);
+  const [redoCount, setRedoCount] = useState(0);
+  const [historyLimit, setHistoryLimit] = useState<number>(
+    loadInitialHistoryLimit
+  );
+  const historyLimitRef = useRef(historyLimit);
+  historyLimitRef.current = historyLimit;
 
   // Unified single-edge dock & modal states
   const [isTouchDevice, setIsTouchDevice] = useState<boolean>(detectTouchDevice);
@@ -671,11 +716,14 @@ export default function App() {
   // Initialize Engine once
   if (!engineRef.current) {
     engineRef.current = new InfiniteCanvasEngine({
+      historyLimit: historyLimitRef.current,
       onHistoryChange: () => {
         const eng = engineRef.current;
         if (!eng) return;
         setCanUndo(eng.canUndo());
         setCanRedo(eng.canRedo());
+        setUndoCount(eng.getUndoCount());
+        setRedoCount(eng.getRedoCount());
       },
       onDirtyChange: () => {
         const current = activeBoardRef.current;
@@ -1182,6 +1230,7 @@ export default function App() {
         stylusOnlyMode: stylusOnlyModeRef.current,
         globalPressure: globalPressureRef.current,
         toolBrushProfiles: toolProfilesRef.current,
+        historyLimit: historyLimitRef.current,
       };
       const blob = packBackupArchive({
         scope: 'full',
@@ -1280,6 +1329,16 @@ export default function App() {
           setGlobalPressure(preview.settings.globalPressure);
           globalPressureRef.current = preview.settings.globalPressure;
           saveGlobalPressureToStorage(preview.settings.globalPressure);
+        }
+
+        if (preview.settings.historyLimit !== undefined) {
+          const importedLimit = normalizeHistoryLimit(
+            preview.settings.historyLimit
+          );
+          historyLimitRef.current = importedLimit;
+          setHistoryLimit(importedLimit);
+          saveHistoryLimitToStorage(importedLimit);
+          engineRef.current?.setHistoryLimit(importedLimit);
         }
 
         if (preview.settings.toolBrushProfiles) {
@@ -2861,25 +2920,153 @@ export default function App() {
     updateCamera(createDefaultCamera());
   }, [updateCamera]);
 
-  // Undo / Redo actions
+  // Undo / Redo actions + Progressive Auto-Repeat (Keyboard & Dock Buttons)
+  const historyRepeatRef = useRef<{
+    timerId: number | null;
+    direction: 'undo' | 'redo' | null;
+    source: 'keyboard' | 'button' | null;
+    keyCode: string | null;
+    stepsExecuted: number;
+    didStepDuringRepeat: boolean;
+  }>({
+    timerId: null,
+    direction: null,
+    source: null,
+    keyCode: null,
+    stepsExecuted: 0,
+    didStepDuringRepeat: false,
+  });
+
+  const stopHistoryRepeat = useCallback(() => {
+    const state = historyRepeatRef.current;
+    if (state.timerId !== null) {
+      window.clearTimeout(state.timerId);
+      state.timerId = null;
+    }
+    const shouldPersist = state.didStepDuringRepeat;
+    state.direction = null;
+    state.source = null;
+    state.keyCode = null;
+    state.stepsExecuted = 0;
+    state.didStepDuringRepeat = false;
+    if (shouldPersist) {
+      engineRef.current?.schedulePersistNow();
+    }
+  }, []);
+
+  const runHistoryStep = useCallback(
+    (direction: 'undo' | 'redo', deferPersist: boolean): boolean => {
+      finalizeCanvasInteractionsRef.current?.(true);
+      if (direction === 'undo') {
+        if (transformSessionRef.current) {
+          cancelActiveTransform();
+          // Return false so cancelling a transform never cascades into continuous undo
+          return false;
+        }
+        const ok = engineRef.current?.undo({deferPersist}) ?? false;
+        if (ok) {
+          requestRender();
+        }
+        return ok;
+      }
+      if (transformSessionRef.current) return false;
+      const ok = engineRef.current?.redo({deferPersist}) ?? false;
+      if (ok) {
+        requestRender();
+      }
+      return ok;
+    },
+    [cancelActiveTransform, requestRender]
+  );
+
+  const startHistoryRepeat = useCallback(
+    (
+      direction: 'undo' | 'redo',
+      source: 'keyboard' | 'button',
+      keyCode: string | null = null
+    ) => {
+      stopHistoryRepeat();
+      const steppedFirst = runHistoryStep(direction, false);
+      if (!steppedFirst) return;
+
+      const hasMoreInitial =
+        direction === 'undo'
+          ? (engineRef.current?.canUndo() ?? false)
+          : (engineRef.current?.canRedo() ?? false);
+      if (!hasMoreInitial) return;
+
+      const state = historyRepeatRef.current;
+      state.direction = direction;
+      state.source = source;
+      state.keyCode = keyCode;
+      state.stepsExecuted = 0;
+      state.didStepDuringRepeat = false;
+
+      const getNextIntervalMs = (steps: number): number => {
+        if (steps <= 4) return 115;
+        if (steps <= 12) return 75;
+        return 45;
+      };
+
+      const scheduleTick = (delayMs: number) => {
+        historyRepeatRef.current.timerId = window.setTimeout(() => {
+          const cur = historyRepeatRef.current;
+          if (!cur.direction) return;
+          const stepped = runHistoryStep(cur.direction, true);
+          if (!stepped) {
+            stopHistoryRepeat();
+            return;
+          }
+          cur.stepsExecuted += 1;
+          cur.didStepDuringRepeat = true;
+          const hasMore =
+            cur.direction === 'undo'
+              ? (engineRef.current?.canUndo() ?? false)
+              : (engineRef.current?.canRedo() ?? false);
+          if (!hasMore) {
+            stopHistoryRepeat();
+            return;
+          }
+          scheduleTick(getNextIntervalMs(cur.stepsExecuted));
+        }, delayMs);
+      };
+
+      // Initial hold delay separates crisp single-tap from intentional continuous hold
+      scheduleTick(360);
+    },
+    [runHistoryStep, stopHistoryRepeat]
+  );
+
+  useEffect(() => {
+    const onVisibilityStop = () => {
+      if (document.visibilityState === 'hidden') {
+        stopHistoryRepeat();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityStop);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityStop);
+      stopHistoryRepeat();
+    };
+  }, [stopHistoryRepeat]);
+
   const handleUndo = useCallback(() => {
-    finalizeCanvasInteractionsRef.current?.(true);
-    if (transformSessionRef.current) {
-      cancelActiveTransform();
-      return;
-    }
-    if (engineRef.current?.undo()) {
-      requestRender();
-    }
-  }, [cancelActiveTransform, requestRender]);
+    stopHistoryRepeat();
+    runHistoryStep('undo', false);
+  }, [runHistoryStep, stopHistoryRepeat]);
 
   const handleRedo = useCallback(() => {
-    finalizeCanvasInteractionsRef.current?.(true);
-    if (transformSessionRef.current) return;
-    if (engineRef.current?.redo()) {
-      requestRender();
-    }
-  }, [requestRender]);
+    stopHistoryRepeat();
+    runHistoryStep('redo', false);
+  }, [runHistoryStep, stopHistoryRepeat]);
+
+  const handleChangeHistoryLimit = useCallback((limit: number) => {
+    const normalized = normalizeHistoryLimit(limit);
+    historyLimitRef.current = normalized;
+    setHistoryLimit(normalized);
+    saveHistoryLimitToStorage(normalized);
+    engineRef.current?.setHistoryLimit(normalized);
+  }, []);
 
   // Customizable Keyboard Shortcuts & Clickless Instant Eyedropper
   useEffect(() => {
@@ -2924,22 +3111,42 @@ export default function App() {
         return;
       }
 
-      // 2) History (allow key repeat for fast undo/redo)
-      if (matchesKeyBinding(e, map.redo)) {
+      // 2) History (app-managed progressive auto-repeat works consistently across macOS/iPadOS/Windows)
+      const isRedoShortcut =
+        matchesKeyBinding(e, map.redo) ||
+        ((e.metaKey || e.ctrlKey) && e.code === 'KeyY' && !e.shiftKey);
+      if (isRedoShortcut) {
         e.preventDefault();
-        handleRedo();
+        const rep = historyRepeatRef.current;
+        if (
+          rep.source === 'keyboard' &&
+          rep.direction === 'redo' &&
+          (e.repeat || rep.keyCode === e.code)
+        ) {
+          return;
+        }
+        startHistoryRepeat('redo', 'keyboard', e.code);
         return;
       }
       if (matchesKeyBinding(e, map.undo)) {
         e.preventDefault();
-        handleUndo();
+        const rep = historyRepeatRef.current;
+        if (
+          rep.source === 'keyboard' &&
+          rep.direction === 'undo' &&
+          (e.repeat || rep.keyCode === e.code)
+        ) {
+          return;
+        }
+        startHistoryRepeat('undo', 'keyboard', e.code);
         return;
       }
-      // Classic Ctrl+Y redo fallback when not reassigned
-      if ((e.metaKey || e.ctrlKey) && e.code === 'KeyY' && !e.shiftKey) {
-        e.preventDefault();
-        handleRedo();
-        return;
+
+      if (
+        historyRepeatRef.current.source === 'keyboard' &&
+        !isModifierKeyCode(e.code)
+      ) {
+        stopHistoryRepeat();
       }
 
       // 3) Brush sizing (allow smooth repeat while holding key)
@@ -3122,10 +3329,18 @@ export default function App() {
       if (e.code === 'Space') {
         setSpacePressed(false);
       }
+      const rep = historyRepeatRef.current;
+      if (
+        rep.source === 'keyboard' &&
+        (e.code === rep.keyCode || isModifierKeyCode(e.code))
+      ) {
+        stopHistoryRepeat();
+      }
     };
 
     const onBlur = () => {
       setSpacePressed(false);
+      stopHistoryRepeat();
       finalizeCanvasInteractionsRef.current?.(true);
       lastCursorRef.current.insideCanvas = false;
       setCanvasHoverPointer(false);
@@ -3148,17 +3363,17 @@ export default function App() {
     handleCopySelection,
     handleCutSelection,
     handlePasteFromClipboard,
-    handleRedo,
     handleResetRotation,
     handleResetView,
     handleRotateStep,
     handleSelectLayer,
     handleSelectTool,
     handleStepBrushSize,
-    handleUndo,
     handleZoomStep,
     performInstantEyedropperAtCursor,
     setCanvasHoverPointer,
+    startHistoryRepeat,
+    stopHistoryRepeat,
     syncBrushCursorElement,
   ]);
 
@@ -4449,6 +4664,9 @@ export default function App() {
           camera={camera}
           canUndo={canUndo}
           canRedo={canRedo}
+          undoCount={undoCount}
+          redoCount={redoCount}
+          historyLimit={historyLimit}
           shortcutHints={dockShortcutHints}
           onChangeDockPosition={handleChangeDockPosition}
           onToggleCollapse={() => {
@@ -4478,6 +4696,9 @@ export default function App() {
           onUpdateBoardGrid={handleUpdateBoardGrid}
           onUndo={handleUndo}
           onRedo={handleRedo}
+          onStartHistoryRepeat={(dir) => startHistoryRepeat(dir, 'button')}
+          onStopHistoryRepeat={stopHistoryRepeat}
+          onChangeHistoryLimit={handleChangeHistoryLimit}
           onZoomStep={handleZoomStep}
           onRotateStep={handleRotateStep}
           onResetRotation={handleResetRotation}

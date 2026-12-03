@@ -152,6 +152,23 @@ export const FIXED_LAYER_IDS: readonly LayerId[] = [
   'layer-4',
 ] as const;
 
+export const MIN_HISTORY_LIMIT = 30;
+export const MAX_HISTORY_LIMIT = 300;
+export const DEFAULT_HISTORY_LIMIT = 100;
+export const HISTORY_LIMIT_PRESETS: readonly number[] = [
+  30, 50, 100, 200, 300,
+] as const;
+
+export function normalizeHistoryLimit(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_HISTORY_LIMIT;
+  }
+  return Math.max(
+    MIN_HISTORY_LIMIT,
+    Math.min(MAX_HISTORY_LIMIT, Math.round(value))
+  );
+}
+
 export function isSafeLayerId(value: unknown): value is LayerId {
   return (
     typeof value === 'string' &&

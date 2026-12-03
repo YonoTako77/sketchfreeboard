@@ -3,6 +3,7 @@ import {
   BrushSettings,
   CameraState,
   CropRectScreen,
+  DEFAULT_HISTORY_LIMIT,
   ExportFormat,
   EyedropperSource,
   GlobalPressureSettings,
@@ -10,6 +11,7 @@ import {
   LayerId,
   TileRecord,
   ToolType,
+  normalizeHistoryLimit,
 } from '../types/board';
 import {
   loadBoardTiles,
@@ -153,8 +155,6 @@ function bristleHash(seed: number): number {
   return s - Math.floor(s);
 }
 
-const MAX_HISTORY = 30;
-
 function tileLocalKey(tx: number, ty: number): string {
   return `${tx},${ty}`;
 }
@@ -284,6 +284,7 @@ export class InfiniteCanvasEngine {
   private dirtyTileKeys = new Set<string>(); // `${layerId}|${tx}|${ty}`
   private undoStack: HistoryEntry[] = [];
   private redoStack: HistoryEntry[] = [];
+  private historyLimit = DEFAULT_HISTORY_LIMIT;
   private activeStroke: ActiveStrokeState | null = null;
   private selectionMask: SelectionRegion | null = null;
   private floatingTransform: FloatingTransformBuffer | null = null;
@@ -297,9 +298,13 @@ export class InfiniteCanvasEngine {
   constructor(callbacks?: {
     onHistoryChange?: () => void;
     onDirtyChange?: () => void;
+    historyLimit?: number;
   }) {
     this.onHistoryChange = callbacks?.onHistoryChange;
     this.onDirtyChange = callbacks?.onDirtyChange;
+    if (callbacks?.historyLimit !== undefined) {
+      this.historyLimit = normalizeHistoryLimit(callbacks.historyLimit);
+    }
     this.pencilStampTemplate = createPencilGrainCanvas();
     this.resetLayerMaps();
   }
@@ -327,6 +332,41 @@ export class InfiniteCanvasEngine {
 
   public canRedo(): boolean {
     return this.redoStack.length > 0;
+  }
+
+  public getUndoCount(): number {
+    return this.undoStack.length;
+  }
+
+  public getRedoCount(): number {
+    return this.redoStack.length;
+  }
+
+  public getHistoryLimit(): number {
+    return this.historyLimit;
+  }
+
+  public setHistoryLimit(limit: number): void {
+    const next = normalizeHistoryLimit(limit);
+    this.historyLimit = next;
+    let trimmed = false;
+    if (this.undoStack.length > next) {
+      this.undoStack.splice(0, this.undoStack.length - next);
+      trimmed = true;
+    }
+    if (this.redoStack.length > next) {
+      this.redoStack.splice(0, this.redoStack.length - next);
+      trimmed = true;
+    }
+    if (trimmed) {
+      this.onHistoryChange?.();
+    }
+  }
+
+  public schedulePersistNow(): void {
+    if (this.dirtyTileKeys.size > 0) {
+      this.schedulePersist();
+    }
   }
 
   public getTileCount(): number {
@@ -426,8 +466,8 @@ export class InfiniteCanvasEngine {
     }
 
     this.undoStack.push(entry);
-    if (this.undoStack.length > MAX_HISTORY) {
-      this.undoStack.shift();
+    if (this.undoStack.length > this.historyLimit) {
+      this.undoStack.splice(0, this.undoStack.length - this.historyLimit);
     }
     this.redoStack = [];
     this.onHistoryChange?.();
@@ -452,7 +492,7 @@ export class InfiniteCanvasEngine {
     return this.activeStroke !== null;
   }
 
-  public undo(): boolean {
+  public undo(options?: {deferPersist?: boolean}): boolean {
     if (this.activeStroke) {
       this.endStroke();
     }
@@ -473,12 +513,17 @@ export class InfiniteCanvasEngine {
     }
 
     this.redoStack.push(entry);
+    if (this.redoStack.length > this.historyLimit) {
+      this.redoStack.splice(0, this.redoStack.length - this.historyLimit);
+    }
     this.onHistoryChange?.();
-    this.schedulePersist();
+    if (!options?.deferPersist) {
+      this.schedulePersist();
+    }
     return true;
   }
 
-  public redo(): boolean {
+  public redo(options?: {deferPersist?: boolean}): boolean {
     if (this.activeStroke) {
       this.endStroke();
     }
@@ -499,8 +544,13 @@ export class InfiniteCanvasEngine {
     }
 
     this.undoStack.push(entry);
+    if (this.undoStack.length > this.historyLimit) {
+      this.undoStack.splice(0, this.undoStack.length - this.historyLimit);
+    }
     this.onHistoryChange?.();
-    this.schedulePersist();
+    if (!options?.deferPersist) {
+      this.schedulePersist();
+    }
     return true;
   }
 

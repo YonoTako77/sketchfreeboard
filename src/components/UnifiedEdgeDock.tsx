@@ -1,4 +1,4 @@
-import React from 'react';
+import React, {useRef} from 'react';
 import {
   Brush,
   Check,
@@ -50,7 +50,10 @@ import {
   EyedropperSource,
   FillMode,
   GlobalPressureSettings,
+  HISTORY_LIMIT_PRESETS,
   LayerId,
+  MAX_HISTORY_LIMIT,
+  MIN_HISTORY_LIMIT,
   PRESET_SWATCHES,
   PenVariant,
   SelectionLayerScope,
@@ -83,6 +86,9 @@ interface UnifiedEdgeDockProps {
   camera: CameraState;
   canUndo: boolean;
   canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+  historyLimit: number;
   shortcutHints: {
     tools: Partial<Record<ToolType, string>>;
     undo: string;
@@ -116,6 +122,9 @@ interface UnifiedEdgeDockProps {
   onUpdateBoardGrid: (partial: Partial<BoardGridSettings>) => void;
   onUndo: () => void;
   onRedo: () => void;
+  onStartHistoryRepeat: (direction: 'undo' | 'redo') => void;
+  onStopHistoryRepeat: () => void;
+  onChangeHistoryLimit: (limit: number) => void;
   onZoomStep: (factor: number) => void;
   onRotateStep: (deltaDeg: number) => void;
   onResetRotation: () => void;
@@ -274,6 +283,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   camera,
   canUndo,
   canRedo,
+  undoCount,
+  redoCount,
+  historyLimit,
   shortcutHints,
   onChangeDockPosition,
   onToggleCollapse,
@@ -300,6 +312,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onUpdateBoardGrid,
   onUndo,
   onRedo,
+  onStartHistoryRepeat,
+  onStopHistoryRepeat,
+  onChangeHistoryLimit,
   onZoomStep,
   onRotateStep,
   onResetRotation,
@@ -310,6 +325,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onOpenShortcutModal,
   onOpenPressureCurveModal,
 }) => {
+  const pointerTriggeredHistoryRef = useRef<'undo' | 'redo' | null>(null);
   const isVertical = dockPosition === 'left' || dockPosition === 'right';
   const zoomPercent = Math.round(camera.zoom * 100);
   const rawDeg = Math.round(radToDeg(camera.rotation));
@@ -1493,6 +1509,67 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 </div>
               </div>
 
+              {/* Undo / Redo History Limit Settings */}
+              <div className="pt-2.5 border-t border-zinc-100 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-zinc-500 whitespace-nowrap">
+                    履歴上限（Undo / Redo）
+                  </span>
+                  <span className="text-[11px] font-mono tabular-nums text-zinc-700 whitespace-nowrap">
+                    戻す {undoCount}/{historyLimit} · 進む {redoCount}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-zinc-100">
+                  {HISTORY_LIMIT_PRESETS.map((preset) => {
+                    const active = historyLimit === preset;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => onChangeHistoryLimit(preset)}
+                        className={`min-h-[34px] flex items-center justify-center rounded-lg text-[11px] font-mono tabular-nums font-medium transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-zinc-900 text-white shadow-xs'
+                            : 'text-zinc-600 hover:text-zinc-900 hover:bg-white/80'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div>
+                  <input
+                    type="range"
+                    min={MIN_HISTORY_LIMIT}
+                    max={MAX_HISTORY_LIMIT}
+                    step={10}
+                    value={historyLimit}
+                    onChange={(e) =>
+                      onChangeHistoryLimit(Number(e.target.value))
+                    }
+                    className="studio-slider w-full"
+                    aria-label="Undo/Redo履歴の保持上限"
+                  />
+                  <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-zinc-400 mt-1">
+                    <span>{MIN_HISTORY_LIMIT}回</span>
+                    <span className="text-zinc-600 font-medium">
+                      上限 {historyLimit}回
+                    </span>
+                    <span>{MAX_HISTORY_LIMIT}回</span>
+                  </div>
+                </div>
+
+                {historyLimit >= 200 && (
+                  <p className="text-[11px] text-zinc-500 leading-snug">
+                    上限を大きくするとメモリ使用量が増える場合があります。
+                  </p>
+                )}
+              </div>
+
               {/* Shortcuts & PWA */}
               <div className="space-y-1.5 pt-2 border-t border-zinc-100">
                 <button
@@ -1985,12 +2062,35 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
           <div className={dividerClass} />
 
-          {/* 7 & 8. Undo / Redo */}
+          {/* 7 & 8. Undo / Redo (Tap for 1 step, Press & Hold for progressive auto-repeat) */}
           <button
             type="button"
-            onClick={onUndo}
+            onPointerDown={(e) => {
+              if (!canUndo) return;
+              if (e.pointerType === 'mouse' && e.button !== 0) return;
+              e.preventDefault();
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore if capture is unsupported
+              }
+              pointerTriggeredHistoryRef.current = 'undo';
+              onStartHistoryRepeat('undo');
+            }}
+            onPointerUp={() => onStopHistoryRepeat()}
+            onPointerCancel={() => onStopHistoryRepeat()}
+            onLostPointerCapture={() => onStopHistoryRepeat()}
+            onPointerLeave={() => onStopHistoryRepeat()}
+            onContextMenu={(e) => e.preventDefault()}
+            onClick={() => {
+              if (pointerTriggeredHistoryRef.current === 'undo') {
+                pointerTriggeredHistoryRef.current = null;
+                return;
+              }
+              onUndo();
+            }}
             disabled={!canUndo}
-            title={`元に戻す (${shortcutHints.undo})`}
+            title={`元に戻す (${shortcutHints.undo} · 長押しで連続)`}
             aria-label="元に戻す"
             className={`${
               isVertical
@@ -1998,16 +2098,39 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 : isTouchDevice
                   ? 'w-[30px] h-[40px] sm:w-[38px] sm:h-[40px]'
                   : 'w-[33px] h-[38px] sm:w-[38px] sm:h-[40px]'
-            } flex items-center justify-center rounded-xl text-zinc-700 hover:bg-zinc-100 disabled:opacity-30 transition-colors shrink-0`}
+            } flex items-center justify-center rounded-xl text-zinc-700 hover:bg-zinc-100 active:bg-zinc-200/80 disabled:opacity-30 transition-colors shrink-0 select-none touch-none`}
           >
             <Undo2 className="w-4 h-4" />
           </button>
 
           <button
             type="button"
-            onClick={onRedo}
+            onPointerDown={(e) => {
+              if (!canRedo) return;
+              if (e.pointerType === 'mouse' && e.button !== 0) return;
+              e.preventDefault();
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore if capture is unsupported
+              }
+              pointerTriggeredHistoryRef.current = 'redo';
+              onStartHistoryRepeat('redo');
+            }}
+            onPointerUp={() => onStopHistoryRepeat()}
+            onPointerCancel={() => onStopHistoryRepeat()}
+            onLostPointerCapture={() => onStopHistoryRepeat()}
+            onPointerLeave={() => onStopHistoryRepeat()}
+            onContextMenu={(e) => e.preventDefault()}
+            onClick={() => {
+              if (pointerTriggeredHistoryRef.current === 'redo') {
+                pointerTriggeredHistoryRef.current = null;
+                return;
+              }
+              onRedo();
+            }}
             disabled={!canRedo}
-            title={`やり直す (${shortcutHints.redo})`}
+            title={`やり直す (${shortcutHints.redo} · 長押しで連続)`}
             aria-label="やり直す"
             className={`${
               isVertical
@@ -2015,7 +2138,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 : isTouchDevice
                   ? 'w-[30px] h-[40px] sm:w-[38px] sm:h-[40px]'
                   : 'w-[33px] h-[38px] sm:w-[38px] sm:h-[40px]'
-            } flex items-center justify-center rounded-xl text-zinc-700 hover:bg-zinc-100 disabled:opacity-30 transition-colors shrink-0`}
+            } flex items-center justify-center rounded-xl text-zinc-700 hover:bg-zinc-100 active:bg-zinc-200/80 disabled:opacity-30 transition-colors shrink-0 select-none touch-none`}
           >
             <Redo2 className="w-4 h-4" />
           </button>

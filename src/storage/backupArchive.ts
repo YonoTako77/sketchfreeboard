@@ -13,6 +13,7 @@ import {
   createDefaultCamera,
   createDefaultGridSettings,
   isSafeLayerId,
+  normalizeHistoryLimit,
   normalizeLayersList,
   resolveToolBrushProfileMap,
 } from '../types/board';
@@ -40,6 +41,7 @@ export interface BackupAppSettings {
   stylusOnlyMode: boolean;
   globalPressure?: GlobalPressureSettings;
   toolBrushProfiles?: ToolBrushProfileMap;
+  historyLimit?: number;
 }
 
 interface ManifestTileEntry {
@@ -194,6 +196,9 @@ function sanitizeSettings(raw: unknown): BackupAppSettings | undefined {
     settings.toolBrushProfiles = resolveToolBrushProfileMap(
       obj.toolBrushProfiles as Partial<ToolBrushProfileMap>
     );
+  }
+  if (typeof obj.historyLimit === 'number' && Number.isFinite(obj.historyLimit)) {
+    settings.historyLimit = normalizeHistoryLimit(obj.historyLimit);
   }
   return settings;
 }
