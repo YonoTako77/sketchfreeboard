@@ -137,6 +137,10 @@ function sanitizeLayers(
         typeof candidate.visible === 'boolean'
           ? candidate.visible
           : defLayer.visible,
+      locked:
+        typeof candidate.locked === 'boolean'
+          ? candidate.locked
+          : Boolean(defLayer.locked),
       opacity: clampFinite(candidate.opacity, 0, 1, defLayer.opacity),
     };
   }) as [LayerConfig, LayerConfig, LayerConfig, LayerConfig];

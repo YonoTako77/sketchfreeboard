@@ -88,10 +88,16 @@ interface ActiveStrokeState {
   activeHistory: HistoryEntry;
 }
 
-interface FloatingTransformBuffer {
+interface FloatingTransformLayerEntry {
   layerId: LayerId;
-  mode: 'move' | 'duplicate';
   sourceCanvas: HTMLCanvasElement;
+  hasPixels: boolean;
+}
+
+interface FloatingTransformBuffer {
+  layerIds: LayerId[];
+  entries: Map<LayerId, FloatingTransformLayerEntry>;
+  mode: 'move' | 'duplicate';
   sourceBounds: WorldBounds;
   originCenter: Point2D;
   baseRegion: SelectionRegion;
@@ -144,6 +150,20 @@ function isCanvasEmpty(canvas: HTMLCanvasElement): boolean {
     if (data[i] !== 0) return false;
   }
   return true;
+}
+
+function canvasHasVisiblePixels(canvas: HTMLCanvasElement): boolean {
+  if (canvas.width <= 0 || canvas.height <= 0) return false;
+  const ctx = canvas.getContext('2d', {willReadFrequently: true});
+  if (!ctx) return false;
+  const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  for (let i = 3; i < data.length; i += 16) {
+    if (data[i] !== 0) return true;
+  }
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] !== 0) return true;
+  }
+  return false;
 }
 
 function canvasToBlob(
@@ -1455,56 +1475,94 @@ export class InfiniteCanvasEngine {
   }
 
   /**
-   * Clear (erase to transparent) pixels inside an active selection polygon (single Undo step).
+   * Clear (erase to transparent) pixels inside an active selection polygon
+   * across one or more target layers in a single atomic Undo step.
    */
-  public clearSelection(layerId: LayerId, region: SelectionRegion): void {
-    if (region.worldPoints.length < 3) return;
-    const pad = 2;
-    const entry: HistoryEntry = {tiles: new Map()};
-
-    this.drawAcrossTiles(
-      layerId,
-      {
-        minX: region.bounds.minX - pad,
-        minY: region.bounds.minY - pad,
-        maxX: region.bounds.maxX + pad,
-        maxY: region.bounds.maxY + pad,
-      },
-      entry,
-      null,
-      (ctx) => {
-        ctx.globalCompositeOperation = 'destination-out';
-        ctx.fillStyle = '#000000';
-        ctx.beginPath();
-        ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
-        for (let i = 1; i < region.worldPoints.length; i++) {
-          ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
-        }
-        ctx.closePath();
-        ctx.fill();
-      },
-      true
+  public clearSelection(
+    targetLayers: LayerId | readonly LayerId[],
+    region: SelectionRegion
+  ): number {
+    if (region.worldPoints.length < 3) return 0;
+    const layerIds = Array.from(
+      new Set(Array.isArray(targetLayers) ? targetLayers : [targetLayers])
     );
+    if (layerIds.length === 0) return 0;
+
+    const pad = 2;
+    const clearBounds: WorldBounds = {
+      minX: region.bounds.minX - pad,
+      minY: region.bounds.minY - pad,
+      maxX: region.bounds.maxX + pad,
+      maxY: region.bounds.maxY + pad,
+    };
+    const tileRange = getTileRangeForBounds(clearBounds);
+    const entry: HistoryEntry = {tiles: new Map()};
+    let touchedLayers = 0;
+
+    for (const layerId of layerIds) {
+      const layerMap = this.layerTiles.get(layerId);
+      if (!layerMap || layerMap.size === 0) continue;
+
+      let hasIntersectingTile = false;
+      for (let ty = tileRange.minTy; ty <= tileRange.maxTy && !hasIntersectingTile; ty++) {
+        for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+          if (layerMap.has(tileLocalKey(tx, ty))) {
+            hasIntersectingTile = true;
+            break;
+          }
+        }
+      }
+      if (!hasIntersectingTile) continue;
+
+      touchedLayers++;
+      this.drawAcrossTiles(
+        layerId,
+        clearBounds,
+        entry,
+        null,
+        (ctx) => {
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.fillStyle = '#000000';
+          ctx.beginPath();
+          ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
+          for (let i = 1; i < region.worldPoints.length; i++) {
+            ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
+          }
+          ctx.closePath();
+          ctx.fill();
+        },
+        true
+      );
+    }
 
     this.finalizeHistoryEntry(entry);
+    return touchedLayers;
   }
 
   /**
-   * Lift pixels inside selection into an offscreen non-destructive transform buffer.
-   * In 'move' mode, original pixels inside the selection are cut; in 'duplicate' mode,
-   * original pixels remain intact on the layer.
+   * Lift pixels inside selection across one or more target layers into
+   * independent per-layer offscreen non-destructive transform buffers.
+   * In 'move' mode, original pixels inside the selection are cut on each affected layer;
+   * in 'duplicate' mode, original pixels remain intact. All layers share 1 atomic Undo step.
    */
   public beginSelectionTransform(
-    layerId: LayerId,
+    targetLayers: LayerId | readonly LayerId[],
     region: SelectionRegion,
     mode: 'move' | 'duplicate',
     initialOffset?: Point2D
   ): {
+    layerIds: LayerId[];
     sourceBounds: WorldBounds;
     originCenter: Point2D;
     transform: SelectionTransform;
+    hasAnyPixels: boolean;
   } | null {
     if (region.worldPoints.length < 3) return null;
+    const layerIds = Array.from(
+      new Set(Array.isArray(targetLayers) ? targetLayers : [targetLayers])
+    );
+    if (layerIds.length === 0) return null;
+
     if (this.floatingTransform) {
       this.commitSelectionTransform();
     }
@@ -1523,20 +1581,37 @@ export class InfiniteCanvasEngine {
     const bufW = Math.max(1, Math.round(worldW * scale));
     const bufH = Math.max(1, Math.round(worldH * scale));
 
-    const sourceCanvas = document.createElement('canvas');
-    sourceCanvas.width = bufW;
-    sourceCanvas.height = bufH;
-    const sCtx = sourceCanvas.getContext('2d');
-    if (!sCtx) return null;
-
     const tileRange = getTileRangeForBounds(sourceBounds);
-    const layerMap = this.layerTiles.get(layerId);
+    const entries = new Map<LayerId, FloatingTransformLayerEntry>();
+    const historyEntry: HistoryEntry = {tiles: new Map()};
+    const pad = 2;
+    let hasAnyPixels = false;
 
-    sCtx.save();
-    sCtx.scale(scale, scale);
-    sCtx.translate(-sourceBounds.minX, -sourceBounds.minY);
-    this.applyPolygonClip(sCtx, region.worldPoints);
-    if (layerMap) {
+    for (const layerId of layerIds) {
+      const layerMap = this.layerTiles.get(layerId);
+      if (!layerMap || layerMap.size === 0) continue;
+
+      let hasIntersectingTile = false;
+      for (let ty = tileRange.minTy; ty <= tileRange.maxTy && !hasIntersectingTile; ty++) {
+        for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+          if (layerMap.has(tileLocalKey(tx, ty))) {
+            hasIntersectingTile = true;
+            break;
+          }
+        }
+      }
+      if (!hasIntersectingTile) continue;
+
+      const sourceCanvas = document.createElement('canvas');
+      sourceCanvas.width = bufW;
+      sourceCanvas.height = bufH;
+      const sCtx = sourceCanvas.getContext('2d', {willReadFrequently: true});
+      if (!sCtx) continue;
+
+      sCtx.save();
+      sCtx.scale(scale, scale);
+      sCtx.translate(-sourceBounds.minX, -sourceBounds.minY);
+      this.applyPolygonClip(sCtx, region.worldPoints);
       for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
         for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
           const tile = layerMap.get(tileLocalKey(tx, ty));
@@ -1545,35 +1620,39 @@ export class InfiniteCanvasEngine {
           }
         }
       }
-    }
-    sCtx.restore();
+      sCtx.restore();
 
-    const historyEntry: HistoryEntry = {tiles: new Map()};
-    if (mode === 'move') {
-      const pad = 2;
-      this.drawAcrossTiles(
-        layerId,
-        {
-          minX: sourceBounds.minX - pad,
-          minY: sourceBounds.minY - pad,
-          maxX: sourceBounds.maxX + pad,
-          maxY: sourceBounds.maxY + pad,
-        },
-        historyEntry,
-        null,
-        (ctx) => {
-          ctx.globalCompositeOperation = 'destination-out';
-          ctx.fillStyle = '#000000';
-          ctx.beginPath();
-          ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
-          for (let i = 1; i < region.worldPoints.length; i++) {
-            ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
-          }
-          ctx.closePath();
-          ctx.fill();
-        },
-        true
-      );
+      const hasPixels = canvasHasVisiblePixels(sourceCanvas);
+      if (!hasPixels) continue;
+
+      hasAnyPixels = true;
+      entries.set(layerId, {layerId, sourceCanvas, hasPixels: true});
+
+      if (mode === 'move') {
+        this.drawAcrossTiles(
+          layerId,
+          {
+            minX: sourceBounds.minX - pad,
+            minY: sourceBounds.minY - pad,
+            maxX: sourceBounds.maxX + pad,
+            maxY: sourceBounds.maxY + pad,
+          },
+          historyEntry,
+          null,
+          (ctx) => {
+            ctx.globalCompositeOperation = 'destination-out';
+            ctx.fillStyle = '#000000';
+            ctx.beginPath();
+            ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
+            for (let i = 1; i < region.worldPoints.length; i++) {
+              ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
+            }
+            ctx.closePath();
+            ctx.fill();
+          },
+          true
+        );
+      }
     }
 
     const originCenter = getBoundsCenter(sourceBounds);
@@ -1584,9 +1663,9 @@ export class InfiniteCanvasEngine {
     }
 
     this.floatingTransform = {
-      layerId,
+      layerIds,
+      entries,
       mode,
-      sourceCanvas,
       sourceBounds,
       originCenter,
       baseRegion: region,
@@ -1595,9 +1674,11 @@ export class InfiniteCanvasEngine {
     };
 
     return {
+      layerIds,
       sourceBounds,
       originCenter,
       transform: {...transform},
+      hasAnyPixels,
     };
   }
 
@@ -1617,32 +1698,36 @@ export class InfiniteCanvasEngine {
       ft.transform
     );
     const pad = 4;
+    const commitBounds: WorldBounds = {
+      minX: nextRegion.bounds.minX - pad,
+      minY: nextRegion.bounds.minY - pad,
+      maxX: nextRegion.bounds.maxX + pad,
+      maxY: nextRegion.bounds.maxY + pad,
+    };
+    const w = ft.sourceBounds.maxX - ft.sourceBounds.minX;
+    const h = ft.sourceBounds.maxY - ft.sourceBounds.minY;
 
-    this.drawAcrossTiles(
-      ft.layerId,
-      {
-        minX: nextRegion.bounds.minX - pad,
-        minY: nextRegion.bounds.minY - pad,
-        maxX: nextRegion.bounds.maxX + pad,
-        maxY: nextRegion.bounds.maxY + pad,
-      },
-      ft.historyEntry,
-      null,
-      (ctx) => {
-        const w = ft.sourceBounds.maxX - ft.sourceBounds.minX;
-        const h = ft.sourceBounds.maxY - ft.sourceBounds.minY;
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.translate(ft.transform.centerX, ft.transform.centerY);
-        ctx.rotate(ft.transform.rotation);
-        ctx.scale(
-          ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
-          ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
-        );
-        ctx.drawImage(ft.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
-      },
-      true
-    );
+    for (const entry of ft.entries.values()) {
+      if (!entry.hasPixels) continue;
+      this.drawAcrossTiles(
+        entry.layerId,
+        commitBounds,
+        ft.historyEntry,
+        null,
+        (ctx) => {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.translate(ft.transform.centerX, ft.transform.centerY);
+          ctx.rotate(ft.transform.rotation);
+          ctx.scale(
+            ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
+            ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
+          );
+          ctx.drawImage(entry.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
+        },
+        true
+      );
+    }
 
     this.finalizeHistoryEntry(ft.historyEntry);
     this.selectionMask = nextRegion;
@@ -1659,11 +1744,11 @@ export class InfiniteCanvasEngine {
   }
 
   public flipSelectionInstant(
-    layerId: LayerId,
+    targetLayers: LayerId | readonly LayerId[],
     region: SelectionRegion,
     axis: 'horizontal' | 'vertical'
   ): SelectionRegion | null {
-    const started = this.beginSelectionTransform(layerId, region, 'move');
+    const started = this.beginSelectionTransform(targetLayers, region, 'move');
     if (!started) return null;
     this.updateSelectionTransform({
       ...started.transform,
@@ -1956,8 +2041,9 @@ export class InfiniteCanvasEngine {
         }
       }
 
-      // Live floating selection transform preview at the active layer's exact z-order
-      if (this.floatingTransform && this.floatingTransform.layerId === layer.id) {
+      // Live floating selection transform preview at each target layer's exact z-order
+      const floatingEntry = this.floatingTransform?.entries.get(layer.id);
+      if (this.floatingTransform && floatingEntry && floatingEntry.hasPixels) {
         const ft = this.floatingTransform;
         const w = ft.sourceBounds.maxX - ft.sourceBounds.minX;
         const h = ft.sourceBounds.maxY - ft.sourceBounds.minY;
@@ -1971,7 +2057,7 @@ export class InfiniteCanvasEngine {
           ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
           ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
         );
-        ctx.drawImage(ft.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
+        ctx.drawImage(floatingEntry.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
         ctx.restore();
       }
 

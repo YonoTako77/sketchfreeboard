@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Brush,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -16,6 +17,7 @@ import {
   Keyboard,
   Lasso,
   Layers,
+  Lock,
   Maximize2,
   Minus,
   MoreHorizontal,
@@ -49,8 +51,10 @@ import {
   LayerId,
   PRESET_SWATCHES,
   PenVariant,
+  SelectionLayerScope,
   SelectionShape,
   ToolType,
+  isLayerEditable,
 } from '../types/board';
 import {radToDeg} from '../engine/cameraMath';
 import {LayerPanel} from './LayerPanel';
@@ -68,6 +72,9 @@ interface UnifiedEdgeDockProps {
   activeTool: ToolType;
   lastCreativeTool: CreativeToolType;
   brushSettings: BrushSettings;
+  selectionLayerScope: SelectionLayerScope;
+  selectionCustomLayerIds: readonly LayerId[];
+  resolvedSelectionTargetLayerIds: readonly LayerId[];
   camera: CameraState;
   canUndo: boolean;
   canRedo: boolean;
@@ -85,9 +92,12 @@ interface UnifiedEdgeDockProps {
   onSetActivePopover: (popover: DockPopover) => void;
   onSelectTool: (tool: ToolType, keepPopoverOpen?: boolean) => void;
   onUpdateBrushSettings: (partial: Partial<BrushSettings>) => void;
+  onChangeSelectionLayerScope: (scope: SelectionLayerScope) => void;
+  onToggleSelectionCustomLayer: (id: LayerId) => void;
   onFillWholeViewport: () => void;
   onSelectLayer: (id: LayerId) => void;
   onToggleLayerVisibility: (id: LayerId) => void;
+  onToggleLayerLock: (id: LayerId) => void;
   onChangeLayerOpacity: (id: LayerId, opacity: number) => void;
   onRenameLayer: (id: LayerId, name: string) => void;
   onClearLayer: (id: LayerId) => void;
@@ -141,6 +151,15 @@ const SELECTION_SHAPES: Array<{
     desc: 'ドラッグで楕円を選択（Shiftで真円）',
     icon: CircleDashed,
   },
+];
+
+const SELECTION_LAYER_SCOPES: ReadonlyArray<{
+  id: SelectionLayerScope;
+  label: string;
+}> = [
+  {id: 'active', label: '現在'},
+  {id: 'visible', label: '表示中'},
+  {id: 'custom', label: '個別'},
 ];
 
 const PEN_VARIANTS: Array<{
@@ -235,6 +254,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   activeTool,
   lastCreativeTool,
   brushSettings,
+  selectionLayerScope,
+  selectionCustomLayerIds,
+  resolvedSelectionTargetLayerIds,
   camera,
   canUndo,
   canRedo,
@@ -245,9 +267,12 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onSetActivePopover,
   onSelectTool,
   onUpdateBrushSettings,
+  onChangeSelectionLayerScope,
+  onToggleSelectionCustomLayer,
   onFillWholeViewport,
   onSelectLayer,
   onToggleLayerVisibility,
+  onToggleLayerLock,
   onChangeLayerOpacity,
   onRenameLayer,
   onClearLayer,
@@ -548,43 +573,144 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 )}
 
                 {isSelectTool && (
-                  <div className="space-y-2.5">
-                    <span className="block text-[11px] font-medium text-zinc-500">
-                      選択範囲の形状
-                    </span>
-                    <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-zinc-100">
-                      {SELECTION_SHAPES.map((shape) => {
-                        const Icon = shape.icon;
-                        const active = brushSettings.selectionShape === shape.id;
-                        return (
-                          <button
-                            key={shape.id}
-                            type="button"
-                            onClick={() =>
-                              onUpdateBrushSettings({selectionShape: shape.id})
-                            }
-                            className={`min-h-[42px] flex flex-col items-center justify-center gap-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
-                              active
-                                ? 'bg-white text-zinc-900 shadow-xs'
-                                : 'text-zinc-600 hover:text-zinc-900'
-                            }`}
-                          >
-                            <Icon className="w-4 h-4 shrink-0" />
-                            <span>{shape.label}</span>
-                          </button>
-                        );
-                      })}
+                  <div className="space-y-3">
+                    <div className="space-y-2">
+                      <span className="block text-[11px] font-medium text-zinc-500">
+                        選択範囲の形状
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-zinc-100">
+                        {SELECTION_SHAPES.map((shape) => {
+                          const Icon = shape.icon;
+                          const active =
+                            brushSettings.selectionShape === shape.id;
+                          return (
+                            <button
+                              key={shape.id}
+                              type="button"
+                              onClick={() =>
+                                onUpdateBrushSettings({
+                                  selectionShape: shape.id,
+                                })
+                              }
+                              className={`min-h-[42px] flex flex-col items-center justify-center gap-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                active
+                                  ? 'bg-white text-zinc-900 shadow-xs'
+                                  : 'text-zinc-600 hover:text-zinc-900'
+                              }`}
+                            >
+                              <Icon className="w-4 h-4 shrink-0" />
+                              <span>{shape.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="text-[11px] text-zinc-500 leading-relaxed">
+                        {
+                          SELECTION_SHAPES.find(
+                            (s) => s.id === brushSettings.selectionShape
+                          )?.desc
+                        }
+                      </p>
                     </div>
-                    <p className="text-[11px] text-zinc-500 leading-relaxed">
-                      {
-                        SELECTION_SHAPES.find(
-                          (s) => s.id === brushSettings.selectionShape
-                        )?.desc
-                      }
-                    </p>
-                    <p className="text-[11px] text-zinc-400 leading-relaxed">
-                      選択後は範囲内ドラッグで移動・変形、ペン等へ切り替えると範囲内のみ描画できます。
-                    </p>
+
+                    {/* Multi-Layer Reflection Scope */}
+                    <div className="space-y-2 pt-2.5 border-t border-zinc-100">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-zinc-500">
+                          反映先レイヤー
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-zinc-500">
+                          {resolvedSelectionTargetLayerIds.length > 0
+                            ? `有効 ${resolvedSelectionTargetLayerIds.length} / ${board.layers.length} 層`
+                            : '編集対象なし'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100">
+                        {SELECTION_LAYER_SCOPES.map((opt) => {
+                          const active = selectionLayerScope === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => onChangeSelectionLayerScope(opt.id)}
+                              className={`min-h-[38px] px-2 flex items-center justify-center rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                                active
+                                  ? 'bg-white text-zinc-900 shadow-xs'
+                                  : 'text-zinc-600 hover:text-zinc-900'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {selectionLayerScope === 'custom' && (
+                        <div className="space-y-1">
+                          {[...board.layers].reverse().map((layer) => {
+                            const editable = isLayerEditable(layer);
+                            const checked =
+                              editable &&
+                              selectionCustomLayerIds.includes(layer.id);
+                            const statusText = !layer.visible
+                              ? '非表示'
+                              : layer.locked
+                                ? 'ロック中'
+                                : null;
+                            return (
+                              <button
+                                key={layer.id}
+                                type="button"
+                                disabled={!editable}
+                                aria-pressed={checked}
+                                onClick={() =>
+                                  onToggleSelectionCustomLayer(layer.id)
+                                }
+                                className={`w-full min-h-[42px] px-2.5 flex items-center gap-2 rounded-xl text-left transition-colors ${
+                                  !editable
+                                    ? 'opacity-45 cursor-not-allowed bg-zinc-50 text-zinc-500'
+                                    : checked
+                                      ? 'bg-zinc-900 text-white'
+                                      : 'bg-zinc-50 text-zinc-800 hover:bg-zinc-100'
+                                }`}
+                              >
+                                <span
+                                  className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                                    !editable
+                                      ? 'border-zinc-300 bg-zinc-100'
+                                      : checked
+                                        ? 'border-white bg-white text-zinc-900'
+                                        : 'border-zinc-300 bg-white'
+                                  }`}
+                                >
+                                  {checked && <Check className="w-3 h-3" />}
+                                  {!editable && layer.locked && (
+                                    <Lock className="w-2.5 h-2.5 text-zinc-500" />
+                                  )}
+                                </span>
+                                <span className="text-[11px] font-mono tabular-nums opacity-70 shrink-0">
+                                  {layer.index}
+                                </span>
+                                <span className="flex-1 text-xs font-medium truncate">
+                                  {layer.name}
+                                </span>
+                                {statusText && (
+                                  <span className="text-[10px] text-zinc-500 shrink-0 whitespace-nowrap">
+                                    {statusText}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <p className="text-[11px] text-zinc-400 leading-relaxed">
+                        移動・変形・反転・複製・消去を対象レイヤーへ一括反映します（塗り・ブラシは現在レイヤーのみ、非表示/ロックは自動保護）。
+                      </p>
+                    </div>
                   </div>
                 )}
 
@@ -835,6 +961,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               backgroundColor={board.backgroundColor}
               onSelectLayer={onSelectLayer}
               onToggleVisibility={onToggleLayerVisibility}
+              onToggleLock={onToggleLayerLock}
               onChangeOpacity={onChangeLayerOpacity}
               onRenameLayer={onRenameLayer}
               onClearLayer={onClearLayer}

@@ -1,5 +1,5 @@
 import React, {useState} from 'react';
-import {Check, Eye, EyeOff, Pencil, Trash2, X} from 'lucide-react';
+import {Check, Eye, EyeOff, Lock, LockOpen, Pencil, Trash2, X} from 'lucide-react';
 import {CANVAS_BG_PRESETS, LayerConfig, LayerId} from '../types/board';
 
 interface LayerPanelProps {
@@ -8,6 +8,7 @@ interface LayerPanelProps {
   backgroundColor: string;
   onSelectLayer: (id: LayerId) => void;
   onToggleVisibility: (id: LayerId) => void;
+  onToggleLock: (id: LayerId) => void;
   onChangeOpacity: (id: LayerId, opacity: number) => void;
   onRenameLayer: (id: LayerId, newName: string) => void;
   onClearLayer: (id: LayerId) => void;
@@ -21,6 +22,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   backgroundColor,
   onSelectLayer,
   onToggleVisibility,
+  onToggleLock,
   onChangeOpacity,
   onRenameLayer,
   onClearLayer,
@@ -178,6 +180,43 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                 </button>
               )}
 
+              {/* Lock Toggle */}
+              {!isEditing && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleLock(layer.id);
+                  }}
+                  aria-label={
+                    layer.locked
+                      ? `${layer.name}のロックを解除`
+                      : `${layer.name}をロック`
+                  }
+                  aria-pressed={Boolean(layer.locked)}
+                  title={
+                    layer.locked
+                      ? 'ロック中（編集・複数選択の対象外）'
+                      : 'タップでロック'
+                  }
+                  className={`min-w-[34px] min-h-[36px] flex items-center justify-center rounded-lg transition-colors ${
+                    layer.locked
+                      ? isActive
+                        ? 'text-amber-300 bg-white/10 hover:bg-white/15'
+                        : 'text-amber-700 bg-amber-50 hover:bg-amber-100'
+                      : isActive
+                        ? 'text-zinc-400 hover:text-white hover:bg-white/10'
+                        : 'text-zinc-400 hover:text-zinc-800 hover:bg-zinc-200/70'
+                  }`}
+                >
+                  {layer.locked ? (
+                    <Lock className="w-3.5 h-3.5" />
+                  ) : (
+                    <LockOpen className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
+
               {/* Visibility Toggle */}
               <button
                 type="button"
@@ -236,7 +275,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
           />
         </div>
 
-        {confirmClearId === activeLayer.id ? (
+        {confirmClearId === activeLayer.id && !activeLayer.locked ? (
           <div className="flex items-center justify-between gap-2 rounded-xl bg-red-50 border border-red-200 px-3 py-2">
             <span className="text-[11px] font-medium text-red-700">
               描画をすべて消去しますか？
@@ -264,11 +303,25 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
         ) : (
           <button
             type="button"
+            disabled={Boolean(activeLayer.locked)}
             onClick={() => setConfirmClearId(activeLayer.id)}
-            className="w-full min-h-[38px] flex items-center justify-center gap-1.5 rounded-xl border border-zinc-200 text-xs font-medium text-zinc-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50/50 transition-colors"
+            className={`w-full min-h-[38px] flex items-center justify-center gap-1.5 rounded-xl border text-xs font-medium transition-colors ${
+              activeLayer.locked
+                ? 'border-zinc-200 text-zinc-400 bg-zinc-50 cursor-not-allowed'
+                : 'border-zinc-200 text-zinc-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50/50'
+            }`}
           >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>このレイヤーの描画をクリア</span>
+            {activeLayer.locked ? (
+              <>
+                <Lock className="w-3.5 h-3.5" />
+                <span>ロック中のためクリア不可</span>
+              </>
+            ) : (
+              <>
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>このレイヤーの描画をクリア</span>
+              </>
+            )}
           </button>
         )}
       </div>

@@ -5,6 +5,7 @@ export interface LayerConfig {
   index: number; // 1 to 4
   name: string;
   visible: boolean;
+  locked?: boolean;
   opacity: number; // 0 to 1
 }
 
@@ -24,6 +25,8 @@ export type PenVariant = 'pencil' | 'ink';
 export type FillMode = 'bucket' | 'rect' | 'lasso' | 'all';
 
 export type SelectionShape = 'lasso' | 'rect' | 'ellipse';
+
+export type SelectionLayerScope = 'active' | 'visible' | 'custom';
 
 export type EyedropperSource = 'all' | 'active';
 
@@ -96,6 +99,29 @@ export const FIXED_LAYER_IDS: readonly [LayerId, LayerId, LayerId, LayerId] = [
   'layer-4',
 ] as const;
 
+export function isLayerEditable(layer: LayerConfig): boolean {
+  return layer.visible && !layer.locked;
+}
+
+export function resolveSelectionTargetLayerIds(
+  layers: readonly LayerConfig[],
+  activeLayerId: LayerId,
+  scope: SelectionLayerScope,
+  customLayerIds: readonly LayerId[]
+): LayerId[] {
+  if (scope === 'active') {
+    const active = layers.find((l) => l.id === activeLayerId);
+    return active && isLayerEditable(active) ? [active.id] : [];
+  }
+  if (scope === 'visible') {
+    return layers.filter(isLayerEditable).map((l) => l.id);
+  }
+  const selectedSet = new Set<LayerId>(customLayerIds);
+  return layers
+    .filter((l) => selectedSet.has(l.id) && isLayerEditable(l))
+    .map((l) => l.id);
+}
+
 export function createDefaultLayers(): [
   LayerConfig,
   LayerConfig,
@@ -103,10 +129,10 @@ export function createDefaultLayers(): [
   LayerConfig,
 ] {
   return [
-    {id: 'layer-1', index: 1, name: 'レイヤー 1', visible: true, opacity: 1},
-    {id: 'layer-2', index: 2, name: 'レイヤー 2', visible: true, opacity: 1},
-    {id: 'layer-3', index: 3, name: 'レイヤー 3', visible: true, opacity: 1},
-    {id: 'layer-4', index: 4, name: 'レイヤー 4', visible: true, opacity: 1},
+    {id: 'layer-1', index: 1, name: 'レイヤー 1', visible: true, locked: false, opacity: 1},
+    {id: 'layer-2', index: 2, name: 'レイヤー 2', visible: true, locked: false, opacity: 1},
+    {id: 'layer-3', index: 3, name: 'レイヤー 3', visible: true, locked: false, opacity: 1},
+    {id: 'layer-4', index: 4, name: 'レイヤー 4', visible: true, locked: false, opacity: 1},
   ];
 }
 

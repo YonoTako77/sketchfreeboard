@@ -17,11 +17,14 @@ import {
   DockPopover,
   DockPosition,
   ExportScope,
+  FIXED_LAYER_IDS,
   LayerConfig,
   LayerId,
+  SelectionLayerScope,
   ToolType,
   createDefaultCamera,
   createNewBoard,
+  resolveSelectionTargetLayerIds,
 } from './types/board';
 import {
   deleteBoard,
@@ -290,6 +293,26 @@ export default function App() {
     useState<ActiveTransformSession | null>(null);
   const [activeTransformHandle, setActiveTransformHandle] =
     useState<TransformHandleId | null>(null);
+  const [selectionLayerScope, setSelectionLayerScope] =
+    useState<SelectionLayerScope>('active');
+  const [selectionCustomLayerIds, setSelectionCustomLayerIds] = useState<
+    LayerId[]
+  >(() => [...FIXED_LAYER_IDS]);
+
+  const resolvedSelectionTargetLayerIds = useMemo(() => {
+    if (!activeBoard) return [];
+    return resolveSelectionTargetLayerIds(
+      activeBoard.layers,
+      activeLayerId,
+      selectionLayerScope,
+      selectionCustomLayerIds
+    );
+  }, [
+    activeBoard,
+    activeLayerId,
+    selectionLayerScope,
+    selectionCustomLayerIds,
+  ]);
 
   const isOverlayBlocking =
     isSelectingCrop ||
@@ -327,6 +350,10 @@ export default function App() {
   activeSelectionRef.current = activeSelection;
   const transformSessionRef = useRef(transformSession);
   transformSessionRef.current = transformSession;
+  const selectionLayerScopeRef = useRef(selectionLayerScope);
+  selectionLayerScopeRef.current = selectionLayerScope;
+  const selectionCustomLayerIdsRef = useRef(selectionCustomLayerIds);
+  selectionCustomLayerIdsRef.current = selectionCustomLayerIds;
   const isTouchDeviceRef = useRef(isTouchDevice);
   isTouchDeviceRef.current = isTouchDevice;
   const stylusOnlyModeRef = useRef(stylusOnlyMode);
@@ -642,16 +669,24 @@ export default function App() {
     engineRef.current?.setSelectionMask(region);
   }, []);
 
-  const commitActiveTransform = useCallback((): SelectionRegion | null => {
-    if (!transformSessionRef.current) return activeSelectionRef.current;
-    const committed = engineRef.current?.commitSelectionTransform() ?? null;
-    transformSessionRef.current = null;
-    setTransformSession(null);
-    setActiveTransformHandle(null);
-    applySelectionState(committed);
-    requestRender();
-    return committed;
-  }, [applySelectionState, requestRender]);
+  const commitActiveTransform = useCallback(
+    (silent = false): SelectionRegion | null => {
+      const currentSession = transformSessionRef.current;
+      if (!currentSession) return activeSelectionRef.current;
+      const targetCount = currentSession.targetLayerIds.length;
+      const committed = engineRef.current?.commitSelectionTransform() ?? null;
+      transformSessionRef.current = null;
+      setTransformSession(null);
+      setActiveTransformHandle(null);
+      applySelectionState(committed);
+      requestRender();
+      if (!silent && targetCount > 1) {
+        showToast(`${targetCount}枚のレイヤーに変形を反映しました`);
+      }
+      return committed;
+    },
+    [applySelectionState, requestRender, showToast]
+  );
 
   const cancelActiveTransform = useCallback(() => {
     if (!transformSessionRef.current) return;
@@ -665,7 +700,7 @@ export default function App() {
 
   const clearActiveSelection = useCallback(() => {
     if (transformSessionRef.current) {
-      commitActiveTransform();
+      commitActiveTransform(true);
     }
     setSelectionDraftScreenPoints(null);
     applySelectionState(null);
@@ -674,9 +709,53 @@ export default function App() {
   const handleSelectLayer = useCallback(
     (id: LayerId) => {
       if (id !== activeLayerIdRef.current && transformSessionRef.current) {
-        commitActiveTransform();
+        commitActiveTransform(true);
       }
       setActiveLayerId(id);
+    },
+    [commitActiveTransform]
+  );
+
+  const handleChangeSelectionLayerScope = useCallback(
+    (scope: SelectionLayerScope) => {
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+      setSelectionLayerScope(scope);
+      if (scope === 'custom') {
+        const board = activeBoardRef.current;
+        if (board) {
+          const editable = resolveSelectionTargetLayerIds(
+            board.layers,
+            activeLayerIdRef.current,
+            'custom',
+            selectionCustomLayerIdsRef.current
+          );
+          if (editable.length === 0) {
+            const visibleUnlocked = resolveSelectionTargetLayerIds(
+              board.layers,
+              activeLayerIdRef.current,
+              'visible',
+              selectionCustomLayerIdsRef.current
+            );
+            if (visibleUnlocked.length > 0) {
+              setSelectionCustomLayerIds(visibleUnlocked);
+            }
+          }
+        }
+      }
+    },
+    [commitActiveTransform]
+  );
+
+  const handleToggleSelectionCustomLayer = useCallback(
+    (id: LayerId) => {
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+      setSelectionCustomLayerIds((prev) =>
+        prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+      );
     },
     [commitActiveTransform]
   );
@@ -686,6 +765,7 @@ export default function App() {
     async (boardId: string) => {
       if (activeBoardRef.current?.id === boardId) return;
       clearActiveSelection();
+      setSelectionLayerScope('active');
       const engine = engineRef.current;
       if (engine && activeBoardRef.current) {
         await engine.flushDirtyTiles();
@@ -708,6 +788,7 @@ export default function App() {
 
   const handleCreateBoard = useCallback(async () => {
     clearActiveSelection();
+    setSelectionLayerScope('active');
     const engine = engineRef.current;
     if (engine && activeBoardRef.current) {
       await engine.flushDirtyTiles();
@@ -766,6 +847,7 @@ export default function App() {
     async (boardId: string) => {
       if (activeBoardRef.current?.id === boardId) {
         clearActiveSelection();
+        setSelectionLayerScope('active');
       }
       await deleteBoard(boardId);
       const remaining = boards.filter((b) => b.id !== boardId);
@@ -808,7 +890,7 @@ export default function App() {
 
   const flushActiveBoardSnapshot = useCallback(async () => {
     if (transformSessionRef.current) {
-      commitActiveTransform();
+      commitActiveTransform(true);
     }
     const engine = engineRef.current;
     const current = activeBoardRef.current;
@@ -953,6 +1035,7 @@ export default function App() {
       setBoards(refreshedBoards);
       if (targetBoard) {
         clearActiveSelection();
+        setSelectionLayerScope('active');
         setActiveBoard(targetBoard);
         setCamera(targetBoard.camera);
         setActiveLayerId('layer-1');
@@ -988,11 +1071,26 @@ export default function App() {
 
   const handleToggleLayerVisibility = useCallback(
     (id: LayerId) => {
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
       updateActiveBoardLayers((l) =>
         l.id === id ? {...l, visible: !l.visible} : l
       );
     },
-    [updateActiveBoardLayers]
+    [commitActiveTransform, updateActiveBoardLayers]
+  );
+
+  const handleToggleLayerLock = useCallback(
+    (id: LayerId) => {
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+      updateActiveBoardLayers((l) =>
+        l.id === id ? {...l, locked: !l.locked} : l
+      );
+    },
+    [commitActiveTransform, updateActiveBoardLayers]
   );
 
   const handleChangeLayerOpacity = useCallback(
@@ -1011,6 +1109,13 @@ export default function App() {
 
   const handleClearLayer = useCallback(
     (id: LayerId) => {
+      const targetLayer = activeBoardRef.current?.layers.find(
+        (l) => l.id === id
+      );
+      if (targetLayer?.locked) {
+        showToast(`${targetLayer.name} はロック中です（解除後にクリアできます）`);
+        return;
+      }
       if (transformSessionRef.current) {
         cancelActiveTransform();
       }
@@ -1026,16 +1131,45 @@ export default function App() {
     const board = activeBoardRef.current;
     if (!board) return false;
     const layer = board.layers.find((l) => l.id === activeLayerIdRef.current);
-    if (layer && !layer.visible) {
+    if (!layer) return false;
+    if (!layer.visible) {
       showToast(`${layer.name} は非表示です（表示ONで編集できます）`);
+      return false;
+    }
+    if (layer.locked) {
+      showToast(`${layer.name} はロック中です（ロック解除で編集できます）`);
       return false;
     }
     return true;
   }, [showToast]);
 
+  const resolveEditableSelectionTargets = useCallback((): LayerId[] => {
+    const board = activeBoardRef.current;
+    if (!board) return [];
+    const scope = selectionLayerScopeRef.current;
+    if (scope === 'active') {
+      return ensureActiveLayerEditable() ? [activeLayerIdRef.current] : [];
+    }
+    const targets = resolveSelectionTargetLayerIds(
+      board.layers,
+      activeLayerIdRef.current,
+      scope,
+      selectionCustomLayerIdsRef.current
+    );
+    if (targets.length === 0) {
+      showToast(
+        scope === 'visible'
+          ? '編集可能な表示レイヤーがありません（非表示・ロック中は保護）'
+          : '反映先に編集可能なレイヤーがありません（非表示・ロック中は保護）'
+      );
+    }
+    return targets;
+  }, [ensureActiveLayerEditable, showToast]);
+
   const handleEnterTransform = useCallback(
     (mode: 'move' | 'duplicate' = 'move'): ActiveTransformSession | null => {
-      if (!ensureActiveLayerEditable()) return null;
+      const targets = resolveEditableSelectionTargets();
+      if (targets.length === 0) return null;
       const engine = engineRef.current;
       const region = activeSelectionRef.current;
       if (!engine || !region) return null;
@@ -1049,7 +1183,7 @@ export default function App() {
           : undefined;
 
       const started = engine.beginSelectionTransform(
-        activeLayerIdRef.current,
+        targets,
         region,
         mode,
         initialOffset
@@ -1057,6 +1191,7 @@ export default function App() {
       if (!started) return null;
 
       const session: ActiveTransformSession = {
+        targetLayerIds: started.layerIds,
         sourceBounds: started.sourceBounds,
         originCenter: started.originCenter,
         transform: started.transform,
@@ -1067,11 +1202,15 @@ export default function App() {
       requestRender();
 
       if (mode === 'duplicate') {
-        showToast('選択範囲を複製しました（ドラッグで配置・確定）');
+        showToast(
+          started.layerIds.length > 1
+            ? `${started.layerIds.length}枚のレイヤーを複製しました（ドラッグで配置・確定）`
+            : '選択範囲を複製しました（ドラッグで配置・確定）'
+        );
       }
       return session;
     },
-    [ensureActiveLayerEditable, requestRender, showToast]
+    [requestRender, resolveEditableSelectionTargets, showToast]
   );
 
   const handleFillSelection = useCallback(() => {
@@ -1086,38 +1225,61 @@ export default function App() {
       brushSettingsRef.current.opacity
     );
     requestRender();
-    showToast('選択範囲を塗りつぶしました');
+    const activeLayer = activeBoardRef.current?.layers.find(
+      (l) => l.id === activeLayerIdRef.current
+    );
+    showToast(
+      selectionLayerScopeRef.current !== 'active'
+        ? `${activeLayer?.name ?? '現在のレイヤー'}を塗りつぶしました（塗りは現在のみ）`
+        : '選択範囲を塗りつぶしました'
+    );
   }, [ensureActiveLayerEditable, requestRender, showToast]);
 
   const handleClearSelectionPixels = useCallback(() => {
-    if (!ensureActiveLayerEditable()) return;
+    const targets = resolveEditableSelectionTargets();
+    if (targets.length === 0) return;
     const engine = engineRef.current;
     const region = activeSelectionRef.current;
     if (!engine || !region) return;
     if (transformSessionRef.current) {
       cancelActiveTransform();
     }
-    engine.clearSelection(activeLayerIdRef.current, region);
+    engine.clearSelection(targets, region);
     requestRender();
-    showToast('選択範囲内を消去しました');
-  }, [cancelActiveTransform, ensureActiveLayerEditable, requestRender, showToast]);
+    showToast(
+      targets.length > 1
+        ? `${targets.length}枚のレイヤーの選択範囲内を消去しました`
+        : '選択範囲内を消去しました'
+    );
+  }, [
+    cancelActiveTransform,
+    requestRender,
+    resolveEditableSelectionTargets,
+    showToast,
+  ]);
 
   const handleFlipHorizontalInstant = useCallback(() => {
-    if (!ensureActiveLayerEditable()) return;
+    const targets = resolveEditableSelectionTargets();
+    if (targets.length === 0) return;
     const engine = engineRef.current;
     const region = activeSelectionRef.current;
     if (!engine || !region) return;
-    const nextRegion = engine.flipSelectionInstant(
-      activeLayerIdRef.current,
-      region,
-      'horizontal'
-    );
+    const nextRegion = engine.flipSelectionInstant(targets, region, 'horizontal');
     if (nextRegion) {
       applySelectionState(nextRegion);
       requestRender();
-      showToast('選択範囲を左右反転しました');
+      showToast(
+        targets.length > 1
+          ? `${targets.length}枚のレイヤーを左右反転しました`
+          : '選択範囲を左右反転しました'
+      );
     }
-  }, [applySelectionState, ensureActiveLayerEditable, requestRender, showToast]);
+  }, [
+    applySelectionState,
+    requestRender,
+    resolveEditableSelectionTargets,
+    showToast,
+  ]);
 
   const handleFlipTransformAxis = useCallback(
     (axis: 'x' | 'y') => {
@@ -1539,6 +1701,10 @@ export default function App() {
     const activeLayer = board.layers.find((l) => l.id === activeLayerIdRef.current);
     if (activeLayer && !activeLayer.visible) {
       showToast('選択中のレイヤーは非表示です');
+      return;
+    }
+    if (activeLayer?.locked) {
+      showToast(`${activeLayer.name} はロック中です`);
       return;
     }
 
@@ -2138,6 +2304,10 @@ export default function App() {
     );
     if (currentLayer && !currentLayer.visible) {
       showToast(`${currentLayer.name} は非表示です（表示ONで描画できます）`);
+      return;
+    }
+    if (currentLayer?.locked) {
+      showToast(`${currentLayer.name} はロック中です（ロック解除で描画できます）`);
       return;
     }
 
@@ -2777,19 +2947,26 @@ export default function App() {
       )}
 
       {/* Selection Outline, Transform Handles & Floating Edit Menu Bar */}
-      {!isSelectingCrop && (
+      {!isSelectingCrop && activeBoard && (
         <SelectionOverlay
           vw={viewport.vw}
           vh={viewport.vh}
           camera={camera}
           dockPosition={dockPosition}
           isDockCollapsed={isDockCollapsed}
+          layers={activeBoard.layers}
+          activeLayerId={activeLayerId}
+          selectionLayerScope={selectionLayerScope}
+          selectionCustomLayerIds={selectionCustomLayerIds}
+          resolvedTargetLayerIds={resolvedSelectionTargetLayerIds}
           draftScreenPoints={selectionDraftScreenPoints}
           draftShape={brushSettings.selectionShape}
           activeSelection={activeSelection}
           transformSession={transformSession}
           activeTransformHandle={activeTransformHandle}
           isInteracting={isActivelyDrawing}
+          onChangeSelectionLayerScope={handleChangeSelectionLayerScope}
+          onToggleSelectionCustomLayer={handleToggleSelectionCustomLayer}
           onStartTransformHandle={(handle, ev) =>
             handleStartTransformHandle(handle, ev)
           }
@@ -2827,6 +3004,9 @@ export default function App() {
           activeTool={activeTool}
           lastCreativeTool={lastCreativeTool}
           brushSettings={brushSettings}
+          selectionLayerScope={selectionLayerScope}
+          selectionCustomLayerIds={selectionCustomLayerIds}
+          resolvedSelectionTargetLayerIds={resolvedSelectionTargetLayerIds}
           camera={camera}
           canUndo={canUndo}
           canRedo={canRedo}
@@ -2840,9 +3020,12 @@ export default function App() {
           onSetActivePopover={setActivePopover}
           onSelectTool={handleSelectTool}
           onUpdateBrushSettings={handleUpdateBrushSettings}
+          onChangeSelectionLayerScope={handleChangeSelectionLayerScope}
+          onToggleSelectionCustomLayer={handleToggleSelectionCustomLayer}
           onFillWholeViewport={handleFillWholeViewport}
           onSelectLayer={handleSelectLayer}
           onToggleLayerVisibility={handleToggleLayerVisibility}
+          onToggleLayerLock={handleToggleLayerLock}
           onChangeLayerOpacity={handleChangeLayerOpacity}
           onRenameLayer={handleRenameLayer}
           onClearLayer={handleClearLayer}

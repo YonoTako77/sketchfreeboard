@@ -1,9 +1,12 @@
-import React from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   Check,
+  ChevronDown,
   Copy,
   FlipHorizontal2,
   FlipVertical2,
+  Layers,
+  Lock,
   Move,
   PaintBucket,
   RotateCcw,
@@ -11,7 +14,15 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import {CameraState, DockPosition, SelectionShape} from '../types/board';
+import {
+  CameraState,
+  DockPosition,
+  LayerConfig,
+  LayerId,
+  SelectionLayerScope,
+  SelectionShape,
+  isLayerEditable,
+} from '../types/board';
 import {Point2D, WorldBounds, clamp, radToDeg} from '../engine/cameraMath';
 import {
   SelectionRegion,
@@ -24,6 +35,7 @@ import {
 } from '../engine/selectionMath';
 
 export interface ActiveTransformSession {
+  targetLayerIds: LayerId[];
   sourceBounds: WorldBounds;
   originCenter: Point2D;
   transform: SelectionTransform;
@@ -36,12 +48,19 @@ interface SelectionOverlayProps {
   camera: CameraState;
   dockPosition: DockPosition;
   isDockCollapsed: boolean;
+  layers: readonly LayerConfig[];
+  activeLayerId: LayerId;
+  selectionLayerScope: SelectionLayerScope;
+  selectionCustomLayerIds: readonly LayerId[];
+  resolvedTargetLayerIds: readonly LayerId[];
   draftScreenPoints: Point2D[] | null;
   draftShape: SelectionShape;
   activeSelection: SelectionRegion | null;
   transformSession: ActiveTransformSession | null;
   activeTransformHandle: TransformHandleId | null;
   isInteracting: boolean;
+  onChangeSelectionLayerScope: (scope: SelectionLayerScope) => void;
+  onToggleSelectionCustomLayer: (id: LayerId) => void;
   onStartTransformHandle: (
     handle: TransformHandleId,
     e: React.PointerEvent
@@ -59,6 +78,15 @@ interface SelectionOverlayProps {
   onCommitTransform: () => void;
 }
 
+const SCOPE_OPTIONS: ReadonlyArray<{
+  id: SelectionLayerScope;
+  label: string;
+}> = [
+  {id: 'active', label: '現在'},
+  {id: 'visible', label: '表示中'},
+  {id: 'custom', label: '個別'},
+];
+
 function toSvgPoints(pts: Point2D[]): string {
   return pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
 }
@@ -69,11 +97,18 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   camera,
   dockPosition,
   isDockCollapsed,
+  layers,
+  activeLayerId,
+  selectionLayerScope,
+  selectionCustomLayerIds,
+  resolvedTargetLayerIds,
   draftScreenPoints,
   activeSelection,
   transformSession,
   activeTransformHandle,
   isInteracting,
+  onChangeSelectionLayerScope,
+  onToggleSelectionCustomLayer,
   onStartTransformHandle,
   onEnterTransform,
   onFillSelection,
@@ -87,7 +122,33 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   onCancelTransform,
   onCommitTransform,
 }) => {
+  const [isTargetMenuOpen, setIsTargetMenuOpen] = useState(false);
+  const toolbarContainerRef = useRef<HTMLDivElement | null>(null);
+
   const hasDraft = Boolean(draftScreenPoints && draftScreenPoints.length >= 2);
+
+  // Auto-close target picker whenever drafting, transforming, or deselected
+  useEffect(() => {
+    if (hasDraft || transformSession || !activeSelection) {
+      setIsTargetMenuOpen(false);
+    }
+  }, [hasDraft, transformSession, activeSelection]);
+
+  // Close target picker when clicking outside the toolbar container
+  useEffect(() => {
+    if (!isTargetMenuOpen) return;
+    const onOutsideDown = (e: PointerEvent) => {
+      if (
+        toolbarContainerRef.current &&
+        !toolbarContainerRef.current.contains(e.target as Node)
+      ) {
+        setIsTargetMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onOutsideDown);
+    return () => window.removeEventListener('pointerdown', onOutsideDown);
+  }, [isTargetMenuOpen]);
+
   if (!hasDraft && !activeSelection && !transformSession) {
     return null;
   }
@@ -130,8 +191,11 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   const safeLeft = dockPosition === 'left' && !isDockCollapsed ? 84 : 12;
   const safeRight = dockPosition === 'right' && !isDockCollapsed ? 84 : 12;
 
-  const estimatedBarHeight = 52;
-  const estimatedBarWidth = Math.min(vw - safeLeft - safeRight, transformSession ? 370 : 450);
+  const estimatedBarHeight = 54;
+  const estimatedBarWidth = Math.min(
+    vw - safeLeft - safeRight,
+    transformSession ? 410 : 540
+  );
 
   let barLeft = vw * 0.5;
   let barTop = vh - safeBottom - estimatedBarHeight;
@@ -154,9 +218,30 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
     } else if (aboveY >= safeTop) {
       barTop = aboveY;
     } else {
-      barTop = clamp(belowY, safeTop, Math.max(safeTop, vh - safeBottom - estimatedBarHeight));
+      barTop = clamp(
+        belowY,
+        safeTop,
+        Math.max(safeTop, vh - safeBottom - estimatedBarHeight)
+      );
     }
   }
+
+  // Decide whether target layer popover opens upward or downward based on available room
+  const spaceBelowBar = vh - safeBottom - (barTop + estimatedBarHeight);
+  const spaceAboveBar = barTop - safeTop;
+  const openTargetMenuUpward = spaceBelowBar < 260 && spaceAboveBar > spaceBelowBar;
+
+  const orderedLayers = [...layers].reverse();
+  const targetCount = resolvedTargetLayerIds.length;
+  const isMultiLayerMode = selectionLayerScope !== 'active';
+  const activeLayerObj = layers.find((l) => l.id === activeLayerId);
+
+  const targetTriggerLabel =
+    selectionLayerScope === 'active'
+      ? '現在'
+      : selectionLayerScope === 'visible'
+        ? `表示中·${targetCount}`
+        : `個別·${targetCount}`;
 
   const resizeHandles: Array<{
     id: TransformHandleId;
@@ -361,150 +446,340 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
       {/* Floating Selection Edit Action Bar (positioned near the selection) */}
       {showActionBar && (
         <div
+          ref={toolbarContainerRef}
           onPointerDown={(e) => e.stopPropagation()}
           style={{
             left: `${barLeft}px`,
             top: `${barTop}px`,
           }}
-          className={`fixed z-[25] -translate-x-1/2 max-w-[calc(100vw-24px)] rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/12 p-1 flex items-center gap-0.5 transition-opacity duration-150 ${
+          className={`fixed z-[25] -translate-x-1/2 max-w-[calc(100vw-24px)] transition-opacity duration-150 ${
             isInteracting
               ? 'opacity-15 pointer-events-none'
               : 'opacity-100 pointer-events-auto'
           }`}
-          role="toolbar"
-          aria-label={
-            transformSession ? '選択範囲の変形メニュー' : '選択範囲の編集メニュー'
-          }
         >
-          {transformSession ? (
-            <>
-              <button
-                type="button"
-                onClick={onFlipHorizontal}
-                title="左右反転"
-                aria-label="左右反転"
-                className="min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap"
-              >
-                <FlipHorizontal2 className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">左右反転</span>
-              </button>
+          {/* Floating Target Layer Scope Popover (Selection Mode Only) */}
+          {!transformSession && isTargetMenuOpen && (
+            <div
+              className={`absolute left-0 ${
+                openTargetMenuUpward ? 'bottom-[calc(100%+8px)]' : 'top-[calc(100%+8px)]'
+              } w-[min(276px,calc(100vw-24px))] rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/12 p-3 text-zinc-900 space-y-2.5`}
+              role="dialog"
+              aria-label="選択範囲の反映先レイヤー設定"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-900">
+                  反映先レイヤー
+                </span>
+                <span className="text-[11px] font-mono tabular-nums text-zinc-500">
+                  {targetCount > 0 ? `有効 ${targetCount} / ${layers.length} 層` : '編集対象なし'}
+                </span>
+              </div>
 
-              <button
-                type="button"
-                onClick={onFlipVertical}
-                title="上下反転"
-                aria-label="上下反転"
-                className="min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap"
-              >
-                <FlipVertical2 className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">上下反転</span>
-              </button>
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100">
+                {SCOPE_OPTIONS.map((opt) => {
+                  const active = selectionLayerScope === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onChangeSelectionLayerScope(opt.id)}
+                      className={`min-h-[40px] px-2 flex items-center justify-center rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-white text-zinc-900 shadow-xs'
+                          : 'text-zinc-600 hover:text-zinc-900'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
 
-              <button
-                type="button"
-                onClick={onResetTransform}
-                title="変形をリセット"
-                aria-label="変形をリセット"
-                className="min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap"
-              >
-                <RotateCcw className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">戻す</span>
-              </button>
+              {selectionLayerScope === 'custom' && (
+                <div className="space-y-1 pt-0.5">
+                  {orderedLayers.map((layer) => {
+                    const editable = isLayerEditable(layer);
+                    const checked =
+                      editable && selectionCustomLayerIds.includes(layer.id);
+                    const statusText = !layer.visible
+                      ? '非表示'
+                      : layer.locked
+                        ? 'ロック中'
+                        : null;
+                    return (
+                      <button
+                        key={layer.id}
+                        type="button"
+                        disabled={!editable}
+                        aria-pressed={checked}
+                        onClick={() => onToggleSelectionCustomLayer(layer.id)}
+                        className={`w-full min-h-[44px] px-2.5 flex items-center gap-2 rounded-xl text-left transition-colors ${
+                          !editable
+                            ? 'opacity-45 cursor-not-allowed bg-zinc-50 text-zinc-500'
+                            : checked
+                              ? 'bg-zinc-900 text-white'
+                              : 'bg-zinc-50 text-zinc-800 hover:bg-zinc-100'
+                        }`}
+                      >
+                        <span
+                          className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
+                            !editable
+                              ? 'border-zinc-300 bg-zinc-100'
+                              : checked
+                                ? 'border-white bg-white text-zinc-900'
+                                : 'border-zinc-300 bg-white'
+                          }`}
+                        >
+                          {checked && <Check className="w-3.5 h-3.5" />}
+                          {!editable && layer.locked && (
+                            <Lock className="w-3 h-3 text-zinc-500" />
+                          )}
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums opacity-70 shrink-0">
+                          {layer.index}
+                        </span>
+                        <span className="flex-1 text-xs font-medium truncate">
+                          {layer.name}
+                        </span>
+                        {statusText && (
+                          <span className="text-[11px] text-zinc-500 shrink-0 whitespace-nowrap">
+                            {statusText}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
-              <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
-
-              <button
-                type="button"
-                onClick={onCancelTransform}
-                title="キャンセル (Esc)"
-                aria-label="変形をキャンセル"
-                className="min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1 rounded-xl text-xs font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap"
-              >
-                <X className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">取消</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onCommitTransform}
-                title="変形を確定 (Enter)"
-                aria-label="変形を確定"
-                className="min-h-[40px] px-3.5 flex items-center justify-center gap-1.5 rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 active:scale-[0.98] transition whitespace-nowrap"
-              >
-                <Check className="w-4 h-4 shrink-0" />
-                <span>確定</span>
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={onEnterTransform}
-                title="移動・拡大縮小・回転"
-                aria-label="移動・変形モードに入る"
-                className="min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 active:scale-[0.98] transition whitespace-nowrap"
-              >
-                <Move className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">移動・変形</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onFillSelection}
-                title="選択範囲を現在の色で塗りつぶし"
-                aria-label="選択範囲を塗りつぶし"
-                className="min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap"
-              >
-                <PaintBucket className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">塗り</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onDuplicateSelection}
-                title="選択範囲を複製して移動"
-                aria-label="選択範囲を複製"
-                className="min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap"
-              >
-                <Copy className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">複製</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onFlipHorizontalInstant}
-                title="選択範囲を左右反転"
-                aria-label="左右反転"
-                className="min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap"
-              >
-                <FlipHorizontal2 className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">反転</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onClearSelectionPixels}
-                title="選択範囲内を消去 (Delete)"
-                aria-label="選択範囲内を消去"
-                className="min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-red-50 hover:text-red-600 transition-colors whitespace-nowrap"
-              >
-                <Trash2 className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">消去</span>
-              </button>
-
-              <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
-
-              <button
-                type="button"
-                onClick={onDeselect}
-                title="選択範囲を解除 (Esc)"
-                aria-label="選択範囲を解除"
-                className="min-w-[40px] min-h-[40px] px-2 flex items-center justify-center rounded-xl text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors"
-              >
-                <X className="w-4 h-4 shrink-0" />
-              </button>
-            </>
+              <p className="text-[11px] text-zinc-500 leading-relaxed pt-1 border-t border-zinc-100">
+                {selectionLayerScope === 'active'
+                  ? `${activeLayerObj?.name ?? '現在のレイヤー'}のみ編集します。`
+                  : '移動・変形・反転・複製・消去を対象レイヤーへ一括反映します（塗りは現在のみ・非表示/ロックは自動保護）。'}
+              </p>
+            </div>
           )}
+
+          {/* Main Floating Action Bar */}
+          <div
+            className="rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/12 p-1 flex items-center gap-0.5"
+            role="toolbar"
+            aria-label={
+              transformSession ? '選択範囲の変形メニュー' : '選択範囲の編集メニュー'
+            }
+          >
+            {transformSession ? (
+              <>
+                {transformSession.targetLayerIds.length > 1 && (
+                  <>
+                    <div
+                      className="px-2.5 flex items-center gap-1 text-xs font-medium text-zinc-600 whitespace-nowrap shrink-0"
+                      title={`${transformSession.targetLayerIds.length}枚のレイヤーを同時変形中`}
+                    >
+                      <Layers className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                      <span className="font-mono tabular-nums text-zinc-900">
+                        {transformSession.targetLayerIds.length}層
+                      </span>
+                    </div>
+                    <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onFlipHorizontal}
+                  title="左右反転"
+                  aria-label="左右反転"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FlipHorizontal2 className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">左右反転</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onFlipVertical}
+                  title="上下反転"
+                  aria-label="上下反転"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FlipVertical2 className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">上下反転</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onResetTransform}
+                  title="変形をリセット"
+                  aria-label="変形をリセット"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">戻す</span>
+                </button>
+
+                <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
+
+                <button
+                  type="button"
+                  onClick={onCancelTransform}
+                  title="キャンセル (Esc)"
+                  aria-label="変形をキャンセル"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1 rounded-xl text-xs font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <X className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">取消</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onCommitTransform}
+                  title="変形を確定 (Enter)"
+                  aria-label="変形を確定"
+                  className="min-h-[44px] px-3.5 flex items-center justify-center gap-1.5 rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 active:scale-[0.98] transition whitespace-nowrap shrink-0"
+                >
+                  <Check className="w-4 h-4 shrink-0" />
+                  <span>確定</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setIsTargetMenuOpen((v) => !v)}
+                  aria-expanded={isTargetMenuOpen}
+                  aria-label="反映先レイヤーを切り替え"
+                  title="反映先レイヤー（現在 / 表示中 / 個別）"
+                  className={`min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    isTargetMenuOpen
+                      ? 'bg-zinc-900 text-white'
+                      : isMultiLayerMode
+                        ? 'bg-blue-50 text-blue-700 hover:bg-blue-100/80'
+                        : 'text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900'
+                  }`}
+                >
+                  <Layers className="w-4 h-4 shrink-0" />
+                  <span className="font-mono tabular-nums text-[11px]">
+                    {targetTriggerLabel}
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+                      isTargetMenuOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTargetMenuOpen(false);
+                    onEnterTransform();
+                  }}
+                  title={
+                    targetCount > 1
+                      ? `対象 ${targetCount} 層をまとめて移動・拡大縮小・回転`
+                      : '移動・拡大縮小・回転'
+                  }
+                  aria-label="移動・変形モードに入る"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 active:scale-[0.98] transition whitespace-nowrap shrink-0"
+                >
+                  <Move className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">移動・変形</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTargetMenuOpen(false);
+                    onFillSelection();
+                  }}
+                  title={
+                    isMultiLayerMode
+                      ? '選択範囲を塗りつぶし（現在のレイヤーのみ適用）'
+                      : '選択範囲を現在の色で塗りつぶし'
+                  }
+                  aria-label="選択範囲を塗りつぶし"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <PaintBucket className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">塗り</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTargetMenuOpen(false);
+                    onDuplicateSelection();
+                  }}
+                  title={
+                    targetCount > 1
+                      ? `対象 ${targetCount} 層をまとめて複製して移動`
+                      : '選択範囲を複製して移動'
+                  }
+                  aria-label="選択範囲を複製"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Copy className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">複製</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTargetMenuOpen(false);
+                    onFlipHorizontalInstant();
+                  }}
+                  title={
+                    targetCount > 1
+                      ? `対象 ${targetCount} 層をまとめて左右反転`
+                      : '選択範囲を左右反転'
+                  }
+                  aria-label="左右反転"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FlipHorizontal2 className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">反転</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTargetMenuOpen(false);
+                    onClearSelectionPixels();
+                  }}
+                  title={
+                    targetCount > 1
+                      ? `対象 ${targetCount} 層の選択範囲内を消去 (Delete)`
+                      : '選択範囲内を消去 (Delete)'
+                  }
+                  aria-label="選択範囲内を消去"
+                  className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium text-zinc-700 hover:bg-red-50 hover:text-red-600 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">消去</span>
+                </button>
+
+                <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTargetMenuOpen(false);
+                    onDeselect();
+                  }}
+                  title="選択範囲を解除 (Esc)"
+                  aria-label="選択範囲を解除"
+                  className="min-w-[44px] min-h-[44px] px-2 flex items-center justify-center rounded-xl text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors shrink-0"
+                >
+                  <X className="w-4 h-4 shrink-0" />
+                </button>
+              </>
+            )}
+          </div>
         </div>
       )}
     </>
