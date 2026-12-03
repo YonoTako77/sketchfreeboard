@@ -21,20 +21,25 @@ import {
   GlobalPressureSettings,
   LayerConfig,
   LayerId,
+  MAX_LAYERS,
+  MIN_LAYERS,
   SelectionLayerScope,
   ToolBrushProfileMap,
   ToolType,
   createDefaultCamera,
   createDefaultToolBrushProfiles,
   createNewBoard,
+  createNextLayer,
   getBrushProfileKey,
   isLayerEditable,
+  reindexLayers,
   resolveBoardGridSettings,
   resolveSelectionTargetLayerIds,
   resolveToolBrushProfileMap,
 } from './types/board';
 import {
   deleteBoard,
+  deleteBoardLayerTiles,
   duplicateBoard,
   importBoardsAndTiles,
   listBoards,
@@ -322,6 +327,24 @@ export default function App() {
   const [isDockCollapsed, setIsDockCollapsed] = useState(false);
   const [activePopover, setActivePopover] = useState<DockPopover>(null);
   const [isActivelyDrawing, setIsActivelyDrawing] = useState(false);
+  const finalizeCanvasInteractionsRef = useRef<
+    ((commitDraw?: boolean) => void) | null
+  >(null);
+  const finalizeSinglePointerRef = useRef<
+    | ((
+        pointerId: number,
+        pointerType: string,
+        eventKind:
+          | 'pointerup'
+          | 'pointercancel'
+          | 'lostpointercapture'
+          | 'buttons-released',
+        clientX: number,
+        clientY: number,
+        shiftKey: boolean
+      ) => void)
+    | null
+  >(null);
   const [showBoardDrawer, setShowBoardDrawer] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showShortcutModal, setShowShortcutModal] = useState(false);
@@ -678,10 +701,12 @@ export default function App() {
       }
       if (!mounted) return;
       const target = savedBoards[0];
+      const initialLayerId = target.layers[0]?.id ?? 'layer-1';
       setBoards(savedBoards);
       setActiveBoard(target);
       setCamera(target.camera);
-      setActiveLayerId('layer-1');
+      setActiveLayerId(initialLayerId);
+      setSelectionCustomLayerIds(target.layers.map((l) => l.id));
       await engineRef.current?.loadBoard(target.id);
       if (mounted) {
         requestRender();
@@ -730,9 +755,10 @@ export default function App() {
     };
   }, [requestRender]);
 
-  // Flush dirty tiles when tab hides or page closes
+  // Flush active strokes and dirty tiles when tab hides or page closes
   useEffect(() => {
     const flushAll = () => {
+      finalizeCanvasInteractionsRef.current?.(true);
       void engineRef.current?.flushDirtyTiles();
       const b = activeBoardRef.current;
       if (b) {
@@ -742,10 +768,10 @@ export default function App() {
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') flushAll();
     };
-    window.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', flushAll);
     return () => {
-      window.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', flushAll);
     };
   }, [persistBoardMetadata]);
@@ -991,9 +1017,11 @@ export default function App() {
 
       const target = boards.find((b) => b.id === boardId);
       if (!target) return;
+      const firstLayerId = target.layers[0]?.id ?? 'layer-1';
       setActiveBoard(target);
       setCamera(target.camera);
-      setActiveLayerId('layer-1');
+      setActiveLayerId(firstLayerId);
+      setSelectionCustomLayerIds(target.layers.map((l) => l.id));
       await engine?.loadBoard(target.id);
       requestRender();
     },
@@ -1014,11 +1042,13 @@ export default function App() {
 
     const nextNum = boards.length + 1;
     const fresh = createNewBoard(`ボード ${nextNum}`);
+    const firstLayerId = fresh.layers[0]?.id ?? 'layer-1';
     await saveBoard(fresh);
     setBoards((prev) => [fresh, ...prev]);
     setActiveBoard(fresh);
     setCamera(fresh.camera);
-    setActiveLayerId('layer-1');
+    setActiveLayerId(firstLayerId);
+    setSelectionCustomLayerIds(fresh.layers.map((l) => l.id));
     await engine?.loadBoard(fresh.id);
     requestRender();
     showToast(`${fresh.title} を作成しました`);
@@ -1067,20 +1097,24 @@ export default function App() {
       const remaining = boards.filter((b) => b.id !== boardId);
       if (remaining.length === 0) {
         const fresh = createNewBoard('ボード 1');
+        const firstLayerId = fresh.layers[0]?.id ?? 'layer-1';
         await saveBoard(fresh);
         setBoards([fresh]);
         setActiveBoard(fresh);
         setCamera(fresh.camera);
-        setActiveLayerId('layer-1');
+        setActiveLayerId(firstLayerId);
+        setSelectionCustomLayerIds(fresh.layers.map((l) => l.id));
         await engineRef.current?.loadBoard(fresh.id);
         requestRender();
       } else {
         setBoards(remaining);
         if (activeBoardRef.current?.id === boardId) {
           const next = remaining[0];
+          const firstLayerId = next.layers[0]?.id ?? 'layer-1';
           setActiveBoard(next);
           setCamera(next.camera);
-          setActiveLayerId('layer-1');
+          setActiveLayerId(firstLayerId);
+          setSelectionCustomLayerIds(next.layers.map((l) => l.id));
           await engineRef.current?.loadBoard(next.id);
           requestRender();
         }
@@ -1273,11 +1307,13 @@ export default function App() {
 
       setBoards(refreshedBoards);
       if (targetBoard) {
+        const firstLayerId = targetBoard.layers[0]?.id ?? 'layer-1';
         clearActiveSelection();
         setSelectionLayerScope('active');
         setActiveBoard(targetBoard);
         setCamera(targetBoard.camera);
-        setActiveLayerId('layer-1');
+        setActiveLayerId(firstLayerId);
+        setSelectionCustomLayerIds(targetBoard.layers.map((l) => l.id));
         await engineRef.current?.loadBoard(targetBoard.id);
         requestRender();
       }
@@ -1293,12 +1329,12 @@ export default function App() {
     [clearActiveSelection, flushActiveBoardSnapshot, requestRender, showToast]
   );
 
-  // Fixed 4-Layer mutations (no add or delete!)
+  // Dynamic layer mutations (1 to MAX_LAYERS)
   const updateActiveBoardLayers = useCallback(
     (updater: (layer: LayerConfig) => LayerConfig) => {
       setActiveBoard((prev) => {
         if (!prev) return prev;
-        const nextLayers = prev.layers.map(updater) as BoardRecord['layers'];
+        const nextLayers = prev.layers.map(updater);
         const updated = {...prev, layers: nextLayers, updatedAt: Date.now()};
         scheduleBoardSave(updated, true);
         return updated;
@@ -1307,6 +1343,156 @@ export default function App() {
     },
     [requestRender, scheduleBoardSave]
   );
+
+  const handleAddLayer = useCallback(() => {
+    const board = activeBoardRef.current;
+    if (!board) return;
+    if (board.layers.length >= MAX_LAYERS) {
+      showToast(`レイヤーは最大 ${MAX_LAYERS} 枚まで追加できます`);
+      return;
+    }
+    if (transformSessionRef.current) {
+      commitActiveTransform(true);
+    }
+    const newLayer = createNextLayer(board.layers);
+    const activeIdx = board.layers.findIndex(
+      (l) => l.id === activeLayerIdRef.current
+    );
+    const insertAt = activeIdx >= 0 ? activeIdx + 1 : board.layers.length;
+    const nextLayers = reindexLayers([
+      ...board.layers.slice(0, insertAt),
+      newLayer,
+      ...board.layers.slice(insertAt),
+    ]);
+    const updated: BoardRecord = {
+      ...board,
+      layers: nextLayers,
+      updatedAt: Date.now(),
+    };
+    activeBoardRef.current = updated;
+    setActiveBoard(updated);
+    scheduleBoardSave(updated, true);
+
+    activeLayerIdRef.current = newLayer.id;
+    setActiveLayerId(newLayer.id);
+    if (!pasteTargetManuallySetRef.current) {
+      pasteTargetLayerIdRef.current = newLayer.id;
+      setPasteTargetLayerId(newLayer.id);
+    }
+    setSelectionCustomLayerIds((prev) =>
+      prev.includes(newLayer.id) ? prev : [...prev, newLayer.id]
+    );
+    requestRender();
+    showToast(`${newLayer.name} を追加しました`);
+  }, [commitActiveTransform, requestRender, scheduleBoardSave, showToast]);
+
+  const handleDeleteLayer = useCallback(
+    (id: LayerId) => {
+      const board = activeBoardRef.current;
+      if (!board) return;
+      if (board.layers.length <= MIN_LAYERS) {
+        showToast('最低1枚のレイヤーが必要です');
+        return;
+      }
+      const targetIdx = board.layers.findIndex((l) => l.id === id);
+      if (targetIdx < 0) return;
+      const target = board.layers[targetIdx];
+      if (target.locked) {
+        showToast(`${target.name} はロック中です（解除後に削除できます）`);
+        return;
+      }
+
+      clearImageQueue();
+      if (transformSessionRef.current) {
+        cancelActiveTransform();
+      }
+      clearActiveSelection();
+
+      const remaining = board.layers.filter((l) => l.id !== id);
+      const nextLayers = reindexLayers(remaining);
+      const fallbackLayer =
+        nextLayers[Math.min(targetIdx, nextLayers.length - 1)] ?? nextLayers[0];
+
+      engineRef.current?.deleteLayerTiles(id);
+      void deleteBoardLayerTiles(board.id, id);
+
+      const updated: BoardRecord = {
+        ...board,
+        layers: nextLayers,
+        updatedAt: Date.now(),
+      };
+      activeBoardRef.current = updated;
+      setActiveBoard(updated);
+      scheduleBoardSave(updated, true);
+
+      if (activeLayerIdRef.current === id && fallbackLayer) {
+        activeLayerIdRef.current = fallbackLayer.id;
+        setActiveLayerId(fallbackLayer.id);
+      }
+
+      if (pasteTargetLayerIdRef.current === id && fallbackLayer) {
+        pasteTargetManuallySetRef.current = false;
+        const nextPaste =
+          (isLayerEditable(fallbackLayer)
+            ? fallbackLayer
+            : nextLayers.find((l) => isLayerEditable(l))) ?? fallbackLayer;
+        pasteTargetLayerIdRef.current = nextPaste.id;
+        setPasteTargetLayerId(nextPaste.id);
+      }
+
+      setSelectionCustomLayerIds((prev) => {
+        const filtered = prev.filter((layerId) => layerId !== id);
+        return filtered.length > 0
+          ? filtered
+          : fallbackLayer
+            ? [fallbackLayer.id]
+            : [];
+      });
+
+      requestRender();
+      showToast(`${target.name} を削除しました`);
+    },
+    [
+      cancelActiveTransform,
+      clearActiveSelection,
+      clearImageQueue,
+      requestRender,
+      scheduleBoardSave,
+      showToast,
+    ]
+  );
+
+  const handleMoveLayer = useCallback(
+    (id: LayerId, direction: 'up' | 'down') => {
+      const board = activeBoardRef.current;
+      if (!board) return;
+      const idx = board.layers.findIndex((l) => l.id === id);
+      const targetIdx = direction === 'up' ? idx + 1 : idx - 1;
+      if (idx < 0 || targetIdx < 0 || targetIdx >= board.layers.length) return;
+
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+      const swapped = [...board.layers];
+      const [moved] = swapped.splice(idx, 1);
+      swapped.splice(targetIdx, 0, moved);
+      const nextLayers = reindexLayers(swapped);
+      const updated: BoardRecord = {
+        ...board,
+        layers: nextLayers,
+        updatedAt: Date.now(),
+      };
+      activeBoardRef.current = updated;
+      setActiveBoard(updated);
+      scheduleBoardSave(updated, true);
+      requestRender();
+    },
+    [commitActiveTransform, requestRender, scheduleBoardSave]
+  );
+
+  const handleHasLayerPixels = useCallback((id: LayerId): boolean => {
+    return engineRef.current?.hasLayerPixels(id) ?? false;
+  }, []);
 
   const handleToggleLayerVisibility = useCallback(
     (id: LayerId) => {
@@ -2677,6 +2863,7 @@ export default function App() {
 
   // Undo / Redo actions
   const handleUndo = useCallback(() => {
+    finalizeCanvasInteractionsRef.current?.(true);
     if (transformSessionRef.current) {
       cancelActiveTransform();
       return;
@@ -2687,6 +2874,7 @@ export default function App() {
   }, [cancelActiveTransform, requestRender]);
 
   const handleRedo = useCallback(() => {
+    finalizeCanvasInteractionsRef.current?.(true);
     if (transformSessionRef.current) return;
     if (engineRef.current?.redo()) {
       requestRender();
@@ -2876,25 +3064,29 @@ export default function App() {
         return;
       }
 
-      // 7) Fixed 4-layer direct selection
+      // 7) Direct layer selection (1st-4th layer in stack order)
       if (matchesKeyBinding(e, map.layer1)) {
         e.preventDefault();
-        handleSelectLayer('layer-1');
+        const target = activeBoardRef.current?.layers[0];
+        if (target) handleSelectLayer(target.id);
         return;
       }
       if (matchesKeyBinding(e, map.layer2)) {
         e.preventDefault();
-        handleSelectLayer('layer-2');
+        const target = activeBoardRef.current?.layers[1];
+        if (target) handleSelectLayer(target.id);
         return;
       }
       if (matchesKeyBinding(e, map.layer3)) {
         e.preventDefault();
-        handleSelectLayer('layer-3');
+        const target = activeBoardRef.current?.layers[2];
+        if (target) handleSelectLayer(target.id);
         return;
       }
       if (matchesKeyBinding(e, map.layer4)) {
         e.preventDefault();
-        handleSelectLayer('layer-4');
+        const target = activeBoardRef.current?.layers[3];
+        if (target) handleSelectLayer(target.id);
         return;
       }
 
@@ -2934,6 +3126,7 @@ export default function App() {
 
     const onBlur = () => {
       setSpacePressed(false);
+      finalizeCanvasInteractionsRef.current?.(true);
       lastCursorRef.current.insideCanvas = false;
       setCanvasHoverPointer(false);
       syncBrushCursorElement();
@@ -3079,7 +3272,23 @@ export default function App() {
       return;
     }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    // If a previous single-pointer interaction was left lingering (missed up/cancel),
+    // cleanly finalize it before beginning a new independent action.
+    if (
+      state.mode !== 'idle' &&
+      state.mode !== 'gesture' &&
+      state.primaryPointerId !== null &&
+      state.primaryPointerId !== e.pointerId &&
+      !(e.pointerType === 'touch' && state.primaryPointerType === 'touch')
+    ) {
+      finalizeAllCanvasInteractions(true);
+    }
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if browser/OS rejects capture (e.g. near system edge gesture zone)
+    }
 
     // Auto-close any open popover as soon as user interacts with canvas
     if (activePopover !== null) {
@@ -3316,14 +3525,33 @@ export default function App() {
       setCanvasHoverPointer(isHoverablePointer);
       syncBrushCursorElement();
     }
+    const state = interactionRef.current;
+
+    // If mouse/stylus returned to the canvas after being released outside the viewport,
+    // immediately finalize the active interaction instead of continuing phantom drawing.
+    if (
+      e.pointerType !== 'touch' &&
+      e.buttons === 0 &&
+      state.mode !== 'idle' &&
+      state.primaryPointerId === e.pointerId
+    ) {
+      finalizeSinglePointer(
+        e.pointerId,
+        e.pointerType,
+        'buttons-released',
+        e.clientX,
+        e.clientY,
+        e.shiftKey
+      );
+      return;
+    }
+
     const tracked = activePointersRef.current.get(e.pointerId);
     if (!tracked) return;
 
     tracked.x = e.clientX;
     tracked.y = e.clientY;
     tracked.pressure = e.pressure || 0.5;
-
-    const state = interactionRef.current;
 
     if (state.mode === 'touch-ignored' && state.primaryPointerId === e.pointerId) {
       if (state.ignoredTouchStartScreen) {
@@ -3520,30 +3748,124 @@ export default function App() {
     }
   };
 
-  const finishPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    activePointersRef.current.delete(e.pointerId);
+  const resetInteractionToIdle = () => {
     const state = interactionRef.current;
+    state.mode = 'idle';
+    state.primaryPointerId = null;
+    state.primaryPointerType = null;
+    state.lastPanScreen = null;
+    state.eyedropperStartScreen = null;
+    state.ignoredTouchStartScreen = null;
+    state.ignoredTouchMaxDist = 0;
+    state.gesturePrevMid = null;
+    state.gesturePrevDist = 0;
+    state.gesturePrevAngle = 0;
+    state.fillScreenPoints = [];
+    state.selectStartScreen = null;
+    state.selectScreenPoints = [];
+    setIsActivelyDrawing(false);
+  };
+
+  const finalizeAllCanvasInteractions = (commitDraw = true) => {
+    const state = interactionRef.current;
+    const hasEngineStroke = engineRef.current?.hasActiveStroke() ?? false;
+    const hasTrackedPointers = activePointersRef.current.size > 0;
+    if (state.mode === 'idle' && !hasEngineStroke && !hasTrackedPointers) {
+      setIsActivelyDrawing(false);
+      return;
+    }
+
+    const canvasEl = canvasRef.current;
+    if (canvasEl) {
+      for (const pid of Array.from(activePointersRef.current.keys())) {
+        try {
+          if (canvasEl.hasPointerCapture(pid)) {
+            canvasEl.releasePointerCapture(pid);
+          }
+        } catch {
+          // Ignore if capture was already revoked
+        }
+      }
+    }
+    activePointersRef.current.clear();
+
+    if (state.mode === 'draw' || hasEngineStroke) {
+      if (commitDraw) {
+        engineRef.current?.endStroke();
+      } else {
+        engineRef.current?.abortStroke();
+      }
+      requestRender();
+    }
+    if (state.mode === 'fill-rect' || state.mode === 'fill-lasso') {
+      setFillOverlay(null);
+    }
+    if (state.mode === 'select-draft') {
+      setSelectionDraftScreenPoints(null);
+    }
+    resetInteractionToIdle();
+  };
+
+  const finalizeSinglePointer = (
+    pointerId: number,
+    pointerType: string,
+    eventKind:
+      | 'pointerup'
+      | 'pointercancel'
+      | 'lostpointercapture'
+      | 'buttons-released',
+    clientX: number,
+    clientY: number,
+    shiftKey: boolean
+  ) => {
+    const state = interactionRef.current;
+    const wasTracked = activePointersRef.current.delete(pointerId);
+
+    // Strictly idempotent: skip duplicate completion signals (e.g. pointerup -> lostpointercapture -> window pointerup)
+    if (!wasTracked && state.primaryPointerId !== pointerId) {
+      if (
+        state.mode === 'idle' &&
+        activePointersRef.current.size === 0 &&
+        engineRef.current?.hasActiveStroke()
+      ) {
+        engineRef.current.endStroke();
+        requestRender();
+      }
+      return;
+    }
+
+    const canvasEl = canvasRef.current;
+    if (canvasEl) {
+      try {
+        if (canvasEl.hasPointerCapture(pointerId)) {
+          canvasEl.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore if capture was already released
+      }
+    }
+
     const isPalmDuringPen =
-      e.pointerType === 'touch' &&
+      pointerType === 'touch' &&
       state.primaryPointerId !== null &&
       state.primaryPointerType === 'pen';
     if (!isPalmDuringPen) {
-      if (e.pointerType === 'touch') {
+      if (pointerType === 'touch') {
         lastCursorRef.current.insideCanvas = false;
         lastCursorRef.current.pointerType = 'touch';
         setCanvasHoverPointer(false);
         syncBrushCursorElement();
       } else {
         const insideViewport =
-          e.clientX >= 0 &&
-          e.clientY >= 0 &&
-          e.clientX <= viewportRef.current.vw &&
-          e.clientY <= viewportRef.current.vh;
+          clientX >= 0 &&
+          clientY >= 0 &&
+          clientX <= viewportRef.current.vw &&
+          clientY <= viewportRef.current.vh;
         lastCursorRef.current = {
-          x: e.clientX,
-          y: e.clientY,
+          x: clientX,
+          y: clientY,
           insideCanvas: insideViewport,
-          pointerType: e.pointerType,
+          pointerType,
         };
         setCanvasHoverPointer(insideViewport);
         syncBrushCursorElement();
@@ -3552,8 +3874,7 @@ export default function App() {
 
     if (state.mode === 'gesture') {
       if (getActiveTouchPointers().length < 2) {
-        state.mode = 'idle';
-        state.gesturePrevMid = null;
+        resetInteractionToIdle();
       } else {
         const metrics = getTwoTouchMetrics();
         if (metrics) {
@@ -3565,162 +3886,210 @@ export default function App() {
       return;
     }
 
-    if (state.primaryPointerId !== e.pointerId) return;
+    if (state.primaryPointerId !== pointerId) return;
+
+    const isExplicitRelease =
+      eventKind === 'pointerup' || eventKind === 'buttons-released';
 
     if (state.mode === 'touch-ignored') {
       // Quietly hint once per 12s only when a deliberate 1-finger drag finishes without becoming a 2-finger gesture
       if (
-        e.type === 'pointerup' &&
+        eventKind === 'pointerup' &&
         state.ignoredTouchMaxDist >= 14 &&
         performance.now() - lastStylusHintAtRef.current > 12000
       ) {
         lastStylusHintAtRef.current = performance.now();
         showToast('ペン専用中（指描きはドックのペンボタンをOFF）');
       }
-      state.mode = 'idle';
-      state.primaryPointerId = null;
-      state.primaryPointerType = null;
-      state.ignoredTouchStartScreen = null;
-      state.ignoredTouchMaxDist = 0;
+      resetInteractionToIdle();
       return;
     }
 
     if (state.mode === 'draw') {
+      // Commit drawn stroke cleanly up to the last valid coordinate on release or capture loss
       engineRef.current?.endStroke();
       requestRender();
     } else if (state.mode === 'eyedropper-tap') {
-      const start = state.eyedropperStartScreen;
-      const moved = start
-        ? Math.hypot(e.clientX - start.x, e.clientY - start.y)
-        : 0;
-      if (moved < 18) {
-        performEyedropperPick(e.clientX, e.clientY);
+      if (eventKind === 'pointerup') {
+        const start = state.eyedropperStartScreen;
+        const moved = start
+          ? Math.hypot(clientX - start.x, clientY - start.y)
+          : 0;
+        if (moved < 18) {
+          performEyedropperPick(clientX, clientY);
+        }
       }
-    } else if (state.mode === 'fill-rect' && state.fillScreenPoints.length >= 2) {
-      const [a, b] = state.fillScreenPoints;
-      const rx = Math.min(a.x, b.x);
-      const ry = Math.min(a.y, b.y);
-      const rw = Math.abs(b.x - a.x);
-      const rh = Math.abs(b.y - a.y);
-      if (rw > 3 && rh > 3) {
-        const corners = getScreenRectWorldCorners(
-          rx,
-          ry,
-          rw,
-          rh,
-          viewportRef.current.vw,
-          viewportRef.current.vh,
-          cameraRef.current
+    } else if (state.mode === 'fill-rect') {
+      if (isExplicitRelease && state.fillScreenPoints.length >= 2) {
+        const [a, b] = state.fillScreenPoints;
+        const rx = Math.min(a.x, b.x);
+        const ry = Math.min(a.y, b.y);
+        const rw = Math.abs(b.x - a.x);
+        const rh = Math.abs(b.y - a.y);
+        if (rw > 3 && rh > 3) {
+          const corners = getScreenRectWorldCorners(
+            rx,
+            ry,
+            rw,
+            rh,
+            viewportRef.current.vw,
+            viewportRef.current.vh,
+            cameraRef.current
+          );
+          engineRef.current?.fillPolygon(
+            activeLayerIdRef.current,
+            corners,
+            brushSettingsRef.current.color,
+            brushSettingsRef.current.opacity
+          );
+          requestRender();
+        }
+      }
+      setFillOverlay(null);
+    } else if (state.mode === 'fill-lasso') {
+      if (isExplicitRelease && state.fillScreenPoints.length >= 3) {
+        const worldPts = state.fillScreenPoints.map((pt) =>
+          screenToWorld(
+            pt.x,
+            pt.y,
+            viewportRef.current.vw,
+            viewportRef.current.vh,
+            cameraRef.current
+          )
         );
         engineRef.current?.fillPolygon(
           activeLayerIdRef.current,
-          corners,
+          worldPts,
           brushSettingsRef.current.color,
           brushSettingsRef.current.opacity
         );
         requestRender();
       }
       setFillOverlay(null);
-    } else if (
-      state.mode === 'fill-lasso' &&
-      state.fillScreenPoints.length >= 3
-    ) {
-      const worldPts = state.fillScreenPoints.map((pt) =>
-        screenToWorld(
-          pt.x,
-          pt.y,
-          viewportRef.current.vw,
-          viewportRef.current.vh,
-          cameraRef.current
-        )
-      );
-      engineRef.current?.fillPolygon(
-        activeLayerIdRef.current,
-        worldPts,
-        brushSettingsRef.current.color,
-        brushSettingsRef.current.opacity
-      );
-      requestRender();
-      setFillOverlay(null);
-    } else if (state.mode === 'select-draft' && state.selectStartScreen) {
-      const start = state.selectStartScreen;
-      const end = {x: e.clientX, y: e.clientY};
-      const vwCur = viewportRef.current.vw;
-      const vhCur = viewportRef.current.vh;
-      const camCur = cameraRef.current;
+    } else if (state.mode === 'select-draft') {
+      setSelectionDraftScreenPoints(null);
+      if (isExplicitRelease && state.selectStartScreen) {
+        const start = state.selectStartScreen;
+        const end = {x: clientX, y: clientY};
+        const vwCur = viewportRef.current.vw;
+        const vhCur = viewportRef.current.vh;
+        const camCur = cameraRef.current;
 
-      let worldPts: Point2D[] = [];
-      let isLargeEnough = false;
+        let worldPts: Point2D[] = [];
+        let isLargeEnough = false;
 
-      if (state.selectShape === 'lasso') {
-        if (state.selectScreenPoints.length >= 3) {
-          let minX = Infinity;
-          let minY = Infinity;
-          let maxX = -Infinity;
-          let maxY = -Infinity;
-          for (const p of state.selectScreenPoints) {
-            if (p.x < minX) minX = p.x;
-            if (p.y < minY) minY = p.y;
-            if (p.x > maxX) maxX = p.x;
-            if (p.y > maxY) maxY = p.y;
+        if (state.selectShape === 'lasso') {
+          if (state.selectScreenPoints.length >= 3) {
+            let minX = Infinity;
+            let minY = Infinity;
+            let maxX = -Infinity;
+            let maxY = -Infinity;
+            for (const p of state.selectScreenPoints) {
+              if (p.x < minX) minX = p.x;
+              if (p.y < minY) minY = p.y;
+              if (p.x > maxX) maxX = p.x;
+              if (p.y > maxY) maxY = p.y;
+            }
+            if (maxX - minX >= 6 && maxY - minY >= 6) {
+              isLargeEnough = true;
+              worldPts = state.selectScreenPoints.map((pt) =>
+                screenToWorld(pt.x, pt.y, vwCur, vhCur, camCur)
+              );
+            }
           }
-          if (maxX - minX >= 6 && maxY - minY >= 6) {
+        } else if (state.selectShape === 'rect') {
+          const r = getConstrainedScreenRect(start, end, shiftKey);
+          if (r.w >= 6 && r.h >= 6) {
             isLargeEnough = true;
-            worldPts = state.selectScreenPoints.map((pt) =>
-              screenToWorld(pt.x, pt.y, vwCur, vhCur, camCur)
+            worldPts = buildRectWorldPolygon(
+              start,
+              end,
+              vwCur,
+              vhCur,
+              camCur,
+              shiftKey
+            );
+          }
+        } else {
+          const r = getConstrainedScreenRect(start, end, shiftKey);
+          if (r.w >= 6 && r.h >= 6) {
+            isLargeEnough = true;
+            worldPts = buildEllipseWorldPolygon(
+              start,
+              end,
+              vwCur,
+              vhCur,
+              camCur,
+              shiftKey,
+              96
             );
           }
         }
-      } else if (state.selectShape === 'rect') {
-        const r = getConstrainedScreenRect(start, end, e.shiftKey);
-        if (r.w >= 6 && r.h >= 6) {
-          isLargeEnough = true;
-          worldPts = buildRectWorldPolygon(
-            start,
-            end,
-            vwCur,
-            vhCur,
-            camCur,
-            e.shiftKey
-          );
-        }
-      } else {
-        const r = getConstrainedScreenRect(start, end, e.shiftKey);
-        if (r.w >= 6 && r.h >= 6) {
-          isLargeEnough = true;
-          worldPts = buildEllipseWorldPolygon(
-            start,
-            end,
-            vwCur,
-            vhCur,
-            camCur,
-            e.shiftKey,
-            96
-          );
-        }
-      }
 
-      setSelectionDraftScreenPoints(null);
-      if (isLargeEnough) {
-        const region = createSelectionRegion(state.selectShape, worldPts);
-        applySelectionState(region);
-      } else {
-        // Tiny click outside clears existing selection cleanly
-        applySelectionState(null);
+        if (isLargeEnough) {
+          const region = createSelectionRegion(state.selectShape, worldPts);
+          applySelectionState(region);
+        } else {
+          // Tiny click outside clears existing selection cleanly
+          applySelectionState(null);
+        }
       }
     }
 
-    state.mode = 'idle';
-    state.primaryPointerId = null;
-    state.primaryPointerType = null;
-    state.lastPanScreen = null;
-    state.eyedropperStartScreen = null;
-    state.ignoredTouchStartScreen = null;
-    state.ignoredTouchMaxDist = 0;
-    state.fillScreenPoints = [];
-    state.selectStartScreen = null;
-    state.selectScreenPoints = [];
-    setIsActivelyDrawing(false);
+    resetInteractionToIdle();
+  };
+
+  finalizeCanvasInteractionsRef.current = finalizeAllCanvasInteractions;
+  finalizeSinglePointerRef.current = finalizeSinglePointer;
+
+  // Window-level pointerup / pointercancel safety net for releases outside viewport/iframe
+  useEffect(() => {
+    const onWindowPointerEnd = (ev: PointerEvent) => {
+      if (
+        !activePointersRef.current.has(ev.pointerId) &&
+        interactionRef.current.primaryPointerId !== ev.pointerId
+      ) {
+        return;
+      }
+      finalizeSinglePointerRef.current?.(
+        ev.pointerId,
+        ev.pointerType,
+        ev.type === 'pointercancel' ? 'pointercancel' : 'pointerup',
+        ev.clientX,
+        ev.clientY,
+        ev.shiftKey
+      );
+    };
+    window.addEventListener('pointerup', onWindowPointerEnd);
+    window.addEventListener('pointercancel', onWindowPointerEnd);
+    return () => {
+      window.removeEventListener('pointerup', onWindowPointerEnd);
+      window.removeEventListener('pointercancel', onWindowPointerEnd);
+    };
+  }, []);
+
+  const finishPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    finalizeSinglePointer(
+      e.pointerId,
+      e.pointerType,
+      e.type === 'pointercancel' ? 'pointercancel' : 'pointerup',
+      e.clientX,
+      e.clientY,
+      e.shiftKey
+    );
+  };
+
+  const handleCanvasLostPointerCapture = (
+    e: React.PointerEvent<HTMLCanvasElement>
+  ) => {
+    finalizeSinglePointer(
+      e.pointerId,
+      e.pointerType,
+      'lostpointercapture',
+      e.clientX,
+      e.clientY,
+      e.shiftKey
+    );
   };
 
   // PC Mouse Wheel Zoom (cursor-anchored) & Shift+Wheel Rotation
@@ -3854,6 +4223,22 @@ export default function App() {
         onPointerDown={handleCanvasPointerDown}
         onPointerMove={handleCanvasPointerMove}
         onPointerEnter={(e) => {
+          const state = interactionRef.current;
+          if (
+            e.pointerType !== 'touch' &&
+            e.buttons === 0 &&
+            state.mode !== 'idle' &&
+            state.primaryPointerId === e.pointerId
+          ) {
+            finalizeSinglePointer(
+              e.pointerId,
+              e.pointerType,
+              'buttons-released',
+              e.clientX,
+              e.clientY,
+              e.shiftKey
+            );
+          }
           const isHoverablePointer = e.pointerType !== 'touch';
           lastCursorRef.current = {
             x: e.clientX,
@@ -3871,6 +4256,7 @@ export default function App() {
         }}
         onPointerUp={finishPointer}
         onPointerCancel={finishPointer}
+        onLostPointerCapture={handleCanvasLostPointerCapture}
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
         className={`block w-full h-full touch-canvas ${canvasCursorClass}`}
@@ -4077,6 +4463,10 @@ export default function App() {
           onToggleSelectionCustomLayer={handleToggleSelectionCustomLayer}
           onFillWholeViewport={handleFillWholeViewport}
           onSelectLayer={handleSelectLayer}
+          onAddLayer={handleAddLayer}
+          onDeleteLayer={handleDeleteLayer}
+          onMoveLayer={handleMoveLayer}
+          hasLayerPixels={handleHasLayerPixels}
           onToggleLayerVisibility={handleToggleLayerVisibility}
           onToggleLayerLock={handleToggleLayerLock}
           onChangeLayerOpacity={handleChangeLayerOpacity}

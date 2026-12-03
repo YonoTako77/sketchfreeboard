@@ -101,6 +101,10 @@ interface UnifiedEdgeDockProps {
   onToggleSelectionCustomLayer: (id: LayerId) => void;
   onFillWholeViewport: () => void;
   onSelectLayer: (id: LayerId) => void;
+  onAddLayer: () => void;
+  onDeleteLayer: (id: LayerId) => void;
+  onMoveLayer: (id: LayerId, direction: 'up' | 'down') => void;
+  hasLayerPixels: (id: LayerId) => boolean;
   onToggleLayerVisibility: (id: LayerId) => void;
   onToggleLayerLock: (id: LayerId) => void;
   onChangeLayerOpacity: (id: LayerId, opacity: number) => void;
@@ -281,6 +285,10 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onToggleSelectionCustomLayer,
   onFillWholeViewport,
   onSelectLayer,
+  onAddLayer,
+  onDeleteLayer,
+  onMoveLayer,
+  hasLayerPixels,
   onToggleLayerVisibility,
   onToggleLayerLock,
   onChangeLayerOpacity,
@@ -337,6 +345,19 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
   const togglePopover = (target: Exclude<DockPopover, null>) => {
     onSetActivePopover(activePopover === target ? null : target);
+  };
+
+  const isCompactLayerMode = board.layers.length > 4;
+  const activeLayerPos = Math.max(
+    0,
+    board.layers.findIndex((l) => l.id === activeLayerId)
+  );
+  const activeLayerObj = board.layers[activeLayerPos] ?? board.layers[0];
+  const canStepLayerUp = activeLayerPos < board.layers.length - 1;
+  const canStepLayerDown = activeLayerPos > 0;
+  const stepActiveLayer = (delta: 1 | -1) => {
+    const next = board.layers[activeLayerPos + delta];
+    if (next) onSelectLayer(next.id);
   };
 
   // Collapsed single expand chip on chosen edge
@@ -662,7 +683,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                       </div>
 
                       {selectionLayerScope === 'custom' && (
-                        <div className="space-y-1">
+                        <div className="space-y-1 max-h-[220px] overflow-y-auto pr-0.5">
                           {[...board.layers].reverse().map((layer) => {
                             const editable = isLayerEditable(layer);
                             const checked =
@@ -1243,7 +1264,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             </div>
           )}
 
-          {/* 2) Fixed 4-Layer + Board Background Color & Ruling Lines Panel */}
+          {/* 2) Dynamic Layers + Board Background Color & Ruling Lines Panel */}
           {activePopover === 'layers' && (
             <LayerPanel
               layers={board.layers}
@@ -1251,6 +1272,10 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               backgroundColor={board.backgroundColor}
               grid={resolveBoardGridSettings(board.grid)}
               onSelectLayer={onSelectLayer}
+              onAddLayer={onAddLayer}
+              onDeleteLayer={onDeleteLayer}
+              onMoveLayer={onMoveLayer}
+              hasLayerPixels={hasLayerPixels}
               onToggleVisibility={onToggleLayerVisibility}
               onToggleLock={onToggleLayerLock}
               onChangeOpacity={onChangeLayerOpacity}
@@ -1700,128 +1725,261 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
           <div className={dividerClass} />
 
-          {/* 6. Fixed 4 Layers (Always Immediately Visible!) */}
+          {/* 6. Layer Quick Switcher (1-4 direct buttons; 5+ compact switcher) */}
           {isVertical ? (
             <div
               className="flex flex-col items-center gap-1 shrink-0"
-              aria-label="固定4レイヤー"
+              aria-label="レイヤー切替"
             >
-              <div className="grid grid-cols-2 gap-0.5 p-0.5 rounded-xl bg-zinc-100/90">
-                {board.layers.map((layer) => {
-                  const selected = layer.id === activeLayerId;
-                  return (
-                    <button
-                      key={layer.id}
-                      type="button"
-                      onClick={() => onSelectLayer(layer.id)}
-                      title={`${layer.name}${layer.visible ? '' : '（非表示）'}`}
-                      aria-label={`${layer.name}を選択`}
-                      aria-pressed={selected}
-                      className={`w-[20px] h-[20px] flex items-center justify-center rounded-md text-[10px] font-mono tabular-nums font-semibold transition-colors ${
-                        selected
-                          ? 'bg-zinc-900 text-white shadow-xs'
-                          : layer.visible
-                            ? 'text-zinc-700 hover:bg-white'
-                            : 'text-zinc-400 line-through hover:bg-white/70'
-                      }`}
-                    >
-                      {layer.index}
-                    </button>
-                  );
-                })}
-              </div>
-              <button
-                type="button"
-                onClick={() => togglePopover('layers')}
-                title={`レイヤー詳細・背景カラー (${shortcutHints.toggleLayers})`}
-                aria-label="レイヤー詳細・背景カラーを開く"
-                aria-expanded={activePopover === 'layers'}
-                className={`w-[42px] h-[34px] flex items-center justify-center rounded-xl transition-colors ${
-                  activePopover === 'layers'
-                    ? 'bg-zinc-900 text-white'
-                    : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
-                }`}
-              >
-                <Layers className="w-[17px] h-[17px]" />
-              </button>
+              {isCompactLayerMode ? (
+                <div className="flex flex-col items-center gap-0.5 p-0.5 rounded-xl bg-zinc-100/90 w-[44px]">
+                  <button
+                    type="button"
+                    disabled={!canStepLayerUp}
+                    onClick={() => stepActiveLayer(1)}
+                    title="1つ上のレイヤーへ"
+                    aria-label="1つ上のレイヤーへ切替"
+                    className="w-full h-[20px] flex items-center justify-center rounded-md text-zinc-700 hover:bg-white disabled:opacity-30 transition-colors"
+                  >
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => togglePopover('layers')}
+                    title={`${activeLayerObj?.name ?? 'レイヤー'} (${activeLayerObj?.index ?? 1}/${board.layers.length}) · タップでレイヤー一覧`}
+                    aria-label="レイヤー一覧を開く"
+                    aria-expanded={activePopover === 'layers'}
+                    className={`w-full py-1 flex flex-col items-center justify-center rounded-lg transition-colors ${
+                      activePopover === 'layers'
+                        ? 'bg-zinc-900 text-white'
+                        : 'bg-white text-zinc-900 shadow-xs hover:bg-zinc-50'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5 shrink-0" />
+                    <span className="text-[10px] font-mono tabular-nums font-semibold leading-none mt-0.5">
+                      {activeLayerObj?.index ?? 1}/{board.layers.length}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canStepLayerDown}
+                    onClick={() => stepActiveLayer(-1)}
+                    title="1つ下のレイヤーへ"
+                    aria-label="1つ下のレイヤーへ切替"
+                    className="w-full h-[20px] flex items-center justify-center rounded-md text-zinc-700 hover:bg-white disabled:opacity-30 transition-colors"
+                  >
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div
+                    className={`grid ${
+                      board.layers.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+                    } gap-0.5 p-0.5 rounded-xl bg-zinc-100/90`}
+                  >
+                    {board.layers.map((layer) => {
+                      const selected = layer.id === activeLayerId;
+                      return (
+                        <button
+                          key={layer.id}
+                          type="button"
+                          onClick={() => onSelectLayer(layer.id)}
+                          title={`${layer.name}${layer.visible ? '' : '（非表示）'}`}
+                          aria-label={`${layer.name}を選択`}
+                          aria-pressed={selected}
+                          className={`${
+                            board.layers.length === 1
+                              ? 'w-[36px] h-[22px]'
+                              : 'w-[20px] h-[20px]'
+                          } flex items-center justify-center rounded-md text-[10px] font-mono tabular-nums font-semibold transition-colors ${
+                            selected
+                              ? 'bg-zinc-900 text-white shadow-xs'
+                              : layer.visible
+                                ? 'text-zinc-700 hover:bg-white'
+                                : 'text-zinc-400 line-through hover:bg-white/70'
+                          }`}
+                        >
+                          {layer.index}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => togglePopover('layers')}
+                    title={`レイヤー詳細・背景カラー (${shortcutHints.toggleLayers})`}
+                    aria-label="レイヤー詳細・背景カラーを開く"
+                    aria-expanded={activePopover === 'layers'}
+                    className={`w-[42px] h-[34px] flex items-center justify-center rounded-xl transition-colors ${
+                      activePopover === 'layers'
+                        ? 'bg-zinc-900 text-white'
+                        : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+                    }`}
+                  >
+                    <Layers className="w-[17px] h-[17px]" />
+                  </button>
+                </>
+              )}
             </div>
           ) : (
-            <div className="flex items-center gap-0.5 shrink-0" aria-label="固定4レイヤー">
-              {/* Compact 2x2 visual 4-layer indicator on narrow mobile (< sm) */}
-              <button
-                type="button"
-                onClick={() => togglePopover('layers')}
-                title={`固定4レイヤー・背景カラー (${shortcutHints.toggleLayers})`}
-                aria-label="固定4レイヤー詳細を開く"
-                aria-expanded={activePopover === 'layers'}
-                className={`sm:hidden grid grid-cols-2 gap-0.5 p-1 rounded-xl border transition-colors ${
-                  activePopover === 'layers'
-                    ? 'bg-zinc-900 border-zinc-900'
-                    : 'bg-zinc-100/90 border-transparent hover:bg-zinc-200/70'
-                }`}
-              >
-                {board.layers.map((layer) => {
-                  const selected = layer.id === activeLayerId;
-                  return (
-                    <span
-                      key={layer.id}
-                      className={`w-[16px] h-[16px] flex items-center justify-center rounded-[4px] text-[9px] font-mono tabular-nums font-semibold ${
-                        selected
-                          ? activePopover === 'layers'
-                            ? 'bg-white text-zinc-900'
-                            : 'bg-zinc-900 text-white'
-                          : activePopover === 'layers'
-                            ? 'text-zinc-400'
-                            : layer.visible
-                              ? 'text-zinc-700'
-                              : 'text-zinc-400 line-through'
-                      }`}
-                    >
-                      {layer.index}
+            <div
+              className="flex items-center gap-0.5 shrink-0"
+              aria-label="レイヤー切替"
+            >
+              {isCompactLayerMode ? (
+                <>
+                  {/* Compact mobile trigger (< sm) for 5+ layers */}
+                  <button
+                    type="button"
+                    onClick={() => togglePopover('layers')}
+                    title={`${activeLayerObj?.name ?? 'レイヤー'} (${activeLayerObj?.index ?? 1}/${board.layers.length}) · レイヤー一覧 (${shortcutHints.toggleLayers})`}
+                    aria-label="レイヤー一覧を開く"
+                    aria-expanded={activePopover === 'layers'}
+                    className={`sm:hidden h-[38px] px-2 flex items-center justify-center gap-1 rounded-xl border transition-colors whitespace-nowrap shrink-0 ${
+                      activePopover === 'layers'
+                        ? 'bg-zinc-900 text-white border-zinc-900'
+                        : 'bg-zinc-100/90 text-zinc-900 border-transparent hover:bg-zinc-200/70'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5 shrink-0" />
+                    <span className="text-[11px] font-mono tabular-nums font-semibold">
+                      L{activeLayerObj?.index ?? 1}/{board.layers.length}
                     </span>
-                  );
-                })}
-              </button>
+                  </button>
 
-              {/* Direct 1-4 buttons + detail button on tablet/desktop horizontal (sm:+) */}
-              <div className="hidden sm:flex items-center gap-0.5 bg-zinc-100/90 p-0.5 rounded-xl">
-                {board.layers.map((layer) => {
-                  const selected = layer.id === activeLayerId;
-                  return (
+                  {/* Compact desktop/tablet switcher (sm:+) for 5+ layers */}
+                  <div className="hidden sm:flex items-center gap-0.5 bg-zinc-100/90 p-0.5 rounded-xl">
                     <button
-                      key={layer.id}
                       type="button"
-                      onClick={() => onSelectLayer(layer.id)}
-                      title={`${layer.name}${layer.visible ? '' : '（非表示）'}`}
-                      aria-label={`${layer.name}を選択`}
-                      aria-pressed={selected}
-                      className={`w-[28px] h-[34px] flex items-center justify-center rounded-lg text-xs font-mono tabular-nums font-semibold transition-colors ${
-                        selected
+                      disabled={!canStepLayerDown}
+                      onClick={() => stepActiveLayer(-1)}
+                      title="1つ下のレイヤーへ"
+                      aria-label="1つ下のレイヤーへ切替"
+                      className="w-[26px] h-[34px] flex items-center justify-center rounded-lg text-zinc-700 hover:bg-white disabled:opacity-30 transition-colors"
+                    >
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => togglePopover('layers')}
+                      title={`${activeLayerObj?.name ?? 'レイヤー'} (${activeLayerObj?.index ?? 1}/${board.layers.length}) · レイヤー一覧 (${shortcutHints.toggleLayers})`}
+                      aria-label="レイヤー一覧を開く"
+                      aria-expanded={activePopover === 'layers'}
+                      className={`h-[34px] px-2.5 flex items-center justify-center gap-1.5 rounded-lg transition-colors whitespace-nowrap ${
+                        activePopover === 'layers'
                           ? 'bg-zinc-900 text-white shadow-xs'
-                          : layer.visible
-                            ? 'text-zinc-700 hover:bg-white'
-                            : 'text-zinc-400 line-through hover:bg-white/70'
+                          : 'bg-white text-zinc-900 shadow-xs hover:bg-zinc-50'
                       }`}
                     >
-                      {layer.index}
+                      <Layers className="w-3.5 h-3.5 shrink-0" />
+                      <span
+                        className={`text-xs font-mono tabular-nums font-semibold ${
+                          activeLayerObj && !activeLayerObj.visible
+                            ? 'line-through opacity-60'
+                            : ''
+                        }`}
+                      >
+                        L{activeLayerObj?.index ?? 1}/{board.layers.length}
+                      </span>
                     </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={() => togglePopover('layers')}
-                  title={`レイヤー詳細・背景カラー (${shortcutHints.toggleLayers})`}
-                  aria-label="レイヤー詳細・背景カラーを開く"
-                  aria-expanded={activePopover === 'layers'}
-                  className={`w-[34px] h-[34px] flex items-center justify-center rounded-lg transition-colors ${
-                    activePopover === 'layers'
-                      ? 'bg-white text-zinc-900 shadow-xs'
-                      : 'text-zinc-600 hover:text-zinc-900 hover:bg-white'
-                  }`}
-                >
-                  <Layers className="w-4 h-4" />
-                </button>
-              </div>
+                    <button
+                      type="button"
+                      disabled={!canStepLayerUp}
+                      onClick={() => stepActiveLayer(1)}
+                      title="1つ上のレイヤーへ"
+                      aria-label="1つ上のレイヤーへ切替"
+                      className="w-[26px] h-[34px] flex items-center justify-center rounded-lg text-zinc-700 hover:bg-white disabled:opacity-30 transition-colors"
+                    >
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {/* Compact 2x2 visual indicator on narrow mobile (< sm) for 1-4 layers */}
+                  <button
+                    type="button"
+                    onClick={() => togglePopover('layers')}
+                    title={`レイヤー・背景カラー (${shortcutHints.toggleLayers})`}
+                    aria-label="レイヤー詳細を開く"
+                    aria-expanded={activePopover === 'layers'}
+                    className={`sm:hidden grid ${
+                      board.layers.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+                    } gap-0.5 p-1 rounded-xl border transition-colors ${
+                      activePopover === 'layers'
+                        ? 'bg-zinc-900 border-zinc-900'
+                        : 'bg-zinc-100/90 border-transparent hover:bg-zinc-200/70'
+                    }`}
+                  >
+                    {board.layers.map((layer) => {
+                      const selected = layer.id === activeLayerId;
+                      return (
+                        <span
+                          key={layer.id}
+                          className={`${
+                            board.layers.length === 1
+                              ? 'w-[28px] h-[28px] text-[11px]'
+                              : 'w-[16px] h-[16px] text-[9px]'
+                          } flex items-center justify-center rounded-[4px] font-mono tabular-nums font-semibold ${
+                            selected
+                              ? activePopover === 'layers'
+                                ? 'bg-white text-zinc-900'
+                                : 'bg-zinc-900 text-white'
+                              : activePopover === 'layers'
+                                ? 'text-zinc-400'
+                                : layer.visible
+                                  ? 'text-zinc-700'
+                                  : 'text-zinc-400 line-through'
+                          }`}
+                        >
+                          {layer.index}
+                        </span>
+                      );
+                    })}
+                  </button>
+
+                  {/* Direct 1-N buttons + detail button on tablet/desktop horizontal (sm:+) */}
+                  <div className="hidden sm:flex items-center gap-0.5 bg-zinc-100/90 p-0.5 rounded-xl">
+                    {board.layers.map((layer) => {
+                      const selected = layer.id === activeLayerId;
+                      return (
+                        <button
+                          key={layer.id}
+                          type="button"
+                          onClick={() => onSelectLayer(layer.id)}
+                          title={`${layer.name}${layer.visible ? '' : '（非表示）'}`}
+                          aria-label={`${layer.name}を選択`}
+                          aria-pressed={selected}
+                          className={`w-[28px] h-[34px] flex items-center justify-center rounded-lg text-xs font-mono tabular-nums font-semibold transition-colors ${
+                            selected
+                              ? 'bg-zinc-900 text-white shadow-xs'
+                              : layer.visible
+                                ? 'text-zinc-700 hover:bg-white'
+                                : 'text-zinc-400 line-through hover:bg-white/70'
+                          }`}
+                        >
+                          {layer.index}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={() => togglePopover('layers')}
+                      title={`レイヤー詳細・背景カラー (${shortcutHints.toggleLayers})`}
+                      aria-label="レイヤー詳細・背景カラーを開く"
+                      aria-expanded={activePopover === 'layers'}
+                      className={`w-[34px] h-[34px] flex items-center justify-center rounded-lg transition-colors ${
+                        activePopover === 'layers'
+                          ? 'bg-white text-zinc-900 shadow-xs'
+                          : 'text-zinc-600 hover:text-zinc-900 hover:bg-white'
+                      }`}
+                    >
+                      <Layers className="w-4 h-4" />
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           )}
 

@@ -4,8 +4,8 @@ import {
   LayerId,
   TileRecord,
   createDefaultCamera,
-  createDefaultLayers,
   createNewBoard,
+  normalizeLayersList,
 } from '../types/board';
 
 const DB_NAME = 'shiroboard-offline-db';
@@ -81,11 +81,6 @@ export async function listBoards(): Promise<BoardRecord[]> {
 }
 
 function normalizeBoardRecord(board: BoardRecord): BoardRecord {
-  const defaults = createDefaultLayers();
-  const layers =
-    Array.isArray(board.layers) && board.layers.length === 4
-      ? board.layers
-      : defaults;
   return {
     ...board,
     camera: board.camera ?? createDefaultCamera(),
@@ -94,7 +89,7 @@ function normalizeBoardRecord(board: BoardRecord): BoardRecord {
       board.backgroundColor.trim().length > 0
         ? board.backgroundColor
         : DEFAULT_CANVAS_BG,
-    layers: layers as BoardRecord['layers'],
+    layers: normalizeLayersList(board.layers),
   };
 }
 
@@ -138,6 +133,40 @@ export async function deleteBoard(boardId: string): Promise<void> {
       }
     };
 
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function deleteBoardLayerTiles(
+  boardId: string,
+  layerId: LayerId
+): Promise<void> {
+  const db = await openDb();
+  if (!db) {
+    for (const [key, tile] of memoryTiles.entries()) {
+      if (tile.boardId === boardId && tile.layerId === layerId) {
+        memoryTiles.delete(key);
+      }
+    }
+    return;
+  }
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_TILES, 'readwrite');
+    const tileStore = tx.objectStore(STORE_TILES);
+    const idx = tileStore.index('boardId');
+    const cursorReq = idx.openCursor(IDBKeyRange.only(boardId));
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (cursor) {
+        const rec = cursor.value as TileRecord;
+        if (rec.layerId === layerId) {
+          cursor.delete();
+        }
+        cursor.continue();
+      }
+    };
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });

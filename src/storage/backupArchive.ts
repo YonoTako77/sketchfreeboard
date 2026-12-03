@@ -5,7 +5,6 @@ import {
   CameraState,
   DEFAULT_CANVAS_BG,
   DockPosition,
-  FIXED_LAYER_IDS,
   GlobalPressureSettings,
   LayerConfig,
   LayerId,
@@ -13,7 +12,8 @@ import {
   ToolBrushProfileMap,
   createDefaultCamera,
   createDefaultGridSettings,
-  createDefaultLayers,
+  isSafeLayerId,
+  normalizeLayersList,
   resolveToolBrushProfileMap,
 } from '../types/board';
 import {resolveGlobalPressureSettings} from '../engine/strokeDynamics';
@@ -81,8 +81,6 @@ const VALID_DOCK_POSITIONS: ReadonlySet<DockPosition> = new Set([
   'right',
 ]);
 
-const VALID_LAYER_IDS: ReadonlySet<string> = new Set(FIXED_LAYER_IDS);
-
 function isSafeHexColor(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -115,44 +113,8 @@ function sanitizeCamera(raw: unknown): CameraState {
   };
 }
 
-function sanitizeLayers(
-  raw: unknown
-): [LayerConfig, LayerConfig, LayerConfig, LayerConfig] {
-  const defaults = createDefaultLayers();
-  if (!Array.isArray(raw)) return defaults;
-
-  const byId = new Map<string, Record<string, unknown>>();
-  for (const item of raw) {
-    if (item && typeof item === 'object') {
-      const rec = item as Record<string, unknown>;
-      if (typeof rec.id === 'string' && VALID_LAYER_IDS.has(rec.id)) {
-        byId.set(rec.id, rec);
-      }
-    }
-  }
-
-  return defaults.map((defLayer) => {
-    const candidate = byId.get(defLayer.id);
-    if (!candidate) return defLayer;
-    const name =
-      typeof candidate.name === 'string' && candidate.name.trim().length > 0
-        ? candidate.name.trim().slice(0, 40)
-        : defLayer.name;
-    return {
-      id: defLayer.id,
-      index: defLayer.index,
-      name,
-      visible:
-        typeof candidate.visible === 'boolean'
-          ? candidate.visible
-          : defLayer.visible,
-      locked:
-        typeof candidate.locked === 'boolean'
-          ? candidate.locked
-          : Boolean(defLayer.locked),
-      opacity: clampFinite(candidate.opacity, 0, 1, defLayer.opacity),
-    };
-  }) as [LayerConfig, LayerConfig, LayerConfig, LayerConfig];
+function sanitizeLayers(raw: unknown): LayerConfig[] {
+  return normalizeLayersList(raw);
 }
 
 function sanitizeGridSettings(raw: unknown): BoardGridSettings {
@@ -411,7 +373,10 @@ export async function inspectBackupArchive(file: File): Promise<BackupPreview> {
     ) {
       throw new Error('タイル索引のボード参照が不正です');
     }
-    if (typeof layerId !== 'string' || !VALID_LAYER_IDS.has(layerId)) {
+    if (
+      !isSafeLayerId(layerId) ||
+      !boards[boardIndex].layers.some((l) => l.id === layerId)
+    ) {
       throw new Error('タイル索引のレイヤーIDが不正です');
     }
     if (

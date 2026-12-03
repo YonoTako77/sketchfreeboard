@@ -1,6 +1,10 @@
 import React, {useState} from 'react';
+import {createPortal} from 'react-dom';
 import {
+  AlertTriangle,
   AlignJustify,
+  ArrowDown,
+  ArrowUp,
   Check,
   Eye,
   EyeOff,
@@ -10,6 +14,7 @@ import {
   Lock,
   LockOpen,
   Pencil,
+  Plus,
   Trash2,
   X,
 } from 'lucide-react';
@@ -20,6 +25,8 @@ import {
   GRID_COLOR_PRESETS,
   LayerConfig,
   LayerId,
+  MAX_LAYERS,
+  MIN_LAYERS,
   isLayerEditable,
 } from '../types/board';
 
@@ -34,11 +41,15 @@ const GRID_TYPE_OPTIONS: ReadonlyArray<{
 ];
 
 interface LayerPanelProps {
-  layers: [LayerConfig, LayerConfig, LayerConfig, LayerConfig];
+  layers: readonly LayerConfig[];
   activeLayerId: LayerId;
   backgroundColor: string;
   grid: BoardGridSettings;
   onSelectLayer: (id: LayerId) => void;
+  onAddLayer: () => void;
+  onDeleteLayer: (id: LayerId) => void;
+  onMoveLayer: (id: LayerId, direction: 'up' | 'down') => void;
+  hasLayerPixels: (id: LayerId) => boolean;
   onToggleVisibility: (id: LayerId) => void;
   onToggleLock: (id: LayerId) => void;
   onChangeOpacity: (id: LayerId, opacity: number) => void;
@@ -57,6 +68,10 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   backgroundColor,
   grid,
   onSelectLayer,
+  onAddLayer,
+  onDeleteLayer,
+  onMoveLayer,
+  hasLayerPixels,
   onToggleVisibility,
   onToggleLock,
   onChangeOpacity,
@@ -71,13 +86,27 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   const [editingId, setEditingId] = useState<LayerId | null>(null);
   const [draftName, setDraftName] = useState('');
   const [confirmClearId, setConfirmClearId] = useState<LayerId | null>(null);
+  const [deleteConfirmLayerId, setDeleteConfirmLayerId] =
+    useState<LayerId | null>(null);
   const [dragOverLayerId, setDragOverLayerId] = useState<LayerId | null>(null);
 
-  // Display top-to-bottom: Layer 4 -> Layer 3 -> Layer 2 -> Layer 1
+  // Display top-to-bottom: Top layer (N) -> ... -> Bottom layer (1)
   const orderedLayers = [...layers].reverse();
   const activeLayer =
     layers.find((l) => l.id === activeLayerId) ?? layers[0];
+  const activeLayerIdx = layers.findIndex((l) => l.id === activeLayer.id);
   const activeLayerEditable = isLayerEditable(activeLayer);
+  const canAddLayer = layers.length < MAX_LAYERS;
+  const canMoveUp = activeLayerIdx >= 0 && activeLayerIdx < layers.length - 1;
+  const canMoveDown = activeLayerIdx > 0;
+  const canDeleteActive =
+    layers.length > MIN_LAYERS && !Boolean(activeLayer.locked);
+  const deleteTargetLayer = deleteConfirmLayerId
+    ? layers.find((l) => l.id === deleteConfirmLayerId) ?? null
+    : null;
+  const deleteTargetHasPixels = deleteTargetLayer
+    ? hasLayerPixels(deleteTargetLayer.id)
+    : false;
 
   const startEditing = (layer: LayerConfig) => {
     setEditingId(layer.id);
@@ -95,29 +124,55 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
 
   return (
     <div className="w-[288px] sm:w-[304px] max-h-[calc(100dvh-148px)] overflow-y-auto rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/8 p-4 text-zinc-900">
-      <div className="flex items-center justify-between pb-3 border-b border-zinc-100">
-        <div>
-          <h2 className="text-sm font-semibold tracking-tight text-zinc-900">
-            レイヤー
-          </h2>
-          <p className="text-[11px] text-zinc-500 mt-0.5">
-            固定 4 層 · 各層へ画像を挿入・ドロップ可
+      <div className="flex items-center justify-between gap-2 pb-3 border-b border-zinc-100">
+        <div className="min-w-0">
+          <div className="flex items-baseline gap-2">
+            <h2 className="text-sm font-semibold tracking-tight text-zinc-900">
+              レイヤー
+            </h2>
+            <span className="text-[11px] font-mono tabular-nums text-zinc-500">
+              {layers.length} / {MAX_LAYERS}
+            </span>
+          </div>
+          <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
+            各層へ画像を挿入・ドロップ可
           </p>
         </div>
-        {onClose && (
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={onClose}
-            aria-label="レイヤーパネルを閉じる"
-            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 transition-colors"
+            disabled={!canAddLayer}
+            onClick={onAddLayer}
+            title={
+              canAddLayer
+                ? '新しいレイヤーを上に追加'
+                : `レイヤーは最大 ${MAX_LAYERS} 枚までです`
+            }
+            aria-label="新しいレイヤーを追加"
+            className={`min-h-[36px] px-2.5 flex items-center justify-center gap-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              canAddLayer
+                ? 'bg-zinc-900 text-white hover:bg-zinc-800 active:scale-[0.98]'
+                : 'bg-zinc-100 text-zinc-400 cursor-not-allowed'
+            }`}
           >
-            <X className="w-4 h-4" />
+            <Plus className="w-3.5 h-3.5 shrink-0" />
+            <span>追加</span>
           </button>
-        )}
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="レイヤーパネルを閉じる"
+              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Fixed 4 layers stack (top to bottom) */}
-      <div className="mt-2.5 flex flex-col gap-1.5">
+      {/* Dynamic layers stack (top to bottom, scrollable for 5+ layers) */}
+      <div className="mt-2.5 flex flex-col gap-1.5 max-h-[264px] overflow-y-auto pr-0.5">
         {orderedLayers.map((layer) => {
           const isActive = layer.id === activeLayerId;
           const isEditing = editingId === layer.id;
@@ -355,8 +410,75 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
         })}
       </div>
 
+      {/* Selected Layer Order & Delete Controls */}
+      <div className="mt-2.5 pt-2.5 border-t border-zinc-100">
+        <div className="grid grid-cols-3 gap-1.5">
+          <button
+            type="button"
+            disabled={!canMoveUp}
+            onClick={() => onMoveLayer(activeLayer.id, 'up')}
+            title={
+              canMoveUp
+                ? `${activeLayer.name}を1つ上に移動`
+                : '最上位のレイヤーです'
+            }
+            aria-label="選択レイヤーを1つ上に移動"
+            className={`min-h-[38px] px-2 flex items-center justify-center gap-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+              canMoveUp
+                ? 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 active:scale-[0.98]'
+                : 'border-zinc-100 bg-zinc-50 text-zinc-300 cursor-not-allowed'
+            }`}
+          >
+            <ArrowUp className="w-3.5 h-3.5 shrink-0" />
+            <span>上へ</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!canMoveDown}
+            onClick={() => onMoveLayer(activeLayer.id, 'down')}
+            title={
+              canMoveDown
+                ? `${activeLayer.name}を1つ下に移動`
+                : '最下位のレイヤーです'
+            }
+            aria-label="選択レイヤーを1つ下に移動"
+            className={`min-h-[38px] px-2 flex items-center justify-center gap-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+              canMoveDown
+                ? 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 active:scale-[0.98]'
+                : 'border-zinc-100 bg-zinc-50 text-zinc-300 cursor-not-allowed'
+            }`}
+          >
+            <ArrowDown className="w-3.5 h-3.5 shrink-0" />
+            <span>下へ</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!canDeleteActive}
+            onClick={() => setDeleteConfirmLayerId(activeLayer.id)}
+            title={
+              layers.length <= MIN_LAYERS
+                ? '最低1枚のレイヤーが必要です'
+                : activeLayer.locked
+                  ? 'ロック中のため削除できません'
+                  : `${activeLayer.name}を削除`
+            }
+            aria-label="選択レイヤーを削除"
+            className={`min-h-[38px] px-2 flex items-center justify-center gap-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+              canDeleteActive
+                ? 'border-zinc-200 bg-white text-zinc-700 hover:text-red-600 hover:border-red-200 hover:bg-red-50/50 active:scale-[0.98]'
+                : 'border-zinc-100 bg-zinc-50 text-zinc-300 cursor-not-allowed'
+            }`}
+          >
+            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+            <span>削除</span>
+          </button>
+        </div>
+      </div>
+
       {/* Selected Layer Opacity & Clear Controls */}
-      <div className="mt-3.5 pt-3 border-t border-zinc-100 space-y-3">
+      <div className="mt-3 pt-3 border-t border-zinc-100 space-y-3">
         <div>
           <div className="flex items-center justify-between text-xs mb-1.5">
             <span className="text-zinc-600 font-medium truncate pr-2">
@@ -640,6 +762,90 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* Delete Layer Confirmation Dialog (Portal to body to avoid popover clipping) */}
+      {deleteTargetLayer &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-layer-dialog-title"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => setDeleteConfirmLayerId(null)}
+            className="fixed inset-0 z-50 bg-zinc-950/40 backdrop-blur-[2px] flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-[344px] rounded-2xl bg-white border border-zinc-200 shadow-2xl shadow-zinc-950/20 p-5 text-zinc-900 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <h3
+                    id="delete-layer-dialog-title"
+                    className="text-sm font-semibold text-zinc-900"
+                  >
+                    レイヤーを削除しますか？
+                  </h3>
+                  <div className="flex items-center gap-1.5 text-xs text-zinc-600">
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-800 font-mono tabular-nums text-[11px] font-semibold shrink-0">
+                      L{deleteTargetLayer.index}
+                    </span>
+                    <span className="font-medium truncate">
+                      {deleteTargetLayer.name}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDeleteConfirmLayerId(null)}
+                  aria-label="閉じる"
+                  className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100 transition-colors shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {deleteTargetHasPixels ? (
+                <div className="flex items-start gap-2.5 rounded-xl bg-red-50 border border-red-200/80 p-3 text-red-800">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <p className="text-xs leading-relaxed">
+                    このレイヤーには描画データがあります。削除すると描画内容も完全に消去され、元に戻せません。
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-xl bg-zinc-50 border border-zinc-200/80 p-3 text-zinc-600">
+                  <p className="text-xs leading-relaxed">
+                    このレイヤーは空です。削除しても他のレイヤーの描画には影響しません。
+                  </p>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDeleteConfirmLayerId(null)}
+                  className="min-h-[42px] px-3 rounded-xl border border-zinc-200 bg-white text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition-colors"
+                >
+                  キャンセル
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetId = deleteTargetLayer.id;
+                    setDeleteConfirmLayerId(null);
+                    setConfirmClearId(null);
+                    onDeleteLayer(targetId);
+                  }}
+                  className="min-h-[42px] px-3 rounded-xl bg-red-600 text-xs font-semibold text-white hover:bg-red-700 active:scale-[0.99] transition-colors"
+                >
+                  レイヤーを削除
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

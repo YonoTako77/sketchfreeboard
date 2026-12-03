@@ -33,7 +33,7 @@ export type ShortcutActionId =
 export type ShortcutCategory =
   | 'スポイト・ブラシ'
   | '描画ツール'
-  | '固定4レイヤー'
+  | 'レイヤー'
   | 'キャンバス操作'
   | '編集・保存';
 
@@ -177,7 +177,7 @@ function resolveEventLogicalKey(e: KeyboardEvent): string | null {
 export const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = [
   'スポイト・ブラシ',
   '描画ツール',
-  '固定4レイヤー',
+  'レイヤー',
   'キャンバス操作',
   '編集・保存',
 ] as const;
@@ -252,31 +252,31 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
   },
   {
     id: 'layer1',
-    category: '固定4レイヤー',
-    label: 'レイヤー 1 を選択',
+    category: 'レイヤー',
+    label: '1番目のレイヤーを選択',
     defaultBinding: {code: 'Digit1', key: '1', mod: false, shift: false, alt: false},
   },
   {
     id: 'layer2',
-    category: '固定4レイヤー',
-    label: 'レイヤー 2 を選択',
+    category: 'レイヤー',
+    label: '2番目のレイヤーを選択',
     defaultBinding: {code: 'Digit2', key: '2', mod: false, shift: false, alt: false},
   },
   {
     id: 'layer3',
-    category: '固定4レイヤー',
-    label: 'レイヤー 3 を選択',
+    category: 'レイヤー',
+    label: '3番目のレイヤーを選択',
     defaultBinding: {code: 'Digit3', key: '3', mod: false, shift: false, alt: false},
   },
   {
     id: 'layer4',
-    category: '固定4レイヤー',
-    label: 'レイヤー 4 を選択',
+    category: 'レイヤー',
+    label: '4番目のレイヤーを選択',
     defaultBinding: {code: 'Digit4', key: '4', mod: false, shift: false, alt: false},
   },
   {
     id: 'toggleLayers',
-    category: '固定4レイヤー',
+    category: 'レイヤー',
     label: 'レイヤー詳細パネルを開閉',
     defaultBinding: {code: 'KeyL', key: 'L', mod: false, shift: false, alt: false},
   },

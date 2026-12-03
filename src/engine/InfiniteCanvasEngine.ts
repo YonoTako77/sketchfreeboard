@@ -5,7 +5,6 @@ import {
   CropRectScreen,
   ExportFormat,
   EyedropperSource,
-  FIXED_LAYER_IDS,
   GlobalPressureSettings,
   LayerConfig,
   LayerId,
@@ -307,9 +306,15 @@ export class InfiniteCanvasEngine {
 
   private resetLayerMaps(): void {
     this.layerTiles.clear();
-    for (const id of FIXED_LAYER_IDS) {
-      this.layerTiles.set(id, new Map());
+  }
+
+  private ensureLayerMap(layerId: LayerId): Map<string, HTMLCanvasElement> {
+    let map = this.layerTiles.get(layerId);
+    if (!map) {
+      map = new Map();
+      this.layerTiles.set(layerId, map);
     }
+    return map;
   }
 
   public getBoardId(): string {
@@ -358,10 +363,8 @@ export class InfiniteCanvasEngine {
             ctx.drawImage(bitmap, 0, 0);
           }
           bitmap.close();
-          const layerMap = this.layerTiles.get(rec.layerId);
-          if (layerMap) {
-            layerMap.set(tileLocalKey(rec.tx, rec.ty), canvas);
-          }
+          const layerMap = this.ensureLayerMap(rec.layerId);
+          layerMap.set(tileLocalKey(rec.tx, rec.ty), canvas);
         } catch {
           // Ignore corrupted tile blob gracefully
         }
@@ -374,7 +377,7 @@ export class InfiniteCanvasEngine {
     tx: number,
     ty: number
   ): HTMLCanvasElement {
-    const layerMap = this.layerTiles.get(layerId)!;
+    const layerMap = this.ensureLayerMap(layerId);
     const key = tileLocalKey(tx, ty);
     let tile = layerMap.get(key);
     if (!tile) {
@@ -433,7 +436,7 @@ export class InfiniteCanvasEngine {
 
   private rollbackHistoryEntry(entry: HistoryEntry): void {
     for (const snap of entry.tiles.values()) {
-      const layerMap = this.layerTiles.get(snap.layerId)!;
+      const layerMap = this.ensureLayerMap(snap.layerId);
       const lKey = tileLocalKey(snap.tx, snap.ty);
       if (snap.before) {
         const tile = this.getOrCreateTile(snap.layerId, snap.tx, snap.ty);
@@ -445,12 +448,19 @@ export class InfiniteCanvasEngine {
     }
   }
 
+  public hasActiveStroke(): boolean {
+    return this.activeStroke !== null;
+  }
+
   public undo(): boolean {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
     const entry = this.undoStack.pop();
     if (!entry) return false;
 
     for (const snap of entry.tiles.values()) {
-      const layerMap = this.layerTiles.get(snap.layerId)!;
+      const layerMap = this.ensureLayerMap(snap.layerId);
       const lKey = tileLocalKey(snap.tx, snap.ty);
       if (snap.before) {
         const tile = this.getOrCreateTile(snap.layerId, snap.tx, snap.ty);
@@ -469,11 +479,14 @@ export class InfiniteCanvasEngine {
   }
 
   public redo(): boolean {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
     const entry = this.redoStack.pop();
     if (!entry) return false;
 
     for (const snap of entry.tiles.values()) {
-      const layerMap = this.layerTiles.get(snap.layerId)!;
+      const layerMap = this.ensureLayerMap(snap.layerId);
       const lKey = tileLocalKey(snap.tx, snap.ty);
       if (snap.after) {
         const tile = this.getOrCreateTile(snap.layerId, snap.tx, snap.ty);
@@ -492,6 +505,9 @@ export class InfiniteCanvasEngine {
   }
 
   public clearLayer(layerId: LayerId): void {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
     const layerMap = this.layerTiles.get(layerId);
     if (!layerMap || layerMap.size === 0) return;
 
@@ -502,6 +518,50 @@ export class InfiniteCanvasEngine {
       layerMap.delete(key);
     }
     this.finalizeHistoryEntry(entry);
+  }
+
+  public hasLayerPixels(layerId: LayerId): boolean {
+    const layerMap = this.layerTiles.get(layerId);
+    if (!layerMap || layerMap.size === 0) return false;
+    for (const tile of layerMap.values()) {
+      if (!isCanvasEmpty(tile)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public deleteLayerTiles(layerId: LayerId): void {
+    if (this.activeStroke?.layerId === layerId) {
+      this.activeStroke = null;
+    }
+    this.layerTiles.delete(layerId);
+
+    const prefix = `${layerId}|`;
+    for (const key of Array.from(this.dirtyTileKeys)) {
+      if (key.startsWith(prefix)) {
+        this.dirtyTileKeys.delete(key);
+      }
+    }
+
+    const purgeStack = (stack: HistoryEntry[]): HistoryEntry[] => {
+      const next: HistoryEntry[] = [];
+      for (const entry of stack) {
+        for (const [hKey, snap] of Array.from(entry.tiles.entries())) {
+          if (snap.layerId === layerId) {
+            entry.tiles.delete(hKey);
+          }
+        }
+        if (entry.tiles.size > 0) {
+          next.push(entry);
+        }
+      }
+      return next;
+    };
+
+    this.undoStack = purgeStack(this.undoStack);
+    this.redoStack = purgeStack(this.redoStack);
+    this.onHistoryChange?.();
   }
 
   private getTintedPencilStamp(color: string): HTMLCanvasElement {
@@ -1375,6 +1435,9 @@ export class InfiniteCanvasEngine {
       timestamp?: number;
     }
   ): void {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
     const globalPressure =
       options?.globalPressure ?? createDefaultGlobalPressureSettings();
     const hasRealPressure = options?.hasRealPressure ?? false;
@@ -1914,6 +1977,8 @@ export class InfiniteCanvasEngine {
   public endStroke(): void {
     const stroke = this.activeStroke;
     if (!stroke) return;
+    // Clear activeStroke up front so re-entrant or duplicate calls are strictly idempotent
+    this.activeStroke = null;
 
     stroke.predictedPoints = [];
 
@@ -2013,7 +2078,6 @@ export class InfiniteCanvasEngine {
     }
 
     this.finalizeHistoryEntry(stroke.activeHistory);
-    this.activeStroke = null;
   }
 
   public abortStroke(): void {
@@ -2032,6 +2096,9 @@ export class InfiniteCanvasEngine {
     color: string,
     opacity: number
   ): void {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
     if (worldPoints.length < 3) return;
     const bounds = getBoundsOfPoints(worldPoints);
     const pad = 2;
@@ -2072,6 +2139,9 @@ export class InfiniteCanvasEngine {
     color: string,
     opacity: number
   ): void {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
     if (region.worldPoints.length < 3) return;
     const pad = 2;
     const entry: HistoryEntry = {tiles: new Map()};
@@ -2111,6 +2181,9 @@ export class InfiniteCanvasEngine {
     targetLayers: LayerId | readonly LayerId[],
     region: SelectionRegion
   ): number {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
     if (region.worldPoints.length < 3) return 0;
     const layerIds = Array.from(
       new Set(Array.isArray(targetLayers) ? targetLayers : [targetLayers])
@@ -2186,6 +2259,9 @@ export class InfiniteCanvasEngine {
     transform: SelectionTransform;
     hasAnyPixels: boolean;
   } | null {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
     if (region.worldPoints.length < 3) return null;
     const layerIds = Array.from(
       new Set(Array.isArray(targetLayers) ? targetLayers : [targetLayers])
@@ -2675,6 +2751,9 @@ export class InfiniteCanvasEngine {
     opacity: number,
     tolerance: number
   ): boolean {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
     const worldBounds = getVisibleWorldBounds(vw, vh, camera, 80);
     const minX = Math.floor(Math.min(worldBounds.minX, startWorld.x - 16));
     const minY = Math.floor(Math.min(worldBounds.minY, startWorld.y - 16));

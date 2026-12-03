@@ -104,14 +104,18 @@ export const ClipboardPasteBar: React.FC<ClipboardPasteBarProps> = ({
             <span className="text-xs font-semibold text-zinc-900">
               貼り付け先レイヤー
             </span>
-            {clipboard.sourceLayerCount > 1 && (
+            {clipboard.sourceLayerCount > 1 ? (
               <span className="text-[11px] text-zinc-500 whitespace-nowrap">
                 {clipboard.sourceLayerCount}層を統合して貼付
+              </span>
+            ) : (
+              <span className="text-[11px] font-mono tabular-nums text-zinc-400 whitespace-nowrap">
+                {layers.length} 層
               </span>
             )}
           </div>
 
-          <div className="space-y-1">
+          <div className="space-y-1 max-h-[260px] overflow-y-auto pr-0.5">
             {orderedLayers.map((layer) => {
               const editable = isLayerEditable(layer);
               const isSelected = layer.id === selectedLayer?.id;

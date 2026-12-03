@@ -1,8 +1,11 @@
-export type LayerId = 'layer-1' | 'layer-2' | 'layer-3' | 'layer-4';
+export type LayerId = string;
+
+export const MIN_LAYERS = 1;
+export const MAX_LAYERS = 20;
 
 export interface LayerConfig {
   id: LayerId;
-  index: number; // 1 to 4
+  index: number; // 1 to N (bottom to top)
   name: string;
   visible: boolean;
   locked?: boolean;
@@ -108,7 +111,7 @@ export interface BoardRecord {
   camera: CameraState;
   backgroundColor: string;
   grid?: BoardGridSettings;
-  layers: [LayerConfig, LayerConfig, LayerConfig, LayerConfig];
+  layers: LayerConfig[];
   thumbnailDataUrl?: string;
 }
 
@@ -142,15 +145,87 @@ export type CreativeToolType =
 export type DockPosition = 'top' | 'bottom' | 'left' | 'right';
 export type DockPopover = 'tool' | 'layers' | 'more' | null;
 
-export const FIXED_LAYER_IDS: readonly [LayerId, LayerId, LayerId, LayerId] = [
+export const FIXED_LAYER_IDS: readonly LayerId[] = [
   'layer-1',
   'layer-2',
   'layer-3',
   'layer-4',
 ] as const;
 
+export function isSafeLayerId(value: unknown): value is LayerId {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 64 &&
+    /^[A-Za-z0-9_-]+$/.test(value)
+  );
+}
+
 export function isLayerEditable(layer: LayerConfig): boolean {
   return layer.visible && !layer.locked;
+}
+
+export function reindexLayers(layers: readonly LayerConfig[]): LayerConfig[] {
+  return layers.map((layer, idx) => ({
+    ...layer,
+    index: idx + 1,
+  }));
+}
+
+export function createNextLayer(existing: readonly LayerConfig[]): LayerConfig {
+  const existingIds = new Set(existing.map((l) => l.id));
+  const existingNames = new Set(existing.map((l) => l.name.trim()));
+  let num = existing.length + 1;
+  while (existingNames.has(`レイヤー ${num}`)) {
+    num += 1;
+  }
+
+  let id = `layer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  while (existingIds.has(id)) {
+    id = `layer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  return {
+    id,
+    index: existing.length + 1,
+    name: `レイヤー ${num}`,
+    visible: true,
+    locked: false,
+    opacity: 1,
+  };
+}
+
+export function normalizeLayersList(raw: unknown): LayerConfig[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return createDefaultLayers();
+  }
+  const seen = new Set<string>();
+  const out: LayerConfig[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_LAYERS) break;
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<LayerConfig>;
+    if (!isSafeLayerId(rec.id) || seen.has(rec.id)) continue;
+    seen.add(rec.id);
+    const idx = out.length + 1;
+    const name =
+      typeof rec.name === 'string' && rec.name.trim().length > 0
+        ? rec.name.trim().slice(0, 40)
+        : `レイヤー ${idx}`;
+    const opacity =
+      typeof rec.opacity === 'number' && Number.isFinite(rec.opacity)
+        ? Math.min(1, Math.max(0, rec.opacity))
+        : 1;
+    out.push({
+      id: rec.id,
+      index: idx,
+      name,
+      visible: typeof rec.visible === 'boolean' ? rec.visible : true,
+      locked: typeof rec.locked === 'boolean' ? rec.locked : false,
+      opacity,
+    });
+  }
+  return out.length >= MIN_LAYERS ? out : createDefaultLayers();
 }
 
 export function resolveSelectionTargetLayerIds(
@@ -172,12 +247,7 @@ export function resolveSelectionTargetLayerIds(
     .map((l) => l.id);
 }
 
-export function createDefaultLayers(): [
-  LayerConfig,
-  LayerConfig,
-  LayerConfig,
-  LayerConfig,
-] {
+export function createDefaultLayers(): LayerConfig[] {
   return [
     {id: 'layer-1', index: 1, name: 'レイヤー 1', visible: true, locked: false, opacity: 1},
     {id: 'layer-2', index: 2, name: 'レイヤー 2', visible: true, locked: false, opacity: 1},
