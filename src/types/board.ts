@@ -27,6 +27,8 @@ export type PenVariant = 'pencil' | 'ink';
 
 export type PencilHardness = '2H' | 'HB' | '2B' | '6B';
 
+export type AirbrushMode = 'paint' | 'blur';
+
 export type StrokeResponsePriority = 'low-latency' | 'balanced';
 
 export type FillMode = 'bucket' | 'rect' | 'lasso' | 'all';
@@ -79,6 +81,10 @@ export interface ToolBrushProfile {
   pencilHardness?: PencilHardness;
   pencilGrain?: number; // 0..1 (world-locked paper tooth strength)
   pencilTiltEnabled?: boolean;
+  airbrushMode?: AirbrushMode;
+  airbrushHardness?: number; // 0..1 (0 = ultra-soft gradient, 1 = crisp edge)
+  airbrushGrain?: number; // 0..1 (0 = silky smooth, >0 = subtle mist noise)
+  airbrushBlurStrength?: number; // 0.1..1 (Gaussian blur strength in blur mode)
 }
 
 export interface BrushSettings {
@@ -91,6 +97,10 @@ export interface BrushSettings {
   pencilTiltEnabled: boolean;
   oilMix: number; // 0 to 1 (per-bristle wet color pickup strength)
   oilLoad: number; // 0.1 to 1 (paint stretch / reservoir length)
+  airbrushMode: AirbrushMode;
+  airbrushHardness: number; // 0 to 1
+  airbrushGrain: number; // 0 to 1
+  airbrushBlurStrength: number; // 0.1 to 1
   fillMode: FillMode;
   fillTolerance: number; // 0 to 100
   selectionShape: SelectionShape;
@@ -601,14 +611,18 @@ export function createDefaultToolBrushProfiles(): ToolBrushProfileMap {
     spray: {
       size: DEFAULT_TOOL_SIZES.spray,
       opacity: DEFAULT_TOOL_OPACITIES.spray,
-      smoothing: 14,
+      smoothing: 18,
       pressureEnabled: true,
       pressureSizeEnabled: true,
-      pressureMinSize: 0.4,
+      pressureMinSize: 0.35,
       pressureOpacityEnabled: true,
-      pressureMinOpacity: 0.25,
+      pressureMinOpacity: 0.15,
       taperEnabled: false,
       taperStrength: 0.2,
+      airbrushMode: 'paint',
+      airbrushHardness: 0.15,
+      airbrushGrain: 0,
+      airbrushBlurStrength: 0.55,
     },
     eraser: {
       size: DEFAULT_TOOL_SIZES.eraser,
@@ -703,6 +717,48 @@ export function resolveToolBrushProfileMap(
               typeof src.pencilTiltEnabled === 'boolean'
                 ? src.pencilTiltEnabled
                 : (def.pencilTiltEnabled ?? true),
+          }
+        : {}),
+      ...(def.airbrushMode !== undefined || src.airbrushMode !== undefined
+        ? {
+            airbrushMode:
+              src.airbrushMode === 'blur'
+                ? 'blur'
+                : src.airbrushMode === 'paint'
+                  ? 'paint'
+                  : (def.airbrushMode ?? 'paint'),
+          }
+        : {}),
+      ...(def.airbrushHardness !== undefined ||
+      src.airbrushHardness !== undefined
+        ? {
+            airbrushHardness: clampNum(
+              src.airbrushHardness,
+              0,
+              1,
+              def.airbrushHardness ?? 0.15
+            ),
+          }
+        : {}),
+      ...(def.airbrushGrain !== undefined || src.airbrushGrain !== undefined
+        ? {
+            airbrushGrain: clampNum(
+              src.airbrushGrain,
+              0,
+              1,
+              def.airbrushGrain ?? 0
+            ),
+          }
+        : {}),
+      ...(def.airbrushBlurStrength !== undefined ||
+      src.airbrushBlurStrength !== undefined
+        ? {
+            airbrushBlurStrength: clampNum(
+              src.airbrushBlurStrength,
+              0.1,
+              1,
+              def.airbrushBlurStrength ?? 0.55
+            ),
           }
         : {}),
     };

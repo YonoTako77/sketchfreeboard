@@ -10,6 +10,11 @@ import {
   PencilGraphiteRenderer,
   computePencilDabSample,
 } from './pencilEngine';
+import {
+  AirbrushDabSample,
+  AirbrushRenderer,
+  computeAirbrushDabAlpha,
+} from './airbrushEngine';
 import {computeStrokeDynamicsFactors} from './strokeDynamics';
 
 export interface StampDabSample {
@@ -1055,16 +1060,49 @@ export function renderCustomBrushStrokePreviewDataUrl(
     );
 
     if (brush.engineKind === 'spray') {
-      const dots = Math.max(8, Math.round(r * 2.1));
-      ctx.fillStyle = color;
-      for (let k = 0; k < dots; k++) {
-        const a = rng() * Math.PI * 2;
-        const dist = Math.sqrt(rng()) * r * 1.45;
-        ctx.globalAlpha = clamp(brush.opacity * (0.25 + rng() * 0.55), 0.08, 0.9);
-        ctx.beginPath();
-        ctx.arc(x + Math.cos(a) * dist, y + Math.sin(a) * dist, 0.8 + rng() * 1.2, 0, Math.PI * 2);
-        ctx.fill();
+      const airbrushRenderer = new AirbrushRenderer();
+      const dabs: AirbrushDabSample[] = [];
+      const airSteps = Math.max(steps * 2, 72);
+      const stepSpan = totalSpan / airSteps;
+      for (let j = 0; j <= airSteps; j++) {
+        const uu = j / airSteps;
+        const ax = startX + totalSpan * uu;
+        const ay = midY - Math.sin(uu * Math.PI * 2) * amp;
+        const cp = clamp(0.18 + 0.82 * Math.sin(uu * Math.PI), 0.1, 1);
+        const ar = Math.max(
+          1.2,
+          previewRadius *
+            (brush.pressureEnabled && brush.pressureSizeEnabled
+              ? brush.pressureMinSize + (1 - brush.pressureMinSize) * cp
+              : 1)
+        );
+        const opFactor =
+          brush.pressureEnabled && brush.pressureOpacityEnabled
+            ? brush.pressureMinOpacity + (1 - brush.pressureMinOpacity) * cp
+            : 1;
+        dabs.push({
+          x: ax,
+          y: ay,
+          radius: ar,
+          alpha: computeAirbrushDabAlpha(
+            brush.opacity,
+            opFactor,
+            ar,
+            Math.max(1, stepSpan),
+            brush.airbrushHardness ?? 0.15
+          ),
+          variantIndex: j,
+          rotationRad: (j * 2.399963229728653) % (Math.PI * 2),
+        });
       }
+      airbrushRenderer.renderDabBatch(
+        ctx,
+        color,
+        brush.airbrushHardness ?? 0.15,
+        brush.airbrushGrain ?? 0,
+        dabs
+      );
+      break;
     } else if (brush.engineKind === 'watercolor') {
       const grad = ctx.createRadialGradient(x, y, r * 0.15, x, y, r * 1.2);
       grad.addColorStop(0, `rgba(${rgb.r},${rgb.g},${rgb.b},${(brush.opacity * 0.18).toFixed(3)})`);

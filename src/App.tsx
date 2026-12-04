@@ -265,7 +265,6 @@ function isSizedBrushTool(tool: ToolType): boolean {
 }
 
 function getBrushCursorDiameterScale(tool: ToolType): number {
-  if (tool === 'spray') return 1.45;
   if (tool === 'watercolor') return 1.18;
   return 1.0;
 }
@@ -371,6 +370,7 @@ export default function App() {
 
   const [brushSettings, setBrushSettings] = useState<BrushSettings>(() => {
     const initialPen = toolProfilesRef.current['pen-pencil'];
+    const initialAirbrush = toolProfilesRef.current.spray;
     return {
       color: '#111827',
       size: initialPen.size,
@@ -378,6 +378,10 @@ export default function App() {
       penVariant: 'pencil',
       oilMix: 0.58,
       oilLoad: 0.72,
+      airbrushMode: initialAirbrush.airbrushMode ?? 'paint',
+      airbrushHardness: initialAirbrush.airbrushHardness ?? 0.15,
+      airbrushGrain: initialAirbrush.airbrushGrain ?? 0,
+      airbrushBlurStrength: initialAirbrush.airbrushBlurStrength ?? 0.55,
       fillMode: 'bucket',
       fillTolerance: 28,
       selectionShape: 'lasso',
@@ -2851,6 +2855,18 @@ export default function App() {
           ...(prof.pencilTiltEnabled !== undefined
             ? {pencilTiltEnabled: prof.pencilTiltEnabled}
             : {}),
+          ...(prof.airbrushMode !== undefined
+            ? {airbrushMode: prof.airbrushMode}
+            : {}),
+          ...(prof.airbrushHardness !== undefined
+            ? {airbrushHardness: prof.airbrushHardness}
+            : {}),
+          ...(prof.airbrushGrain !== undefined
+            ? {airbrushGrain: prof.airbrushGrain}
+            : {}),
+          ...(prof.airbrushBlurStrength !== undefined
+            ? {airbrushBlurStrength: prof.airbrushBlurStrength}
+            : {}),
         }));
       }
       if (tool === 'hand') {
@@ -3336,7 +3352,9 @@ export default function App() {
             partial.pencilGrain !== undefined ||
             partial.pencilTiltEnabled !== undefined ||
             partial.oilMix !== undefined ||
-            partial.oilLoad !== undefined)
+            partial.oilLoad !== undefined ||
+            partial.airbrushHardness !== undefined ||
+            partial.airbrushGrain !== undefined)
         ) {
           const target = customBrushesRef.current.find(
             (b) => b.id === activeCustomId
@@ -3359,6 +3377,8 @@ export default function App() {
               pencilTiltEnabled: next.pencilTiltEnabled,
               oilMix: next.oilMix,
               oilLoad: next.oilLoad,
+              airbrushHardness: next.airbrushHardness,
+              airbrushGrain: next.airbrushGrain,
               updatedAt: Date.now(),
             };
             setCustomBrushes((list) =>
@@ -3390,7 +3410,11 @@ export default function App() {
             partial.taperStrength !== undefined ||
             partial.pencilHardness !== undefined ||
             partial.pencilGrain !== undefined ||
-            partial.pencilTiltEnabled !== undefined)
+            partial.pencilTiltEnabled !== undefined ||
+            partial.airbrushMode !== undefined ||
+            partial.airbrushHardness !== undefined ||
+            partial.airbrushGrain !== undefined ||
+            partial.airbrushBlurStrength !== undefined)
         ) {
           toolProfilesRef.current = {
             ...toolProfilesRef.current,
@@ -3411,6 +3435,14 @@ export default function App() {
                     pencilHardness: next.pencilHardness,
                     pencilGrain: next.pencilGrain,
                     pencilTiltEnabled: next.pencilTiltEnabled,
+                  }
+                : {}),
+              ...(profileKey === 'spray'
+                ? {
+                    airbrushMode: next.airbrushMode,
+                    airbrushHardness: next.airbrushHardness,
+                    airbrushGrain: next.airbrushGrain,
+                    airbrushBlurStrength: next.airbrushBlurStrength,
                   }
                 : {}),
             },

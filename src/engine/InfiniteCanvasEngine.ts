@@ -59,6 +59,14 @@ import {
   computePencilDabSample,
 } from './pencilEngine';
 import {
+  AirbrushDabSample,
+  AirbrushRenderer,
+  applyPremultipliedGaussianBlurPatch,
+  computeAirbrushBlurStepDist,
+  computeAirbrushDabAlpha,
+  computeAirbrushPaintStepDist,
+} from './airbrushEngine';
+import {
   CustomBrushRecord,
   CustomBrushRuntimeAssets,
   CustomBrushStampSettings,
@@ -135,6 +143,7 @@ interface ActiveStrokeState {
   totalDist: number;
   residualDist: number;
   hasMoved: boolean;
+  airbrushDabCount: number;
   oilState: OilStrokeState | null;
   watercolorTiles: Map<string, HTMLCanvasElement> | null;
   inkBufferTiles: Map<string, HTMLCanvasElement> | null;
@@ -294,7 +303,9 @@ export class InfiniteCanvasEngine {
   private selectionMask: SelectionRegion | null = null;
   private floatingTransform: FloatingTransformBuffer | null = null;
   private pencilRenderer: PencilGraphiteRenderer;
+  private airbrushRenderer: AirbrushRenderer;
   private stampRenderer: CustomStampRenderer;
+  private blurPatchCanvas: HTMLCanvasElement | null = null;
   private stitchCanvas: HTMLCanvasElement | null = null;
   private strokeCompositeCache: StrokeCompositeCache | null = null;
   private viewportCtxCache = new WeakMap<
@@ -316,6 +327,7 @@ export class InfiniteCanvasEngine {
       this.historyLimit = normalizeHistoryLimit(callbacks.historyLimit);
     }
     this.pencilRenderer = new PencilGraphiteRenderer();
+    this.airbrushRenderer = new AirbrushRenderer();
     this.stampRenderer = new CustomStampRenderer();
     this.resetLayerMaps();
   }
@@ -1533,6 +1545,7 @@ export class InfiniteCanvasEngine {
       totalDist: 0,
       residualDist: 0,
       hasMoved: false,
+      airbrushDabCount: 0,
       oilState,
       watercolorTiles: sharedWatercolorTiles,
       inkBufferTiles: sharedInkBufferTiles,
@@ -1860,7 +1873,10 @@ export class InfiniteCanvasEngine {
     } else if (stroke.tool === 'oil') {
       stepDist = clamp(baseRadius * 0.25, 1.2, 4.2);
     } else if (stroke.tool === 'spray') {
-      stepDist = Math.max(1.8, baseRadius * 0.34);
+      stepDist =
+        stroke.settings.airbrushMode === 'blur'
+          ? computeAirbrushBlurStepDist(baseRadius)
+          : computeAirbrushPaintStepDist(baseRadius);
     }
 
     // Carry over arc-length residual so spacing stays mathematically uniform across pointer intervals
@@ -1872,6 +1888,10 @@ export class InfiniteCanvasEngine {
       !isCustomStamp &&
       stroke.tool === 'pen' &&
       stroke.settings.penVariant === 'pencil';
+    const isAirbrushPaint =
+      !isCustomStamp &&
+      stroke.tool === 'spray' &&
+      stroke.settings.airbrushMode !== 'blur';
     const isInk =
       !isCustomStamp &&
       stroke.tool === 'pen' &&
@@ -1880,6 +1900,9 @@ export class InfiniteCanvasEngine {
 
     const stampBatch: StampDabSample[] | null = isCustomStamp ? [] : null;
     const pencilBatch: PencilDabSample[] | null = isPencil ? [] : null;
+    const airbrushBatch: AirbrushDabSample[] | null = isAirbrushPaint
+      ? []
+      : null;
     const capsuleBatch: Array<{
       x0: number;
       y0: number;
@@ -2019,6 +2042,45 @@ export class InfiniteCanvasEngine {
           0.04,
           0.52
         );
+      } else if (airbrushBatch) {
+        const {sizeFactor, opacityFactor} = computeStrokeDynamicsFactors({
+          curvedPressure: interpPressure,
+          hasRealPressure: stroke.hasRealPressure,
+          pressureEnabled: stroke.settings.pressureEnabled,
+          pressureSizeEnabled: stroke.settings.pressureSizeEnabled,
+          pressureMinSize: stroke.settings.pressureMinSize,
+          pressureOpacityEnabled: stroke.settings.pressureOpacityEnabled,
+          pressureMinOpacity: stroke.settings.pressureMinOpacity,
+          taperFactor: combinedTaper,
+          taperEnabled: stroke.settings.taperEnabled,
+        });
+        const radius = Math.max(0.6, stroke.settings.size * 0.5 * sizeFactor);
+        const dabAlpha = computeAirbrushDabAlpha(
+          stroke.settings.opacity,
+          opacityFactor,
+          radius,
+          stepDist,
+          stroke.settings.airbrushHardness
+        );
+        stroke.airbrushDabCount += 1;
+        airbrushBatch.push({
+          x,
+          y,
+          radius,
+          alpha: dabAlpha,
+          variantIndex: stroke.airbrushDabCount,
+          rotationRad:
+            (stroke.airbrushDabCount * 2.399963229728653) % (Math.PI * 2),
+        });
+        const pad = radius + 2;
+        if (x - pad < batchMinX) batchMinX = x - pad;
+        if (y - pad < batchMinY) batchMinY = y - pad;
+        if (x + pad > batchMaxX) batchMaxX = x + pad;
+        if (y + pad > batchMaxY) batchMaxY = y + pad;
+
+        stroke.lastDrawnPoint = {x, y};
+        stroke.lastDrawnRadius = radius;
+        stroke.lastDrawnOpacityFactor = opacityFactor;
       } else if (capsuleBatch) {
         const {sizeFactor, opacityFactor} = computeStrokeDynamicsFactors({
           curvedPressure: interpPressure,
@@ -2119,6 +2181,25 @@ export class InfiniteCanvasEngine {
             stroke.settings.color,
             stroke.settings.pencilGrain,
             pencilBatch
+          );
+        }
+      );
+    }
+
+    // Flush batched smooth airbrush paint dabs (1 ctx lock & clip per tile per segment)
+    if (airbrushBatch && airbrushBatch.length > 0 && batchMinX < batchMaxX) {
+      this.drawAcrossTiles(
+        stroke.layerId,
+        {minX: batchMinX, minY: batchMinY, maxX: batchMaxX, maxY: batchMaxY},
+        stroke.activeHistory,
+        null,
+        (ctx) => {
+          this.airbrushRenderer.renderDabBatch(
+            ctx,
+            stroke.settings.color,
+            stroke.settings.airbrushHardness,
+            stroke.settings.airbrushGrain,
+            airbrushBatch
           );
         }
       );
@@ -2517,49 +2598,182 @@ export class InfiniteCanvasEngine {
     }
 
     if (tool === 'spray') {
-      const sprayRadius = Math.max(4, radius * 1.45);
-      const particleCount = Math.round(
-        clamp(sprayRadius * 1.15 * (0.4 + curvedPressure * 0.9), 8, 70)
-      );
-      const pad = sprayRadius + 3;
-
-      const particles: Array<{px: number; py: number; pr: number; pa: number}> =
-        [];
-      for (let i = 0; i < particleCount; i++) {
-        const u1 = Math.max(0.0001, Math.random());
-        const u2 = Math.random();
-        const gaussR =
-          Math.min(1, Math.sqrt(-2 * Math.log(u1)) * 0.38) * sprayRadius;
-        const theta = u2 * Math.PI * 2;
-        const px = x + Math.cos(theta) * gaussR;
-        const py = y + Math.sin(theta) * gaussR;
-        const pr = 0.45 + Math.random() * clamp(radius * 0.09, 0.6, 2.2);
-        const pa =
-          settings.opacity *
-          opacityFactor *
-          (0.25 + (1 - gaussR / sprayRadius) * 0.65);
-        particles.push({px, py, pr, pa});
-      }
-
-      this.drawAcrossTiles(
-        layerId,
-        {minX: x - pad, minY: y - pad, maxX: x + pad, maxY: y + pad},
-        activeHistory,
-        null,
-        (ctx) => {
-          ctx.fillStyle = settings.color;
-          for (const p of particles) {
-            ctx.globalAlpha = p.pa;
-            ctx.beginPath();
-            ctx.arc(p.px, p.py, p.pr, 0, Math.PI * 2);
-            ctx.fill();
+      const effRadius = Math.max(0.6, radius);
+      if (settings.airbrushMode === 'blur') {
+        this.applyAirbrushBlurDab(stroke, x, y, effRadius, opacityFactor);
+      } else {
+        const initStep = computeAirbrushPaintStepDist(effRadius);
+        const baseDabAlpha = computeAirbrushDabAlpha(
+          settings.opacity,
+          opacityFactor,
+          effRadius,
+          initStep,
+          settings.airbrushHardness
+        );
+        const dabAlpha = isInitialTouch
+          ? clamp(baseDabAlpha * 1.9, 0.02, clamp(settings.opacity * opacityFactor, 0.04, 1))
+          : baseDabAlpha;
+        stroke.airbrushDabCount += 1;
+        const pad = effRadius + 2;
+        const dab: AirbrushDabSample = {
+          x,
+          y,
+          radius: effRadius,
+          alpha: dabAlpha,
+          variantIndex: stroke.airbrushDabCount,
+          rotationRad:
+            (stroke.airbrushDabCount * 2.399963229728653) % (Math.PI * 2),
+        };
+        this.drawAcrossTiles(
+          layerId,
+          {minX: x - pad, minY: y - pad, maxX: x + pad, maxY: y + pad},
+          activeHistory,
+          null,
+          (ctx) => {
+            this.airbrushRenderer.renderDabBatch(
+              ctx,
+              settings.color,
+              settings.airbrushHardness,
+              settings.airbrushGrain,
+              [dab]
+            );
           }
-        }
-      );
+        );
+      }
       stroke.lastDrawnPoint = {x, y};
-      stroke.lastDrawnRadius = radius;
+      stroke.lastDrawnRadius = effRadius;
       stroke.lastDrawnOpacityFactor = opacityFactor;
     }
+  }
+
+  private applyAirbrushBlurDab(
+    stroke: ActiveStrokeState,
+    x: number,
+    y: number,
+    radius: number,
+    opacityFactor: number
+  ): void {
+    const {layerId, settings, activeHistory} = stroke;
+    const layerMap = this.layerTiles.get(layerId);
+    if (!layerMap || layerMap.size === 0) return;
+
+    const writeMinX = Math.floor(x - radius - 1);
+    const writeMinY = Math.floor(y - radius - 1);
+    const writeMaxX = Math.ceil(x + radius + 1);
+    const writeMaxY = Math.ceil(y + radius + 1);
+
+    if (
+      this.selectionMask &&
+      !boundsIntersect(
+        {minX: writeMinX, minY: writeMinY, maxX: writeMaxX, maxY: writeMaxY},
+        this.selectionMask.bounds
+      )
+    ) {
+      return;
+    }
+
+    const blurStrength = clamp(settings.airbrushBlurStrength ?? 0.55, 0.1, 1);
+    const hardness = clamp(settings.airbrushHardness ?? 0.15, 0, 1);
+    const sigma = clamp(radius * (0.1 + blurStrength * 0.24), 1.0, 15);
+    const kernelRadius = clamp(
+      Math.round(Math.sqrt((sigma * sigma * 4) / 3)),
+      1,
+      16
+    );
+    const pad = kernelRadius * 3 + 2;
+
+    const bx = Math.floor(x - radius - pad);
+    const by = Math.floor(y - radius - pad);
+    const bxMax = Math.ceil(x + radius + pad);
+    const byMax = Math.ceil(y + radius + pad);
+    const bw = Math.max(1, bxMax - bx);
+    const bh = Math.max(1, byMax - by);
+
+    const minTx = Math.floor(bx / TILE_SIZE);
+    const maxTx = Math.floor((bxMax - 1) / TILE_SIZE);
+    const minTy = Math.floor(by / TILE_SIZE);
+    const maxTy = Math.floor((byMax - 1) / TILE_SIZE);
+
+    let hasAnyTile = false;
+    for (let ty = minTy; ty <= maxTy && !hasAnyTile; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        if (layerMap.has(tileLocalKey(tx, ty))) {
+          hasAnyTile = true;
+          break;
+        }
+      }
+    }
+    if (!hasAnyTile) return;
+
+    if (!this.blurPatchCanvas) {
+      this.blurPatchCanvas = document.createElement('canvas');
+    }
+    if (this.blurPatchCanvas.width < bw || this.blurPatchCanvas.height < bh) {
+      this.blurPatchCanvas.width = Math.max(this.blurPatchCanvas.width, bw);
+      this.blurPatchCanvas.height = Math.max(this.blurPatchCanvas.height, bh);
+    }
+    const patchCanvas = this.blurPatchCanvas;
+    const patchCtx = patchCanvas.getContext('2d', {willReadFrequently: true});
+    if (!patchCtx) return;
+
+    patchCtx.clearRect(0, 0, bw, bh);
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        const tile = layerMap.get(tileLocalKey(tx, ty));
+        if (!tile) continue;
+        patchCtx.drawImage(tile, tx * TILE_SIZE - bx, ty * TILE_SIZE - by);
+      }
+    }
+
+    const imgData = patchCtx.getImageData(0, 0, bw, bh);
+    const blendAmount = clamp(
+      blurStrength * settings.opacity * opacityFactor * 0.78,
+      0.04,
+      0.92
+    );
+    const modified = applyPremultipliedGaussianBlurPatch(
+      imgData.data,
+      bw,
+      bh,
+      x - bx,
+      y - by,
+      radius,
+      hardness,
+      kernelRadius,
+      blendAmount
+    );
+    if (!modified) return;
+
+    patchCtx.putImageData(imgData, 0, 0);
+
+    const srcX = writeMinX - bx;
+    const srcY = writeMinY - by;
+    const drawW = writeMaxX - writeMinX;
+    const drawH = writeMaxY - writeMinY;
+
+    this.drawAcrossTiles(
+      layerId,
+      {minX: writeMinX, minY: writeMinY, maxX: writeMaxX, maxY: writeMaxY},
+      activeHistory,
+      null,
+      (ctx) => {
+        ctx.beginPath();
+        ctx.rect(writeMinX, writeMinY, drawW, drawH);
+        ctx.clip();
+        ctx.globalCompositeOperation = 'copy';
+        ctx.drawImage(
+          patchCanvas,
+          srcX,
+          srcY,
+          drawW,
+          drawH,
+          writeMinX,
+          writeMinY,
+          drawW,
+          drawH
+        );
+      }
+    );
   }
 
   private flushStrokeBranchTail(stroke: ActiveStrokeState): void {

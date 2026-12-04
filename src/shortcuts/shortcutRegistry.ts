@@ -232,7 +232,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
   {
     id: 'toolSpray',
     category: '描画ツール',
-    label: 'スプレー',
+    label: 'エアブラシ',
     defaultBinding: {code: 'KeyA', key: 'A', mod: false, shift: false, alt: false},
   },
   {

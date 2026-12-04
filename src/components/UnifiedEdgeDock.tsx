@@ -38,13 +38,13 @@ import {
   RotateCcw,
   RotateCw,
   Ruler,
-  SprayCan,
   SquareDashed,
   Undo2,
   Unlock,
   X,
 } from 'lucide-react';
 import {
+  AirbrushMode,
   BoardGridSettings,
   BoardRecord,
   BrushSettings,
@@ -170,6 +170,45 @@ interface UnifiedEdgeDockProps {
   onOpenPressureCurveModal: () => void;
 }
 
+const AirbrushIcon: React.FC<{className?: string}> = ({className}) => (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <path d="M13 11l7.5-7.5" />
+    <path d="M10.5 13.5L13 11l2 2-2.5 2.5a1.4 1.4 0 0 1-2 0v0a1.4 1.4 0 0 1 0-2Z" />
+    <path d="M15 9l-2-2" />
+    <circle cx="7" cy="17" r="1" fill="currentColor" stroke="none" />
+    <circle cx="4.5" cy="14.5" r="0.9" fill="currentColor" stroke="none" />
+    <circle cx="9.5" cy="19.5" r="0.9" fill="currentColor" stroke="none" />
+    <circle cx="4" cy="19.5" r="1.1" fill="currentColor" stroke="none" />
+    <circle cx="7.5" cy="12.5" r="0.75" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+const AIRBRUSH_MODES: ReadonlyArray<{
+  id: AirbrushMode;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: 'paint',
+    label: '描画',
+    desc: '重ねるほど濃くなる滑らかなエアブラシ着色（硬さ・粒子感を調整可）',
+  },
+  {
+    id: 'blur',
+    label: 'ぼかし',
+    desc: '選択レイヤー上の既存ピクセルを硬さに応じて滑らかにぼかします',
+  },
+];
+
 const CREATIVE_TOOLS: Array<{
   id: CreativeToolType;
   label: string;
@@ -178,7 +217,7 @@ const CREATIVE_TOOLS: Array<{
   {id: 'pen', label: 'ペン', icon: Pencil},
   {id: 'watercolor', label: '水彩', icon: Droplets},
   {id: 'oil', label: '油彩', icon: Brush},
-  {id: 'spray', label: 'スプレー', icon: SprayCan},
+  {id: 'spray', label: 'エアブラシ', icon: AirbrushIcon},
   {id: 'fill', label: '塗り', icon: PaintBucket},
   {id: 'select', label: '選択', icon: SquareDashed},
 ];
@@ -430,6 +469,10 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
         : domainCustomBrushes.filter(
             (b) => b.folderId === effectiveDockFolderId
           );
+  const isAirbrushBlur =
+    activeTool === 'spray' &&
+    !activeCustomUsesStamp &&
+    brushSettings.airbrushMode === 'blur';
   const showBrushSize =
     activeTool !== 'fill' &&
     activeTool !== 'hand' &&
@@ -441,7 +484,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
     activeTool !== 'eraser' &&
     activeTool !== 'hand' &&
     !isEyedropper &&
-    !isSelectTool;
+    !isSelectTool &&
+    !isAirbrushBlur;
 
   const fadeClass = isActivelyDrawing
     ? 'opacity-20 pointer-events-none'
@@ -944,6 +988,144 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </div>
                 )}
 
+                {activeTool === 'spray' && !activeCustomUsesStamp && (
+                  <div className="space-y-3">
+                    <div>
+                      <span className="block text-[11px] font-medium text-zinc-500 mb-1.5">
+                        エアブラシモード
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-zinc-100">
+                        {AIRBRUSH_MODES.map((m) => {
+                          const active = brushSettings.airbrushMode === m.id;
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() =>
+                                onUpdateBrushSettings({airbrushMode: m.id})
+                              }
+                              className={`min-h-[38px] flex items-center justify-center rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                                active
+                                  ? 'bg-white text-zinc-900 shadow-xs'
+                                  : 'text-zinc-600 hover:text-zinc-900'
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-zinc-500 leading-relaxed">
+                        {
+                          AIRBRUSH_MODES.find(
+                            (m) => m.id === brushSettings.airbrushMode
+                          )?.desc
+                        }
+                      </p>
+                    </div>
+
+                    {/* Arbitrary Hardness Slider + Live Radial Tip Preview */}
+                    <div className="pt-2.5 border-t border-zinc-100 space-y-3">
+                      <div>
+                        <div className="flex items-center justify-between text-xs mb-1.5">
+                          <span className="text-zinc-600 font-medium">硬さ</span>
+                          <div className="flex items-center gap-2">
+                            <span
+                              aria-hidden="true"
+                              className="inline-block w-[22px] h-[22px] rounded-full border border-zinc-200 bg-zinc-50 shrink-0"
+                              style={{
+                                backgroundImage: `radial-gradient(circle, ${
+                                  isAirbrushBlur ? '#27272a' : brushSettings.color
+                                } ${Math.round(
+                                  brushSettings.airbrushHardness * 84
+                                )}%, transparent 100%)`,
+                              }}
+                            />
+                            <span className="font-mono tabular-nums text-zinc-900 font-medium">
+                              {Math.round(brushSettings.airbrushHardness * 100)}%
+                            </span>
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={Math.round(brushSettings.airbrushHardness * 100)}
+                          onChange={(e) =>
+                            onUpdateBrushSettings({
+                              airbrushHardness: Number(e.target.value) / 100,
+                            })
+                          }
+                          className="studio-slider w-full"
+                          aria-label="エアブラシの硬さ"
+                        />
+                      </div>
+
+                      {brushSettings.airbrushMode === 'paint' ? (
+                        <div>
+                          <div className="flex items-center justify-between text-xs mb-1.5">
+                            <span className="text-zinc-600 font-medium">
+                              粒子感（ノイズ）
+                            </span>
+                            <span className="font-mono tabular-nums text-zinc-900 font-medium">
+                              {Math.round(brushSettings.airbrushGrain * 100) === 0
+                                ? 'OFF'
+                                : `${Math.round(brushSettings.airbrushGrain * 100)}%`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={Math.round(brushSettings.airbrushGrain * 100)}
+                            onChange={(e) =>
+                              onUpdateBrushSettings({
+                                airbrushGrain: Number(e.target.value) / 100,
+                              })
+                            }
+                            className="studio-slider w-full"
+                            aria-label="エアブラシの粒子感"
+                          />
+                        </div>
+                      ) : (
+                        <div>
+                          <div className="flex items-center justify-between text-xs mb-1.5">
+                            <span className="text-zinc-600 font-medium">
+                              ぼかし強さ
+                            </span>
+                            <span className="font-mono tabular-nums text-zinc-900 font-medium">
+                              {Math.round(
+                                brushSettings.airbrushBlurStrength * 100
+                              )}
+                              %
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={10}
+                            max={100}
+                            step={5}
+                            value={Math.round(
+                              brushSettings.airbrushBlurStrength * 100
+                            )}
+                            onChange={(e) =>
+                              onUpdateBrushSettings({
+                                airbrushBlurStrength:
+                                  Number(e.target.value) / 100,
+                              })
+                            }
+                            className="studio-slider w-full"
+                            aria-label="ぼかしの強さ"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {activeTool === 'fill' && (
                   <div className="space-y-2.5">
                     <span className="block text-[11px] font-medium text-zinc-500">
@@ -1221,9 +1403,16 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                           style={{
                             width: `${Math.min(20, Math.max(4, brushSettings.size * 0.45))}px`,
                             height: `${Math.min(20, Math.max(4, brushSettings.size * 0.45))}px`,
-                            backgroundColor: isEraser
-                              ? '#f4f4f5'
-                              : brushSettings.color,
+                            ...(isAirbrushBlur
+                              ? {
+                                  backgroundImage:
+                                    'radial-gradient(circle, rgba(39,39,42,0.55) 0%, rgba(39,39,42,0.08) 72%, transparent 100%)',
+                                }
+                              : {
+                                  backgroundColor: isEraser
+                                    ? '#f4f4f5'
+                                    : brushSettings.color,
+                                }),
                           }}
                         />
                         <span className="font-mono tabular-nums text-zinc-900 font-medium">
@@ -1249,7 +1438,11 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   <div>
                     <div className="flex items-center justify-between text-xs mb-1.5">
                       <span className="text-zinc-600 font-medium">
-                        不透明度
+                        {activeTool === 'spray' && !activeCustomUsesStamp
+                          ? isAirbrushBlur
+                            ? '適用量'
+                            : '濃さ（流量）'
+                          : '不透明度'}
                       </span>
                       <span className="font-mono tabular-nums text-zinc-900 font-medium">
                         {Math.round(brushSettings.opacity * 100)}%
@@ -2477,13 +2670,24 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             }`}
           >
             <ActiveCreativeIcon className="w-[18px] h-[18px]" />
-            <span className="text-[9px] leading-none mt-0.5 font-medium tracking-tight whitespace-nowrap">
-              {activeCreativeMeta.label}
+            <span className="text-[8.5px] leading-none mt-0.5 font-medium tracking-tighter max-w-full px-0.5 truncate">
+              {currentCreativeId === 'spray' &&
+              brushSettings.airbrushMode === 'blur'
+                ? 'ぼかし'
+                : activeCreativeMeta.label}
             </span>
-            {/* Live Color Swatch Badge */}
+            {/* Live Color Swatch / Blur Mode Indicator */}
             <span
               className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full border border-white shadow-xs"
-              style={{backgroundColor: brushSettings.color}}
+              style={
+                currentCreativeId === 'spray' &&
+                brushSettings.airbrushMode === 'blur'
+                  ? {
+                      backgroundImage:
+                        'radial-gradient(circle, #3f3f46 15%, #e4e4e7 100%)',
+                    }
+                  : {backgroundColor: brushSettings.color}
+              }
             />
           </button>
 

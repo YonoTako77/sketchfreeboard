@@ -95,12 +95,14 @@ export interface CustomBrushRecord {
   taperEnabled: boolean;
   taperStrength: number; // 0..1
 
-  // Existing engine-specific overrides (used when engineKind is pencil / oil)
+  // Existing engine-specific overrides (used when engineKind is pencil / oil / spray(airbrush))
   pencilHardness: PencilHardness;
   pencilGrain: number; // 0..1
   pencilTiltEnabled: boolean;
   oilMix: number; // 0..1
   oilLoad: number; // 0.1..1
+  airbrushHardness: number; // 0..1
+  airbrushGrain: number; // 0..1
 
   // Stamp / custom tip settings (used when engineKind === 'stamp' or custom-tip 'eraser')
   stamp: CustomBrushStampSettings;
@@ -179,9 +181,9 @@ export const CUSTOM_BRUSH_ENGINE_META: ReadonlyArray<{
   },
   {
     id: 'spray',
-    label: 'スプレーベース',
-    desc: '霧状の粒表現をベースに調整',
-    defaultCategory: 'texture',
+    label: 'エアブラシベース',
+    desc: '硬さ・粒子感を調整できる滑らかなエアブラシ表現をベースに調整',
+    defaultCategory: 'paint',
   },
   {
     id: 'eraser',
@@ -363,6 +365,8 @@ export function createNewCustomBrush(
     pencilTiltEnabled: options?.pencilTiltEnabled ?? true,
     oilMix: options?.oilMix ?? 0.58,
     oilLoad: options?.oilLoad ?? 0.72,
+    airbrushHardness: options?.airbrushHardness ?? 0.15,
+    airbrushGrain: options?.airbrushGrain ?? 0,
     stamp: createDefaultStampSettings(options?.stamp),
     tipBlob: options?.tipBlob,
     grainBlob: options?.grainBlob,
@@ -523,6 +527,13 @@ export function sanitizeCustomBrushRecord(
         : base.pencilTiltEnabled,
     oilMix: clampNum(rec.oilMix, 0, 1, base.oilMix),
     oilLoad: clampNum(rec.oilLoad, 0.1, 1, base.oilLoad),
+    airbrushHardness: clampNum(
+      rec.airbrushHardness,
+      0,
+      1,
+      base.airbrushHardness
+    ),
+    airbrushGrain: clampNum(rec.airbrushGrain, 0, 1, base.airbrushGrain),
     stamp: {
       tipKind: rawTipKind,
       hardness: clampNum(rawStamp.hardness, 0, 1, base.stamp.hardness),
@@ -579,6 +590,13 @@ export function applyCustomBrushToSettings(
     pencilTiltEnabled: brush.pencilTiltEnabled,
     oilMix: brush.oilMix,
     oilLoad: brush.oilLoad,
+    ...(brush.engineKind === 'spray'
+      ? {
+          airbrushMode: 'paint' as const,
+          airbrushHardness: brush.airbrushHardness,
+          airbrushGrain: brush.airbrushGrain,
+        }
+      : {}),
     pressureEnabled: brush.pressureEnabled,
     pressureSizeEnabled: brush.pressureSizeEnabled,
     pressureMinSize: brush.pressureMinSize,

@@ -72,6 +72,12 @@ import {
   computePencilDabSample,
 } from '../engine/pencilEngine';
 import {
+  AirbrushDabSample,
+  AirbrushRenderer,
+  computeAirbrushDabAlpha,
+  computeAirbrushPaintStepDist,
+} from '../engine/airbrushEngine';
+import {
   OneEuroPointFilter,
   computeStrokeDynamicsFactors,
   evaluatePressureFromSettings,
@@ -227,6 +233,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
   const testCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stampRendererRef = useRef<CustomStampRenderer | null>(null);
   const pencilRendererRef = useRef<PencilGraphiteRenderer | null>(null);
+  const airbrushRendererRef = useRef<AirbrushRenderer | null>(null);
   const testStrokeRef = useRef<{
     pointerId: number;
     lastX: number;
@@ -238,6 +245,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
     lastAzimuth: number;
     totalDist: number;
     residualDist: number;
+    airbrushDabCount: number;
     stabilizer: OneEuroPointFilter;
     hasRealPressure: boolean;
   } | null>(null);
@@ -566,26 +574,56 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
         const r = Math.max(0.8, radiusBase * sizeFactor);
 
         if (brush.engineKind === 'spray') {
-          const dots = Math.max(8, Math.round(r * 1.9));
-          ctx.fillStyle = testColor;
-          for (let k = 0; k < dots; k++) {
-            const a = rng() * Math.PI * 2;
-            const dist = Math.sqrt(rng()) * r * 1.45;
-            ctx.globalAlpha = clamp(
-              brush.opacity * opacityFactor * (0.2 + rng() * 0.55),
-              0.05,
-              0.88
-            );
-            ctx.beginPath();
-            ctx.arc(
-              x + Math.cos(a) * dist,
-              y + Math.sin(a) * dist,
-              0.8 + rng() * 1.3,
-              0,
-              Math.PI * 2
-            );
-            ctx.fill();
+          if (!airbrushRendererRef.current) {
+            airbrushRendererRef.current = new AirbrushRenderer();
           }
+          const airSteps = Math.max(steps * 2, 110);
+          const airStepSpan = span / airSteps;
+          const airDabs: AirbrushDabSample[] = [];
+          for (let j = 0; j <= airSteps; j++) {
+            const uu = j / airSteps;
+            const ax = startX + span * uu;
+            const ay = midY - Math.sin(uu * Math.PI * 2) * amp;
+            const cp = clamp(0.16 + 0.84 * Math.sin(uu * Math.PI), 0.1, 1);
+            const tp =
+              brush.taperEnabled && brush.taperStrength > 0.01
+                ? clamp(Math.sin(uu * Math.PI) * 2.2, 0.2, 1)
+                : 1;
+            const dyn = computeStrokeDynamicsFactors({
+              curvedPressure: cp,
+              hasRealPressure: true,
+              pressureEnabled: brush.pressureEnabled,
+              pressureSizeEnabled: brush.pressureSizeEnabled,
+              pressureMinSize: brush.pressureMinSize,
+              pressureOpacityEnabled: brush.pressureOpacityEnabled,
+              pressureMinOpacity: brush.pressureMinOpacity,
+              taperFactor: tp,
+              taperEnabled: brush.taperEnabled,
+            });
+            const ar = Math.max(1.2, radiusBase * dyn.sizeFactor);
+            airDabs.push({
+              x: ax,
+              y: ay,
+              radius: ar,
+              alpha: computeAirbrushDabAlpha(
+                brush.opacity,
+                dyn.opacityFactor,
+                ar,
+                Math.max(1, airStepSpan),
+                brush.airbrushHardness ?? 0.15
+              ),
+              variantIndex: j,
+              rotationRad: (j * 2.399963229728653) % (Math.PI * 2),
+            });
+          }
+          airbrushRendererRef.current.renderDabBatch(
+            ctx,
+            testColor,
+            brush.airbrushHardness ?? 0.15,
+            brush.airbrushGrain ?? 0,
+            airDabs
+          );
+          break;
         } else if (brush.engineKind === 'watercolor') {
           const grad = ctx.createRadialGradient(x, y, r * 0.12, x, y, r * 1.2);
           const a = clamp(brush.opacity * opacityFactor * 0.22, 0.02, 0.35);
@@ -1082,7 +1120,9 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
     const isStamp = usesCustomStampEngine(brush);
     const stepDist = isStamp
       ? clamp(baseR * 2 * brush.stamp.spacing, 0.7, 64)
-      : Math.max(0.9, baseR * 0.28);
+      : brush.engineKind === 'spray'
+        ? computeAirbrushPaintStepDist(baseR)
+        : Math.max(0.9, baseR * 0.28);
 
     let distCursor = stepDist - stroke.residualDist;
     if (distCursor < 0) distCursor = 0;
@@ -1091,6 +1131,8 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
     const stampDabs: StampDabSample[] | null = isStamp ? [] : null;
     const pencilDabs: PencilDabSample[] | null =
       !isStamp && brush.engineKind === 'pencil' ? [] : null;
+    const airbrushDabs: AirbrushDabSample[] | null =
+      !isStamp && brush.engineKind === 'spray' ? [] : null;
 
     let sampled = false;
     while (distCursor <= curveLen) {
@@ -1169,46 +1211,40 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
             strokeAngle: angle,
           })
         );
+      } else if (airbrushDabs) {
+        stroke.airbrushDabCount += 1;
+        airbrushDabs.push({
+          x,
+          y,
+          radius: Math.max(0.8, r),
+          alpha: computeAirbrushDabAlpha(
+            brush.opacity,
+            opacityFactor,
+            Math.max(0.8, r),
+            stepDist,
+            brush.airbrushHardness ?? 0.15
+          ),
+          variantIndex: stroke.airbrushDabCount,
+          rotationRad:
+            (stroke.airbrushDabCount * 2.399963229728653) % (Math.PI * 2),
+        });
       } else {
         const isEraser = brush.engineKind === 'eraser';
         ctx.save();
         if (isEraser) ctx.globalCompositeOperation = 'destination-out';
-        if (brush.engineKind === 'spray') {
-          const dots = Math.max(6, Math.round(r * 1.8));
-          ctx.fillStyle = testColor;
-          for (let k = 0; k < dots; k++) {
-            const a = Math.random() * Math.PI * 2;
-            const dist = Math.sqrt(Math.random()) * r * 1.45;
-            ctx.globalAlpha = clamp(
-              brush.opacity * opacityFactor * (0.2 + Math.random() * 0.55),
+        ctx.fillStyle = isEraser ? '#000000' : testColor;
+        ctx.globalAlpha = isEraser
+          ? 1
+          : clamp(
+              brush.opacity *
+                opacityFactor *
+                (brush.engineKind === 'watercolor' ? 0.25 : 0.85),
               0.04,
-              0.85
+              1
             );
-            ctx.beginPath();
-            ctx.arc(
-              x + Math.cos(a) * dist,
-              y + Math.sin(a) * dist,
-              0.8 + Math.random() * 1.3,
-              0,
-              Math.PI * 2
-            );
-            ctx.fill();
-          }
-        } else {
-          ctx.fillStyle = isEraser ? '#000000' : testColor;
-          ctx.globalAlpha = isEraser
-            ? 1
-            : clamp(
-                brush.opacity *
-                  opacityFactor *
-                  (brush.engineKind === 'watercolor' ? 0.25 : 0.85),
-                0.04,
-                1
-              );
-          ctx.beginPath();
-          ctx.arc(x, y, r, 0, Math.PI * 2);
-          ctx.fill();
-        }
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
         ctx.restore();
       }
 
@@ -1243,6 +1279,18 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
         testColor,
         brush.pencilGrain,
         pencilDabs
+      );
+    }
+    if (airbrushDabs && airbrushDabs.length > 0) {
+      if (!airbrushRendererRef.current) {
+        airbrushRendererRef.current = new AirbrushRenderer();
+      }
+      airbrushRendererRef.current.renderDabBatch(
+        ctx,
+        testColor,
+        brush.airbrushHardness ?? 0.15,
+        brush.airbrushGrain ?? 0,
+        airbrushDabs
       );
     }
 
@@ -1297,6 +1345,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
       lastAzimuth: tilt.hasTilt ? tilt.azimuthRad : 0,
       totalDist: 0,
       residualDist: 0,
+      airbrushDabCount: 0,
       stabilizer: new OneEuroPointFilter(
         pt,
         e.timeStamp,
@@ -3287,6 +3336,85 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
                               updateSelectedBrush((prev) => ({
                                 ...prev,
                                 oilLoad: Number(e.target.value) / 100,
+                              }))
+                            }
+                            className="w-full accent-zinc-900"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedBrush.engineKind === 'spray' && (
+                    <div className="pt-4 border-t border-zinc-100 space-y-3">
+                      <div className="text-xs font-semibold text-zinc-900">
+                        エアブラシベース設定
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3">
+                        <div>
+                          <div className="flex items-center justify-between text-xs mb-1">
+                            <span className="text-zinc-600">硬さ</span>
+                            <div className="flex items-center gap-2">
+                              <span
+                                aria-hidden="true"
+                                className="inline-block w-5 h-5 rounded-full border border-zinc-200 bg-zinc-50 shrink-0"
+                                style={{
+                                  backgroundImage: `radial-gradient(circle, ${testColor} ${Math.round(
+                                    (selectedBrush.airbrushHardness ?? 0.15) *
+                                      84
+                                  )}%, transparent 100%)`,
+                                }}
+                              />
+                              <span className="font-mono tabular-nums font-medium">
+                                {Math.round(
+                                  (selectedBrush.airbrushHardness ?? 0.15) * 100
+                                )}
+                                %
+                              </span>
+                            </div>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={Math.round(
+                              (selectedBrush.airbrushHardness ?? 0.15) * 100
+                            )}
+                            onChange={(e) =>
+                              updateSelectedBrush((prev) => ({
+                                ...prev,
+                                airbrushHardness: Number(e.target.value) / 100,
+                              }))
+                            }
+                            className="w-full accent-zinc-900"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between text-xs mb-1">
+                            <span className="text-zinc-600">
+                              粒子感（ノイズ）
+                            </span>
+                            <span className="font-mono tabular-nums font-medium">
+                              {Math.round(
+                                (selectedBrush.airbrushGrain ?? 0) * 100
+                              ) === 0
+                                ? 'OFF'
+                                : `${Math.round(
+                                    (selectedBrush.airbrushGrain ?? 0) * 100
+                                  )}%`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={Math.round(
+                              (selectedBrush.airbrushGrain ?? 0) * 100
+                            )}
+                            onChange={(e) =>
+                              updateSelectedBrush((prev) => ({
+                                ...prev,
+                                airbrushGrain: Number(e.target.value) / 100,
                               }))
                             }
                             className="w-full accent-zinc-900"
