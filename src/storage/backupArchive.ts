@@ -22,15 +22,27 @@ import {
   ShortcutMap,
   sanitizeShortcutMap,
 } from '../shortcuts/shortcutRegistry';
+import {
+  CustomBrushFolder,
+  CustomBrushRecord,
+  MAX_CUSTOM_BRUSHES,
+  MAX_CUSTOM_BRUSH_FOLDERS,
+  generateCustomBrushFolderId,
+  generateCustomBrushId,
+  sanitizeCustomBrushFolder,
+  sanitizeCustomBrushRecord,
+} from '../types/customBrush';
 import {makeTileDbKey} from './boardDb';
 
 const ARCHIVE_MAGIC = 'SHIROBRD';
 const ARCHIVE_HEADER_BYTES = 16; // 8 magic + 4 version + 4 manifestLength
-const ARCHIVE_FORMAT_VERSION = 1;
+const ARCHIVE_FORMAT_VERSION = 3;
+const MIN_SUPPORTED_FORMAT_VERSION = 1;
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024; // 16 MiB safety cap
 const MAX_BOARDS_PER_ARCHIVE = 500;
 const MAX_TILES_PER_ARCHIVE = 100_000;
 const MAX_SINGLE_TILE_BYTES = 20 * 1024 * 1024; // 20 MiB safety cap per tile
+const MAX_SINGLE_BRUSH_ASSET_BYTES = 10 * 1024 * 1024; // 10 MiB safety cap per brush asset
 
 export type BackupScope = 'full' | 'board';
 export type BackupImportMode = 'merge' | 'replace';
@@ -54,13 +66,23 @@ interface ManifestTileEntry {
   updatedAt: number;
 }
 
-interface BackupManifestV1 {
-  formatVersion: 1;
+interface ManifestCustomBrushEntry {
+  brush: Omit<CustomBrushRecord, 'tipBlob' | 'grainBlob'>;
+  tipByteLength: number;
+  tipMimeType: string;
+  grainByteLength: number;
+  grainMimeType: string;
+}
+
+interface BackupManifest {
+  formatVersion: 1 | 2 | 3;
   scope: BackupScope;
   exportedAt: number;
   boards: BoardRecord[];
   tileEntries: ManifestTileEntry[];
   settings?: BackupAppSettings;
+  customBrushEntries?: ManifestCustomBrushEntry[];
+  customBrushFolders?: CustomBrushFolder[];
 }
 
 export interface BackupPreview {
@@ -68,11 +90,15 @@ export interface BackupPreview {
   exportedAt: number;
   boards: BoardRecord[];
   totalTileCount: number;
+  customBrushCount: number;
+  customBrushFolderCount: number;
   fileSizeBytes: number;
   hasSettings: boolean;
   settings?: BackupAppSettings;
   /** Internal validated tile index + byte offset for lazy File.slice extraction */
   _tileEntries: ManifestTileEntry[];
+  _customBrushEntries: ManifestCustomBrushEntry[];
+  _customBrushFolders: CustomBrushFolder[];
   _dataOffset: number;
 }
 
@@ -212,16 +238,25 @@ function generateFreshBoardId(index: number): string {
 }
 
 /**
- * Pack boards, raw PNG tile blobs, and optional app settings into a compact
- * zero-dependency `.shiroboard` v1 binary archive without base64 bloat.
+ * Pack boards, raw PNG tile blobs, optional app settings, and custom brush assets
+ * into a compact zero-dependency `.shiroboard` v2 binary archive without base64 bloat.
  */
 export function packBackupArchive(options: {
   scope: BackupScope;
   boards: BoardRecord[];
   tiles: TileRecord[];
   settings?: BackupAppSettings;
+  customBrushes?: readonly CustomBrushRecord[];
+  customBrushFolders?: readonly CustomBrushFolder[];
 }): Blob {
-  const {scope, boards, tiles, settings} = options;
+  const {
+    scope,
+    boards,
+    tiles,
+    settings,
+    customBrushes,
+    customBrushFolders,
+  } = options;
   const boardIndexById = new Map<string, number>();
   boards.forEach((b, idx) => boardIndexById.set(b.id, idx));
 
@@ -245,13 +280,44 @@ export function packBackupArchive(options: {
     tileBlobs.push(tile.blob);
   }
 
-  const manifest: BackupManifestV1 = {
+  const sanitizedFolders: CustomBrushFolder[] =
+    scope === 'full' && customBrushFolders && customBrushFolders.length > 0
+      ? customBrushFolders
+          .slice(0, MAX_CUSTOM_BRUSH_FOLDERS)
+          .map((f, idx) => sanitizeCustomBrushFolder(f, idx))
+      : [];
+
+  const customBrushEntries: ManifestCustomBrushEntry[] = [];
+  const brushAssetBlobs: Blob[] = [];
+
+  if (scope === 'full' && customBrushes && customBrushes.length > 0) {
+    for (const rawBrush of customBrushes.slice(0, MAX_CUSTOM_BRUSHES)) {
+      const sanitized = sanitizeCustomBrushRecord(rawBrush);
+      const {tipBlob, grainBlob, ...meta} = sanitized;
+      const validTip = tipBlob && tipBlob.size > 0 ? tipBlob : undefined;
+      const validGrain = grainBlob && grainBlob.size > 0 ? grainBlob : undefined;
+
+      customBrushEntries.push({
+        brush: meta,
+        tipByteLength: validTip ? validTip.size : 0,
+        tipMimeType: validTip?.type || 'image/png',
+        grainByteLength: validGrain ? validGrain.size : 0,
+        grainMimeType: validGrain?.type || 'image/png',
+      });
+      if (validTip) brushAssetBlobs.push(validTip);
+      if (validGrain) brushAssetBlobs.push(validGrain);
+    }
+  }
+
+  const manifest: BackupManifest = {
     formatVersion: ARCHIVE_FORMAT_VERSION,
     scope,
     exportedAt: Date.now(),
     boards,
     tileEntries,
     ...(scope === 'full' && settings ? {settings} : {}),
+    ...(customBrushEntries.length > 0 ? {customBrushEntries} : {}),
+    ...(sanitizedFolders.length > 0 ? {customBrushFolders: sanitizedFolders} : {}),
   };
 
   const encoder = new TextEncoder();
@@ -265,7 +331,7 @@ export function packBackupArchive(options: {
   view.setUint32(8, ARCHIVE_FORMAT_VERSION, true);
   view.setUint32(12, manifestBytes.byteLength, true);
 
-  return new Blob([header, manifestBytes, ...tileBlobs], {
+  return new Blob([header, manifestBytes, ...tileBlobs, ...brushAssetBlobs], {
     type: 'application/octet-stream',
   });
 }
@@ -296,7 +362,7 @@ export async function inspectBackupArchive(file: File): Promise<BackupPreview> {
 
   const headerView = new DataView(headerBuf);
   const version = headerView.getUint32(8, true);
-  if (version !== ARCHIVE_FORMAT_VERSION) {
+  if (version < MIN_SUPPORTED_FORMAT_VERSION || version > ARCHIVE_FORMAT_VERSION) {
     throw new Error(
       `このバックアップの形式バージョン（v${version}）は現在のアプリでは読み込めません`
     );
@@ -332,7 +398,7 @@ export async function inspectBackupArchive(file: File): Promise<BackupPreview> {
   }
 
   const rawManifest = parsed as Record<string, unknown>;
-  if (rawManifest.formatVersion !== ARCHIVE_FORMAT_VERSION) {
+  if (rawManifest.formatVersion !== version) {
     throw new Error('バックアップの形式バージョンが一致しません');
   }
 
@@ -419,6 +485,72 @@ export async function inspectBackupArchive(file: File): Promise<BackupPreview> {
     });
   }
 
+  const validatedCustomBrushes: ManifestCustomBrushEntry[] = [];
+  if (
+    version >= 2 &&
+    scope === 'full' &&
+    Array.isArray(rawManifest.customBrushEntries)
+  ) {
+    if (rawManifest.customBrushEntries.length > MAX_CUSTOM_BRUSHES) {
+      throw new Error('バックアップ内のカスタムブラシ数が上限を超えています');
+    }
+    rawManifest.customBrushEntries.forEach((rawEntry, idx) => {
+      if (!rawEntry || typeof rawEntry !== 'object') {
+        throw new Error('カスタムブラシ索引に破損した項目が含まれています');
+      }
+      const entry = rawEntry as Record<string, unknown>;
+      const tipByteLength = entry.tipByteLength;
+      const grainByteLength = entry.grainByteLength;
+      if (
+        typeof tipByteLength !== 'number' ||
+        !Number.isInteger(tipByteLength) ||
+        tipByteLength < 0 ||
+        tipByteLength > MAX_SINGLE_BRUSH_ASSET_BYTES ||
+        typeof grainByteLength !== 'number' ||
+        !Number.isInteger(grainByteLength) ||
+        grainByteLength < 0 ||
+        grainByteLength > MAX_SINGLE_BRUSH_ASSET_BYTES
+      ) {
+        throw new Error('カスタムブラシ画像データサイズが不正です');
+      }
+      const sanitizedBrush = sanitizeCustomBrushRecord(entry.brush, idx);
+      const {tipBlob: _t, grainBlob: _g, ...brushMeta} = sanitizedBrush;
+      const tipMimeType =
+        typeof entry.tipMimeType === 'string' &&
+        /^image\/(png|webp|jpeg)$/.test(entry.tipMimeType)
+          ? entry.tipMimeType
+          : 'image/png';
+      const grainMimeType =
+        typeof entry.grainMimeType === 'string' &&
+        /^image\/(png|webp|jpeg)$/.test(entry.grainMimeType)
+          ? entry.grainMimeType
+          : 'image/png';
+
+      totalPayloadBytes += tipByteLength + grainByteLength;
+      validatedCustomBrushes.push({
+        brush: brushMeta,
+        tipByteLength,
+        tipMimeType,
+        grainByteLength,
+        grainMimeType,
+      });
+    });
+  }
+
+  const validatedCustomFolders: CustomBrushFolder[] = [];
+  if (
+    version >= 3 &&
+    scope === 'full' &&
+    Array.isArray(rawManifest.customBrushFolders)
+  ) {
+    if (rawManifest.customBrushFolders.length > MAX_CUSTOM_BRUSH_FOLDERS) {
+      throw new Error('バックアップ内のブラシフォルダ数が上限を超えています');
+    }
+    rawManifest.customBrushFolders.forEach((rawFolder, idx) => {
+      validatedCustomFolders.push(sanitizeCustomBrushFolder(rawFolder, idx));
+    });
+  }
+
   const expectedFileSize = ARCHIVE_HEADER_BYTES + manifestLen + totalPayloadBytes;
   if (expectedFileSize !== file.size) {
     throw new Error(
@@ -441,23 +573,32 @@ export async function inspectBackupArchive(file: File): Promise<BackupPreview> {
     exportedAt,
     boards,
     totalTileCount: validatedEntries.length,
+    customBrushCount: validatedCustomBrushes.length,
+    customBrushFolderCount: validatedCustomFolders.length,
     fileSizeBytes: file.size,
     hasSettings: Boolean(settings),
     settings,
     _tileEntries: validatedEntries,
+    _customBrushEntries: validatedCustomBrushes,
+    _customBrushFolders: validatedCustomFolders,
     _dataOffset: ARCHIVE_HEADER_BYTES + manifestLen,
   };
 }
 
 /**
- * Lazily slice tile PNG payloads from the File into IndexedDB-ready BoardRecord[]
- * and TileRecord[] arrays. Remaps IDs on 'merge' so existing boards are never overwritten.
+ * Lazily slice tile PNG payloads and custom brush asset blobs from the File into
+ * IndexedDB-ready arrays. Remaps IDs on 'merge' so existing records are never overwritten.
  */
 export function prepareImportRecords(
   file: File,
   preview: BackupPreview,
   mode: BackupImportMode
-): {boards: BoardRecord[]; tiles: TileRecord[]} {
+): {
+  boards: BoardRecord[];
+  tiles: TileRecord[];
+  customBrushes: CustomBrushRecord[];
+  customBrushFolders: CustomBrushFolder[];
+} {
   const seenIds = new Set<string>();
   const finalBoards: BoardRecord[] = preview.boards.map((board, index) => {
     let targetId =
@@ -495,7 +636,72 @@ export function prepareImportRecords(
     });
   }
 
-  return {boards: finalBoards, tiles: finalTiles};
+  const seenFolderIds = new Set<string>();
+  const folderIdMap = new Map<string, string>();
+  const finalCustomBrushFolders: CustomBrushFolder[] =
+    preview._customBrushFolders.map((folder, idx) => {
+      let targetFolderId =
+        mode === 'merge' ? generateCustomBrushFolderId() : folder.id;
+      if (seenFolderIds.has(targetFolderId)) {
+        targetFolderId = generateCustomBrushFolderId();
+      }
+      seenFolderIds.add(targetFolderId);
+      folderIdMap.set(folder.id, targetFolderId);
+      return sanitizeCustomBrushFolder(
+        {
+          ...folder,
+          id: targetFolderId,
+        },
+        idx
+      );
+    });
+
+  const seenBrushIds = new Set<string>();
+  const finalCustomBrushes: CustomBrushRecord[] = [];
+
+  for (const entry of preview._customBrushEntries) {
+    let tipBlob: Blob | undefined;
+    if (entry.tipByteLength > 0) {
+      const end = cursor + entry.tipByteLength;
+      tipBlob = file.slice(cursor, end, entry.tipMimeType);
+      cursor = end;
+    }
+    let grainBlob: Blob | undefined;
+    if (entry.grainByteLength > 0) {
+      const end = cursor + entry.grainByteLength;
+      grainBlob = file.slice(cursor, end, entry.grainMimeType);
+      cursor = end;
+    }
+
+    let brushId =
+      mode === 'merge' ? generateCustomBrushId() : entry.brush.id;
+    if (seenBrushIds.has(brushId)) {
+      brushId = generateCustomBrushId();
+    }
+    seenBrushIds.add(brushId);
+
+    const mappedFolderId =
+      entry.brush.folderId && folderIdMap.has(entry.brush.folderId)
+        ? folderIdMap.get(entry.brush.folderId)!
+        : null;
+
+    finalCustomBrushes.push(
+      sanitizeCustomBrushRecord({
+        ...entry.brush,
+        id: brushId,
+        folderId: mappedFolderId,
+        ...(tipBlob ? {tipBlob} : {}),
+        ...(grainBlob ? {grainBlob} : {}),
+      })
+    );
+  }
+
+  return {
+    boards: finalBoards,
+    tiles: finalTiles,
+    customBrushes: finalCustomBrushes,
+    customBrushFolders: finalCustomBrushFolders,
+  };
 }
 
 export function buildBackupFilename(

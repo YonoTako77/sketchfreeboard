@@ -19,6 +19,8 @@ interface DataTransferModalProps {
   isOpen: boolean;
   initialFile: File | null;
   existingBoardCount: number;
+  existingCustomBrushCount?: number;
+  existingCustomBrushFolderCount?: number;
   isExporting: boolean;
   onClose: () => void;
   onExportAll: () => Promise<void>;
@@ -44,6 +46,8 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
   isOpen,
   initialFile,
   existingBoardCount,
+  existingCustomBrushCount = 0,
+  existingCustomBrushFolderCount = 0,
   isExporting,
   onClose,
   onExportAll,
@@ -284,11 +288,18 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
                     この端末のデータを書き出す
                   </h3>
                   <span className="text-[11px] text-zinc-500 font-mono tabular-nums">
-                    全 {existingBoardCount} ボード · アプリ設定込み
+                    全 {existingBoardCount} ボード
+                    {existingCustomBrushCount > 0
+                      ? ` · ブラシ ${existingCustomBrushCount} 本`
+                      : ''}
+                    {existingCustomBrushFolderCount > 0
+                      ? ` · フォルダ ${existingCustomBrushFolderCount} 件`
+                      : ''}
+                    {' · '}設定込み
                   </span>
                 </div>
                 <p className="text-xs text-zinc-500 leading-relaxed">
-                  すべての無限ボード（4レイヤー描画データ・背景・表示位置）とショートカット・ドック配置を 1 つのファイルにまとめます。個別ボードのみの書き出しはボード一覧から行えます。
+                  すべての無限ボード（レイヤー描画データ・背景・表示位置）、追加したカスタムブラシ（先端・紙目画像含む）、ショートカット・ドック配置を 1 つのファイルにまとめます。個別ボードのみの書き出しはボード一覧から行えます。
                 </p>
                 <button
                   type="button"
@@ -335,6 +346,22 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
                       <span className="font-mono tabular-nums">
                         {preview.totalTileCount} タイル
                       </span>
+                      {preview.customBrushCount > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            ブラシ {preview.customBrushCount} 本
+                          </span>
+                        </>
+                      )}
+                      {preview.customBrushFolderCount > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            フォルダ {preview.customBrushFolderCount} 件
+                          </span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">
                         {formatByteSize(preview.fileSizeBytes)}

@@ -42,13 +42,34 @@ import {
 import {
   deleteBoard,
   deleteBoardLayerTiles,
+  deleteCustomBrush,
+  deleteCustomBrushFolder,
   duplicateBoard,
   importBoardsAndTiles,
+  importCustomBrushFoldersToDb,
+  importCustomBrushesToDb,
   listBoards,
+  listCustomBrushFolders,
+  listCustomBrushes,
   loadAllTiles,
   loadBoardTiles,
   saveBoard,
+  saveCustomBrush,
+  saveCustomBrushFolder,
+  saveCustomBrushFoldersBatch,
+  saveCustomBrushesBatch,
 } from './storage/boardDb';
+import {
+  CustomBrushFolder,
+  CustomBrushRecord,
+  CustomBrushRuntimeAssets,
+  applyCustomBrushToSettings,
+  mapEngineKindToToolType,
+} from './types/customBrush';
+import {
+  CustomBrushAssetCache,
+  renderCustomBrushStrokePreviewDataUrl,
+} from './engine/customBrushEngine';
 import {
   BackupAppSettings,
   BackupImportMode,
@@ -96,6 +117,7 @@ import {
   worldDeltaToLocalAxes,
 } from './engine/selectionMath';
 import {BoardLibraryDrawer} from './components/BoardLibraryDrawer';
+import {BrushStudioModal} from './components/BrushStudioModal';
 import {ClipboardPasteBar} from './components/ClipboardPasteBar';
 import {CropSelectionOverlay} from './components/CropSelectionOverlay';
 import {DataTransferModal} from './components/DataTransferModal';
@@ -122,6 +144,7 @@ import {
 } from './shortcuts/shortcutRegistry';
 
 const DOCK_POS_STORAGE_KEY = 'shiroboard-dock-pos-v1';
+const DOCK_BRUSH_FOLDER_STORAGE_KEY = 'shiroboard-dock-brush-folder-v1';
 const STYLUS_ONLY_STORAGE_KEY = 'shiroboard-stylus-only-v1';
 const GLOBAL_PRESSURE_STORAGE_KEY = 'shiroboard-global-pressure-v1';
 const TOOL_PROFILES_STORAGE_KEY = 'shiroboard-tool-profiles-v1';
@@ -399,6 +422,30 @@ export default function App() {
   const [showShortcutModal, setShowShortcutModal] = useState(false);
   const [showPressureCurveModal, setShowPressureCurveModal] = useState(false);
   const [showDataTransferModal, setShowDataTransferModal] = useState(false);
+  const [showBrushStudioModal, setShowBrushStudioModal] = useState(false);
+  const [brushStudioInitialMode, setBrushStudioInitialMode] = useState<
+    'editor' | 'import'
+  >('editor');
+  const [customBrushes, setCustomBrushes] = useState<CustomBrushRecord[]>([]);
+  const [customBrushFolders, setCustomBrushFolders] = useState<
+    CustomBrushFolder[]
+  >([]);
+  const [activeCustomBrushId, setActiveCustomBrushId] = useState<string | null>(
+    null
+  );
+  const [activeDockFolderId, setActiveDockFolderId] = useState<string>(() => {
+    try {
+      return (
+        window.localStorage.getItem(DOCK_BRUSH_FOLDER_STORAGE_KEY) || 'all'
+      );
+    } catch {
+      return 'all';
+    }
+  });
+  const brushAssetCacheRef = useRef<CustomBrushAssetCache>(
+    new CustomBrushAssetCache()
+  );
+  const customBrushSaveTimerRef = useRef<number | null>(null);
   const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
   const [isExportingBackup, setIsExportingBackup] = useState(false);
   const [exportingBoardId, setExportingBoardId] = useState<string | null>(null);
@@ -482,7 +529,8 @@ export default function App() {
     showBoardDrawer ||
     showShortcutModal ||
     showPressureCurveModal ||
-    showDataTransferModal;
+    showDataTransferModal ||
+    showBrushStudioModal;
 
   // Live refs for 60fps pointer/RAF loops without stale closures
   const cameraRef = useRef(camera);
@@ -495,6 +543,10 @@ export default function App() {
   activeToolRef.current = activeTool;
   const brushSettingsRef = useRef(brushSettings);
   brushSettingsRef.current = brushSettings;
+  const customBrushesRef = useRef(customBrushes);
+  customBrushesRef.current = customBrushes;
+  const activeCustomBrushIdRef = useRef(activeCustomBrushId);
+  activeCustomBrushIdRef.current = activeCustomBrushId;
   const globalPressureRef = useRef(globalPressure);
   globalPressureRef.current = globalPressure;
   const viewportRef = useRef(viewport);
@@ -511,6 +563,8 @@ export default function App() {
   showShortcutModalRef.current = showShortcutModal;
   const showDataTransferModalRef = useRef(showDataTransferModal);
   showDataTransferModalRef.current = showDataTransferModal;
+  const showBrushStudioModalRef = useRef(showBrushStudioModal);
+  showBrushStudioModalRef.current = showBrushStudioModal;
   const activeSelectionRef = useRef(activeSelection);
   activeSelectionRef.current = activeSelection;
   const transformSessionRef = useRef(transformSession);
@@ -1233,10 +1287,13 @@ export default function App() {
     setIsExportingBackup(true);
     try {
       await flushActiveBoardSnapshot();
-      const [allBoards, allTiles] = await Promise.all([
-        listBoards(),
-        loadAllTiles(),
-      ]);
+      const [allBoards, allTiles, allCustomBrushes, allCustomBrushFolders] =
+        await Promise.all([
+          listBoards(),
+          loadAllTiles(),
+          listCustomBrushes(),
+          listCustomBrushFolders(),
+        ]);
       const settings: BackupAppSettings = {
         shortcuts: shortcutsRef.current,
         dockPosition: dockPositionRef.current,
@@ -1250,10 +1307,16 @@ export default function App() {
         boards: allBoards,
         tiles: allTiles,
         settings,
+        customBrushes: allCustomBrushes,
+        customBrushFolders: allCustomBrushFolders,
       });
       triggerBlobDownload(blob, buildBackupFilename('full'));
+      const brushSuffix =
+        allCustomBrushes.length > 0
+          ? `・カスタムブラシ ${allCustomBrushes.length} 本`
+          : '';
       showToast(
-        `全 ${allBoards.length} 件のボードと設定を書き出しました（${formatByteSize(blob.size)}）`
+        `全 ${allBoards.length} 件のボード${brushSuffix}と設定を書き出しました（${formatByteSize(blob.size)}）`
       );
     } catch {
       showToast('バックアップの書き出しに失敗しました');
@@ -1309,10 +1372,40 @@ export default function App() {
         await flushActiveBoardSnapshot();
       }
 
-      const {boards: importedBoards, tiles: importedTiles} =
-        prepareImportRecords(file, preview, mode);
+      const {
+        boards: importedBoards,
+        tiles: importedTiles,
+        customBrushes: importedCustomBrushes,
+        customBrushFolders: importedCustomBrushFolders,
+      } = prepareImportRecords(file, preview, mode);
 
       await importBoardsAndTiles(importedBoards, importedTiles, mode);
+
+      if (
+        preview.scope === 'full' &&
+        (importedCustomBrushes.length > 0 ||
+          importedCustomBrushFolders.length > 0 ||
+          mode === 'replace')
+      ) {
+        await importCustomBrushFoldersToDb(importedCustomBrushFolders, mode);
+        await importCustomBrushesToDb(importedCustomBrushes, mode);
+        const [refreshedBrushes, refreshedFolders] = await Promise.all([
+          listCustomBrushes(),
+          listCustomBrushFolders(),
+        ]);
+        brushAssetCacheRef.current.clear();
+        setCustomBrushFolders(refreshedFolders);
+        setCustomBrushes(refreshedBrushes);
+        if (
+          activeCustomBrushIdRef.current &&
+          !refreshedBrushes.some((b) => b.id === activeCustomBrushIdRef.current)
+        ) {
+          setActiveCustomBrushId(null);
+        }
+        for (const b of refreshedBrushes) {
+          void brushAssetCacheRef.current.ensureLoaded(b);
+        }
+      }
 
       if (applySettings && preview.settings) {
         setShortcuts(preview.settings.shortcuts);
@@ -1390,16 +1483,52 @@ export default function App() {
         requestRender();
       }
 
+      const brushSuffix =
+        importedCustomBrushes.length > 0
+          ? `・ブラシ ${importedCustomBrushes.length} 本`
+          : '';
       const settingsSuffix =
         applySettings && preview.settings ? '（設定も反映）' : '';
       showToast(
         mode === 'replace'
-          ? `${importedBoards.length} 件のボードでデータを復元しました${settingsSuffix}`
-          : `${importedBoards.length} 件のボードを追加取り込みしました${settingsSuffix}`
+          ? `${importedBoards.length} 件のボード${brushSuffix}でデータを復元しました${settingsSuffix}`
+          : `${importedBoards.length} 件のボード${brushSuffix}を追加取り込みしました${settingsSuffix}`
       );
     },
     [clearActiveSelection, flushActiveBoardSnapshot, requestRender, showToast]
   );
+
+  // Load saved custom brushes & folders from IndexedDB on startup & preload runtime canvases
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([listCustomBrushes(), listCustomBrushFolders()]).then(
+      async ([loaded, loadedFolders]) => {
+        if (cancelled) return;
+        setCustomBrushFolders(loadedFolders);
+        const hydrated = await Promise.all(
+          loaded.map(async (brush) => {
+            const assets = await brushAssetCacheRef.current.ensureLoaded(brush);
+            if (!brush.previewDataUrl) {
+              return {
+                ...brush,
+                previewDataUrl: renderCustomBrushStrokePreviewDataUrl(
+                  brush,
+                  assets
+                ),
+              };
+            }
+            return brush;
+          })
+        );
+        if (!cancelled) {
+          setCustomBrushes(hydrated);
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Dynamic layer mutations (1 to MAX_LAYERS)
   const updateActiveBoardLayers = useCallback(
@@ -2590,6 +2719,8 @@ export default function App() {
         clearImageQueue();
         commitActiveTransform();
       }
+      setActiveCustomBrushId(null);
+      activeCustomBrushIdRef.current = null;
       setActiveTool(tool);
       if (
         tool === 'pen' ||
@@ -2650,6 +2781,241 @@ export default function App() {
       }
     },
     [clearImageQueue, commitActiveTransform]
+  );
+
+  const handleSelectCustomBrush = useCallback(
+    (brushId: string) => {
+      const brush = customBrushesRef.current.find((b) => b.id === brushId);
+      if (!brush) return;
+      if (transformSessionRef.current) {
+        clearImageQueue();
+        commitActiveTransform();
+      }
+      const mappedTool = mapEngineKindToToolType(brush.engineKind);
+      activeCustomBrushIdRef.current = brush.id;
+      setActiveCustomBrushId(brush.id);
+      setActiveTool(mappedTool);
+      if (
+        mappedTool === 'pen' ||
+        mappedTool === 'watercolor' ||
+        mappedTool === 'oil' ||
+        mappedTool === 'spray'
+      ) {
+        lastColorToolRef.current = mappedTool;
+        setLastCreativeTool(mappedTool);
+      }
+      setBrushSettings((prev) => {
+        const next = applyCustomBrushToSettings(prev, brush);
+        brushSettingsRef.current = next;
+        return next;
+      });
+      void brushAssetCacheRef.current.ensureLoaded(brush);
+    },
+    [clearImageQueue, commitActiveTransform]
+  );
+
+  const handleSaveCustomBrush = useCallback(
+    async (brush: CustomBrushRecord, assets?: CustomBrushRuntimeAssets) => {
+      if (assets) {
+        brushAssetCacheRef.current.setDirect(
+          brush.id,
+          brush.tipBlob,
+          brush.grainBlob,
+          assets
+        );
+      } else {
+        await brushAssetCacheRef.current.ensureLoaded(brush);
+      }
+      engineRef.current?.invalidateCustomBrushCache(brush.id);
+      await saveCustomBrush(brush);
+      setCustomBrushes((prev) => {
+        const exists = prev.some((b) => b.id === brush.id);
+        const next = exists
+          ? prev.map((b) => (b.id === brush.id ? brush : b))
+          : [...prev, brush];
+        next.sort(
+          (a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt
+        );
+        return next;
+      });
+      if (activeCustomBrushIdRef.current === brush.id) {
+        const mappedTool = mapEngineKindToToolType(brush.engineKind);
+        setActiveTool(mappedTool);
+        setBrushSettings((prev) => {
+          const next = applyCustomBrushToSettings(prev, brush);
+          brushSettingsRef.current = next;
+          return next;
+        });
+      }
+    },
+    []
+  );
+
+  const handleAddCustomBrushesBatch = useCallback(
+    async (
+      items: Array<{
+        record: CustomBrushRecord;
+        assets: CustomBrushRuntimeAssets;
+      }>
+    ) => {
+      if (items.length === 0) return;
+      for (const item of items) {
+        brushAssetCacheRef.current.setDirect(
+          item.record.id,
+          item.record.tipBlob,
+          item.record.grainBlob,
+          item.assets
+        );
+        engineRef.current?.invalidateCustomBrushCache(item.record.id);
+      }
+      const records = items.map((i) => i.record);
+      await saveCustomBrushesBatch(records);
+      setCustomBrushes((prev) => {
+        const merged = [...prev, ...records];
+        merged.sort(
+          (a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt
+        );
+        return merged;
+      });
+      showToast(`${records.length} 本のカスタムブラシを追加しました`);
+    },
+    [showToast]
+  );
+
+  const handleDeleteCustomBrush = useCallback(
+    async (brushId: string) => {
+      await deleteCustomBrush(brushId);
+      brushAssetCacheRef.current.delete(brushId);
+      engineRef.current?.invalidateCustomBrushCache(brushId);
+      setCustomBrushes((prev) => prev.filter((b) => b.id !== brushId));
+      if (activeCustomBrushIdRef.current === brushId) {
+        activeCustomBrushIdRef.current = null;
+        setActiveCustomBrushId(null);
+      }
+    },
+    []
+  );
+
+  const handleReorderCustomBrushes = useCallback(async (orderedIds: string[]) => {
+    const orderMap = new Map<string, number>();
+    orderedIds.forEach((id, idx) => orderMap.set(id, idx + 1));
+    const updated = customBrushesRef.current
+      .map((b) => ({
+        ...b,
+        sortOrder: orderMap.get(b.id) ?? b.sortOrder,
+      }))
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    setCustomBrushes(updated);
+    await saveCustomBrushesBatch(updated);
+  }, []);
+
+  const handleSelectDockFolder = useCallback((folderId: string) => {
+    setActiveDockFolderId(folderId);
+    try {
+      window.localStorage.setItem(DOCK_BRUSH_FOLDER_STORAGE_KEY, folderId);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleSaveCustomBrushFolder = useCallback(
+    async (folder: CustomBrushFolder) => {
+      await saveCustomBrushFolder(folder);
+      setCustomBrushFolders((prev) => {
+        const exists = prev.some((f) => f.id === folder.id);
+        const next = exists
+          ? prev.map((f) => (f.id === folder.id ? folder : f))
+          : [...prev, folder];
+        next.sort(
+          (a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt
+        );
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleSaveCustomBrushFoldersBatch = useCallback(
+    async (foldersToSave: readonly CustomBrushFolder[]) => {
+      if (foldersToSave.length === 0) return;
+      await saveCustomBrushFoldersBatch(foldersToSave);
+      setCustomBrushFolders((prev) => {
+        const map = new Map<string, CustomBrushFolder>();
+        for (const f of prev) map.set(f.id, f);
+        for (const f of foldersToSave) map.set(f.id, f);
+        return Array.from(map.values()).sort(
+          (a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt
+        );
+      });
+    },
+    []
+  );
+
+  const handleDeleteCustomBrushFolder = useCallback(
+    async (folderId: string, mode: 'keep-brushes' | 'delete-brushes') => {
+      await deleteCustomBrushFolder(folderId, mode);
+      setCustomBrushFolders((prev) => prev.filter((f) => f.id !== folderId));
+
+      if (mode === 'delete-brushes') {
+        const removedIds = new Set(
+          customBrushesRef.current
+            .filter((b) => b.folderId === folderId)
+            .map((b) => b.id)
+        );
+        for (const id of removedIds) {
+          brushAssetCacheRef.current.delete(id);
+          engineRef.current?.invalidateCustomBrushCache(id);
+        }
+        setCustomBrushes((prev) => prev.filter((b) => b.folderId !== folderId));
+        if (
+          activeCustomBrushIdRef.current &&
+          removedIds.has(activeCustomBrushIdRef.current)
+        ) {
+          activeCustomBrushIdRef.current = null;
+          setActiveCustomBrushId(null);
+        }
+        showToast('フォルダと中のブラシを削除しました');
+      } else {
+        const now = Date.now();
+        setCustomBrushes((prev) =>
+          prev.map((b) =>
+            b.folderId === folderId ? {...b, folderId: null, updatedAt: now} : b
+          )
+        );
+        showToast('フォルダを削除しました（ブラシは未分類へ移動）');
+      }
+
+      setActiveDockFolderId((prev) => {
+        if (prev !== folderId) return prev;
+        try {
+          window.localStorage.setItem(DOCK_BRUSH_FOLDER_STORAGE_KEY, 'all');
+        } catch {
+          // ignore
+        }
+        return 'all';
+      });
+    },
+    [showToast]
+  );
+
+  const handleMoveCustomBrushesToFolder = useCallback(
+    async (brushIds: readonly string[], targetFolderId: string | null) => {
+      if (brushIds.length === 0) return;
+      const idSet = new Set(brushIds);
+      const now = Date.now();
+      const changed: CustomBrushRecord[] = [];
+      const nextAll = customBrushesRef.current.map((b) => {
+        if (!idSet.has(b.id)) return b;
+        const updated = {...b, folderId: targetFolderId, updatedAt: now};
+        changed.push(updated);
+        return updated;
+      });
+      if (changed.length === 0) return;
+      setCustomBrushes(nextAll);
+      await saveCustomBrushesBatch(changed);
+      showToast(`${changed.length} 本のブラシを移動しました`);
+    },
+    [showToast]
   );
 
   const performEyedropperPick = useCallback(
@@ -2795,6 +3161,62 @@ export default function App() {
 
         const next = {...prev, ...partial};
         brushSettingsRef.current = next;
+
+        const activeCustomId = activeCustomBrushIdRef.current;
+        if (
+          activeCustomId &&
+          (partial.size !== undefined ||
+            partial.opacity !== undefined ||
+            partial.smoothing !== undefined ||
+            partial.pressureEnabled !== undefined ||
+            partial.pressureSizeEnabled !== undefined ||
+            partial.pressureMinSize !== undefined ||
+            partial.pressureOpacityEnabled !== undefined ||
+            partial.pressureMinOpacity !== undefined ||
+            partial.taperEnabled !== undefined ||
+            partial.taperStrength !== undefined ||
+            partial.pencilHardness !== undefined ||
+            partial.pencilGrain !== undefined ||
+            partial.pencilTiltEnabled !== undefined ||
+            partial.oilMix !== undefined ||
+            partial.oilLoad !== undefined)
+        ) {
+          const target = customBrushesRef.current.find(
+            (b) => b.id === activeCustomId
+          );
+          if (target) {
+            const updatedBrush: CustomBrushRecord = {
+              ...target,
+              size: next.size,
+              opacity: next.opacity,
+              smoothing: next.smoothing,
+              pressureEnabled: next.pressureEnabled,
+              pressureSizeEnabled: next.pressureSizeEnabled,
+              pressureMinSize: next.pressureMinSize,
+              pressureOpacityEnabled: next.pressureOpacityEnabled,
+              pressureMinOpacity: next.pressureMinOpacity,
+              taperEnabled: next.taperEnabled,
+              taperStrength: next.taperStrength,
+              pencilHardness: next.pencilHardness,
+              pencilGrain: next.pencilGrain,
+              pencilTiltEnabled: next.pencilTiltEnabled,
+              oilMix: next.oilMix,
+              oilLoad: next.oilLoad,
+              updatedAt: Date.now(),
+            };
+            setCustomBrushes((list) =>
+              list.map((b) => (b.id === activeCustomId ? updatedBrush : b))
+            );
+            if (customBrushSaveTimerRef.current !== null) {
+              window.clearTimeout(customBrushSaveTimerRef.current);
+            }
+            customBrushSaveTimerRef.current = window.setTimeout(() => {
+              customBrushSaveTimerRef.current = null;
+              void saveCustomBrush(updatedBrush);
+            }, 260);
+          }
+          return next;
+        }
 
         const profileKey = getBrushProfileKey(currentTool, next.penVariant);
         if (
@@ -3122,7 +3544,11 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Never intercept while editing shortcuts, transferring backups, or typing inside form inputs
-      if (showShortcutModalRef.current || showDataTransferModalRef.current) {
+      if (
+        showShortcutModalRef.current ||
+        showDataTransferModalRef.current ||
+        showBrushStudioModalRef.current
+      ) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -3141,7 +3567,9 @@ export default function App() {
         return;
       }
 
-      if (e.code === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const map = shortcutsRef.current;
+
+      if (matchesKeyBinding(e, map.toggleDock)) {
         e.preventDefault();
         if (!e.repeat) {
           setActivePopover(null);
@@ -3149,8 +3577,6 @@ export default function App() {
         }
         return;
       }
-
-      const map = shortcutsRef.current;
 
       // 1) Clickless instant eyedropper at current cursor position (default: Alt / Option)
       if (matchesKeyBinding(e, map.eyedropperInstant)) {
@@ -3233,7 +3659,15 @@ export default function App() {
         return;
       }
 
-      if (e.repeat) return;
+      if (e.repeat) {
+        if (
+          e.code === 'Tab' &&
+          Object.values(map).some((binding) => matchesKeyBinding(e, binding))
+        ) {
+          e.preventDefault();
+        }
+        return;
+      }
 
       // 5) Modals & panels
       if (matchesKeyBinding(e, map.toggleShortcuts)) {
@@ -3767,6 +4201,12 @@ export default function App() {
     lastDrawEventSourceRef.current = 'down';
     const downTilt = extractStylusTilt(nativeDown, cameraRef.current.rotation);
 
+    const activeCustomBrushObj = activeCustomBrushIdRef.current
+      ? customBrushesRef.current.find(
+          (b) => b.id === activeCustomBrushIdRef.current
+        ) ?? null
+      : null;
+
     engine.beginStroke(
       activeLayerIdRef.current,
       tool,
@@ -3779,6 +4219,14 @@ export default function App() {
         zoom: cameraRef.current.zoom,
         timestamp: downTimestamp,
         tilt: downTilt,
+        customBrush: activeCustomBrushObj
+          ? {
+              brush: activeCustomBrushObj,
+              assets: brushAssetCacheRef.current.getSync(
+                activeCustomBrushObj.id
+              ),
+            }
+          : null,
       }
     );
     if (globalPressureRef.current.responsePriority === 'low-latency') {
@@ -4816,6 +5264,10 @@ export default function App() {
           activeTool={activeTool}
           lastCreativeTool={lastCreativeTool}
           brushSettings={brushSettings}
+          customBrushes={customBrushes}
+          customBrushFolders={customBrushFolders}
+          activeCustomBrushId={activeCustomBrushId}
+          activeDockFolderId={activeDockFolderId}
           globalPressure={globalPressure}
           selectionLayerScope={selectionLayerScope}
           selectionCustomLayerIds={selectionCustomLayerIds}
@@ -4835,6 +5287,13 @@ export default function App() {
           onToggleStylusOnly={handleToggleStylusOnly}
           onSetActivePopover={setActivePopover}
           onSelectTool={handleSelectTool}
+          onSelectCustomBrush={handleSelectCustomBrush}
+          onSelectDockFolder={handleSelectDockFolder}
+          onOpenBrushStudio={(mode = 'editor') => {
+            setBrushStudioInitialMode(mode);
+            setShowBrushStudioModal(true);
+            setActivePopover(null);
+          }}
           onUpdateBrushSettings={handleUpdateBrushSettings}
           onChangeSelectionLayerScope={handleChangeSelectionLayerScope}
           onToggleSelectionCustomLayer={handleToggleSelectionCustomLayer}
@@ -4902,6 +5361,8 @@ export default function App() {
         isOpen={showDataTransferModal}
         initialFile={pendingImportFile}
         existingBoardCount={boards.length}
+        existingCustomBrushCount={customBrushes.length}
+        existingCustomBrushFolderCount={customBrushFolders.length}
         isExporting={isExportingBackup}
         onClose={() => {
           setShowDataTransferModal(false);
@@ -4909,6 +5370,29 @@ export default function App() {
         }}
         onExportAll={handleExportAllBackup}
         onConfirmImport={handleConfirmImportBackup}
+      />
+
+      {/* Custom Brush Studio & Multi-Format Importer Modal */}
+      <BrushStudioModal
+        isOpen={showBrushStudioModal}
+        brushes={customBrushes}
+        folders={customBrushFolders}
+        activeBrushId={activeCustomBrushId}
+        initialFolderId={activeDockFolderId}
+        assetCache={brushAssetCacheRef.current}
+        globalPressure={globalPressure}
+        defaultColor={brushSettings.color}
+        initialMode={brushStudioInitialMode}
+        onClose={() => setShowBrushStudioModal(false)}
+        onSelectBrush={handleSelectCustomBrush}
+        onSaveBrush={handleSaveCustomBrush}
+        onAddBrushesBatch={handleAddCustomBrushesBatch}
+        onDeleteBrush={handleDeleteCustomBrush}
+        onReorderBrushes={handleReorderCustomBrushes}
+        onSaveFolder={handleSaveCustomBrushFolder}
+        onSaveFoldersBatch={handleSaveCustomBrushFoldersBatch}
+        onDeleteFolder={handleDeleteCustomBrushFolder}
+        onMoveBrushesToFolder={handleMoveCustomBrushesToFolder}
       />
 
       {/* Interactive Crop Selection Overlay */}

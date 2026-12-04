@@ -53,6 +53,17 @@ import {
   PencilGraphiteRenderer,
   computePencilDabSample,
 } from './pencilEngine';
+import {
+  CustomBrushRecord,
+  CustomBrushRuntimeAssets,
+  CustomBrushStampSettings,
+  usesCustomStampEngine,
+} from '../types/customBrush';
+import {
+  CustomStampRenderer,
+  StampDabSample,
+  computeStampDabsForStep,
+} from './customBrushEngine';
 
 interface TileSnapshot {
   layerId: LayerId;
@@ -122,6 +133,12 @@ interface ActiveStrokeState {
   oilState: OilStrokeState | null;
   watercolorTiles: Map<string, HTMLCanvasElement> | null;
   inkBufferTiles: Map<string, HTMLCanvasElement> | null;
+  customStamp: {
+    brushId: string;
+    isEraser: boolean;
+    stamp: CustomBrushStampSettings;
+    assets: CustomBrushRuntimeAssets;
+  } | null;
   activeHistory: HistoryEntry;
 }
 
@@ -268,6 +285,7 @@ export class InfiniteCanvasEngine {
   private selectionMask: SelectionRegion | null = null;
   private floatingTransform: FloatingTransformBuffer | null = null;
   private pencilRenderer: PencilGraphiteRenderer;
+  private stampRenderer: CustomStampRenderer;
   private stitchCanvas: HTMLCanvasElement | null = null;
   private strokeCompositeCache: StrokeCompositeCache | null = null;
   private viewportCtxCache = new WeakMap<
@@ -289,7 +307,12 @@ export class InfiniteCanvasEngine {
       this.historyLimit = normalizeHistoryLimit(callbacks.historyLimit);
     }
     this.pencilRenderer = new PencilGraphiteRenderer();
+    this.stampRenderer = new CustomStampRenderer();
     this.resetLayerMaps();
+  }
+
+  public invalidateCustomBrushCache(brushId: string): void {
+    this.stampRenderer.invalidateBrushCache(brushId);
   }
 
   public invalidateCompositeCache(): void {
@@ -1451,6 +1474,10 @@ export class InfiniteCanvasEngine {
       zoom?: number;
       timestamp?: number;
       tilt?: StylusTiltInput;
+      customBrush?: {
+        brush: CustomBrushRecord;
+        assets: CustomBrushRuntimeAssets;
+      } | null;
     }
   ): void {
     if (this.activeStroke) {
@@ -1494,13 +1521,26 @@ export class InfiniteCanvasEngine {
       settings.size * 0.5 * initialDynamics.sizeFactor
     );
 
+    const customBrushOpt = options?.customBrush ?? null;
+    const customStamp =
+      customBrushOpt && usesCustomStampEngine(customBrushOpt.brush)
+        ? {
+            brushId: customBrushOpt.brush.id,
+            isEraser:
+              tool === 'eraser' || customBrushOpt.brush.engineKind === 'eraser',
+            stamp: {...customBrushOpt.brush.stamp},
+            assets: customBrushOpt.assets,
+          }
+        : null;
+
     const oilInitialRadius = Math.max(1.1, initialRadius);
     const oilState =
-      tool === 'oil'
+      !customStamp && tool === 'oil'
         ? this.createOilStrokeState(layerId, settings, worldPos, oilInitialRadius)
         : null;
 
     const useInkBuffer =
+      !customStamp &&
       tool === 'pen' &&
       settings.penVariant === 'ink' &&
       settings.opacity < 0.995;
@@ -1542,13 +1582,69 @@ export class InfiniteCanvasEngine {
       residualDist: 0,
       hasMoved: false,
       oilState,
-      watercolorTiles: tool === 'watercolor' ? new Map() : null,
+      watercolorTiles: !customStamp && tool === 'watercolor' ? new Map() : null,
       inkBufferTiles: useInkBuffer ? new Map() : null,
+      customStamp,
       activeHistory: {tiles: new Map()},
     };
 
     // Render initial contact dab
-    if (tool === 'oil') {
+    if (customStamp) {
+      const initStep = Math.max(
+        0.65,
+        initialRadius * 2 * customStamp.stamp.spacing
+      );
+      const initDabs = computeStampDabsForStep({
+        x: worldPos.x,
+        y: worldPos.y,
+        baseRadius: initialRadius,
+        stepDist: initStep,
+        curvedPressure,
+        hasRealPressure,
+        pressureEnabled: settings.pressureEnabled,
+        pressureOpacityEnabled: settings.pressureOpacityEnabled,
+        pressureMinOpacity: settings.pressureMinOpacity,
+        toolOpacity: settings.opacity,
+        taperFactor: initialTaper,
+        taperEnabled: settings.taperEnabled,
+        strokeAngle: 0,
+        tiltAmount: this.activeStroke.lastTiltAmount,
+        tiltAzimuth: this.activeStroke.lastTiltAzimuth,
+        stamp: customStamp.stamp,
+      });
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const d of initDabs) {
+        const r = Math.hypot(d.radiusX, d.radiusY) + 2;
+        if (d.x - r < minX) minX = d.x - r;
+        if (d.y - r < minY) minY = d.y - r;
+        if (d.x + r > maxX) maxX = d.x + r;
+        if (d.y + r > maxY) maxY = d.y + r;
+      }
+      if (minX < maxX) {
+        this.drawAcrossTiles(
+          layerId,
+          {minX, minY, maxX, maxY},
+          this.activeStroke.activeHistory,
+          null,
+          (ctx) => {
+            this.stampRenderer.renderDabBatch(
+              ctx,
+              {
+                brushId: customStamp.brushId,
+                color: settings.color,
+                isEraser: customStamp.isEraser,
+                stamp: customStamp.stamp,
+                assets: customStamp.assets,
+              },
+              initDabs
+            );
+          }
+        );
+      }
+    } else if (tool === 'oil') {
       this.renderOilInitialTouch(
         this.activeStroke,
         worldPos.x,
@@ -1649,7 +1745,14 @@ export class InfiniteCanvasEngine {
     const baseRadius = Math.max(0.5, stroke.settings.size * 0.5);
     const zoomInv = 1 / Math.max(1, stroke.zoom);
     let stepDist = clamp(baseRadius * 0.24, 0.34 * zoomInv, 2.6);
-    if (stroke.tool === 'pen' && stroke.settings.penVariant === 'pencil') {
+    const customStamp = stroke.customStamp;
+    if (customStamp) {
+      stepDist = clamp(
+        baseRadius * 2 * customStamp.stamp.spacing,
+        Math.max(0.42 * zoomInv, 0.45),
+        Math.max(4.5, baseRadius * 6)
+      );
+    } else if (stroke.tool === 'pen' && stroke.settings.penVariant === 'pencil') {
       // Calibrated pencil spacing (~3.5-5x overlap) so flow-compensated alpha never quantizes out
       const tiltBoost =
         stroke.settings.pencilTiltEnabled &&
@@ -1674,11 +1777,18 @@ export class InfiniteCanvasEngine {
     let distCursor = stepDist - stroke.residualDist;
     if (distCursor < 0) distCursor = 0;
 
+    const isCustomStamp = customStamp !== null;
     const isPencil =
-      stroke.tool === 'pen' && stroke.settings.penVariant === 'pencil';
-    const isInk = stroke.tool === 'pen' && stroke.settings.penVariant === 'ink';
-    const isEraser = stroke.tool === 'eraser';
+      !isCustomStamp &&
+      stroke.tool === 'pen' &&
+      stroke.settings.penVariant === 'pencil';
+    const isInk =
+      !isCustomStamp &&
+      stroke.tool === 'pen' &&
+      stroke.settings.penVariant === 'ink';
+    const isEraser = !isCustomStamp && stroke.tool === 'eraser';
 
+    const stampBatch: StampDabSample[] | null = isCustomStamp ? [] : null;
     const pencilBatch: PencilDabSample[] | null = isPencil ? [] : null;
     const capsuleBatch: Array<{
       x0: number;
@@ -1728,7 +1838,50 @@ export class InfiniteCanvasEngine {
       const combinedTaper = startTaper * endTaper;
       const angle = Math.atan2(stroke.lastDirection.y, stroke.lastDirection.x);
 
-      if (pencilBatch) {
+      if (stampBatch && customStamp) {
+        const {sizeFactor, opacityFactor} = computeStrokeDynamicsFactors({
+          curvedPressure: interpPressure,
+          hasRealPressure: stroke.hasRealPressure,
+          pressureEnabled: stroke.settings.pressureEnabled,
+          pressureSizeEnabled: stroke.settings.pressureSizeEnabled,
+          pressureMinSize: stroke.settings.pressureMinSize,
+          pressureOpacityEnabled: stroke.settings.pressureOpacityEnabled,
+          pressureMinOpacity: stroke.settings.pressureMinOpacity,
+          taperFactor: combinedTaper,
+          taperEnabled: stroke.settings.taperEnabled,
+        });
+        const radius = Math.max(0.4, stroke.settings.size * 0.5 * sizeFactor);
+        const stepDabs = computeStampDabsForStep({
+          x,
+          y,
+          baseRadius: radius,
+          stepDist,
+          curvedPressure: interpPressure,
+          hasRealPressure: stroke.hasRealPressure,
+          pressureEnabled: stroke.settings.pressureEnabled,
+          pressureOpacityEnabled: stroke.settings.pressureOpacityEnabled,
+          pressureMinOpacity: stroke.settings.pressureMinOpacity,
+          toolOpacity: stroke.settings.opacity,
+          taperFactor: combinedTaper,
+          taperEnabled: stroke.settings.taperEnabled,
+          strokeAngle: angle,
+          tiltAmount: interpTilt,
+          tiltAzimuth: interpAzimuth,
+          stamp: customStamp.stamp,
+        });
+        for (let k = 0; k < stepDabs.length; k++) {
+          const d = stepDabs[k];
+          stampBatch.push(d);
+          const pad = Math.hypot(d.radiusX, d.radiusY) + 2;
+          if (d.x - pad < batchMinX) batchMinX = d.x - pad;
+          if (d.y - pad < batchMinY) batchMinY = d.y - pad;
+          if (d.x + pad > batchMaxX) batchMaxX = d.x + pad;
+          if (d.y + pad > batchMaxY) batchMaxY = d.y + pad;
+        }
+        stroke.lastDrawnPoint = {x, y};
+        stroke.lastDrawnRadius = radius;
+        stroke.lastDrawnOpacityFactor = opacityFactor;
+      } else if (pencilBatch) {
         const {sizeFactor, opacityFactor} = computeStrokeDynamicsFactors({
           curvedPressure: interpPressure,
           hasRealPressure: stroke.hasRealPressure,
@@ -1833,6 +1986,34 @@ export class InfiniteCanvasEngine {
       }
       sampled = true;
       distCursor += stepDist;
+    }
+
+    // Flush batched custom stamp dabs (1 ctx lock & clip per tile per segment)
+    if (
+      stampBatch &&
+      customStamp &&
+      stampBatch.length > 0 &&
+      batchMinX < batchMaxX
+    ) {
+      this.drawAcrossTiles(
+        stroke.layerId,
+        {minX: batchMinX, minY: batchMinY, maxX: batchMaxX, maxY: batchMaxY},
+        stroke.activeHistory,
+        null,
+        (ctx) => {
+          this.stampRenderer.renderDabBatch(
+            ctx,
+            {
+              brushId: customStamp.brushId,
+              color: stroke.settings.color,
+              isEraser: customStamp.isEraser,
+              stamp: customStamp.stamp,
+              assets: customStamp.assets,
+            },
+            stampBatch
+          );
+        }
+      );
     }
 
     // Flush batched pencil dabs (1 ctx lock & clip per tile per segment)

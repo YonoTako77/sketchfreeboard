@@ -28,6 +28,7 @@ export type ShortcutActionId =
   | 'pasteSelection'
   | 'deselect'
   | 'exportImage'
+  | 'toggleDock'
   | 'toggleShortcuts';
 
 export type ShortcutCategory =
@@ -317,6 +318,12 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     defaultBinding: {code: 'Digit0', key: '0', mod: false, shift: false, alt: false},
   },
   {
+    id: 'toggleDock',
+    category: 'キャンバス操作',
+    label: 'ツールバー（ドック）を開閉',
+    defaultBinding: {code: 'Tab', mod: false, shift: false, alt: false},
+  },
+  {
     id: 'undo',
     category: '編集・保存',
     label: '元に戻す',
@@ -494,7 +501,7 @@ export type CaptureKeyResult =
  * while keeping physical code for IME-resilient letter/digit matching.
  */
 export function captureKeyBinding(e: KeyboardEvent): CaptureKeyResult {
-  if (e.code === 'Escape' || e.code === 'Space' || e.code === 'Tab') {
+  if (e.code === 'Escape' || e.code === 'Space') {
     return {status: 'ignore'};
   }
 
@@ -549,6 +556,7 @@ export function captureKeyBinding(e: KeyboardEvent): CaptureKeyResult {
 
   // 2) Named special / function / numpad keys
   if (
+    e.code === 'Tab' ||
     e.code.startsWith('Numpad') ||
     e.code.startsWith('Arrow') ||
     /^F([1-9]|1[0-2])$/.test(e.code) ||
@@ -694,6 +702,7 @@ const CODE_DISPLAY_MAP: Record<string, string> = {
   Backspace: 'Backspace',
   Delete: 'Del',
   Enter: 'Enter',
+  Tab: 'Tab',
 };
 
 export function formatKeyBinding(binding: KeyBinding, isMac: boolean): string {

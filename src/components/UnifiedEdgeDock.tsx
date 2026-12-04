@@ -73,6 +73,12 @@ import {
 } from '../engine/pencilEngine';
 import {LayerPanel} from './LayerPanel';
 import {PWAInstallButton} from './PWAInstallButton';
+import {
+  CUSTOM_BRUSH_ENGINE_META,
+  CustomBrushFolder,
+  CustomBrushRecord,
+  usesCustomStampEngine,
+} from '../types/customBrush';
 
 interface UnifiedEdgeDockProps {
   dockPosition: DockPosition;
@@ -86,6 +92,10 @@ interface UnifiedEdgeDockProps {
   activeTool: ToolType;
   lastCreativeTool: CreativeToolType;
   brushSettings: BrushSettings;
+  customBrushes: readonly CustomBrushRecord[];
+  customBrushFolders: readonly CustomBrushFolder[];
+  activeCustomBrushId: string | null;
+  activeDockFolderId: string;
   globalPressure: GlobalPressureSettings;
   selectionLayerScope: SelectionLayerScope;
   selectionCustomLayerIds: readonly LayerId[];
@@ -109,6 +119,9 @@ interface UnifiedEdgeDockProps {
   onToggleStylusOnly: () => void;
   onSetActivePopover: (popover: DockPopover) => void;
   onSelectTool: (tool: ToolType, keepPopoverOpen?: boolean) => void;
+  onSelectCustomBrush: (brushId: string) => void;
+  onSelectDockFolder: (folderId: string) => void;
+  onOpenBrushStudio: (mode?: 'editor' | 'import') => void;
   onUpdateBrushSettings: (partial: Partial<BrushSettings>) => void;
   onChangeSelectionLayerScope: (scope: SelectionLayerScope) => void;
   onToggleSelectionCustomLayer: (id: LayerId) => void;
@@ -283,6 +296,10 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   activeTool,
   lastCreativeTool,
   brushSettings,
+  customBrushes,
+  customBrushFolders,
+  activeCustomBrushId,
+  activeDockFolderId,
   globalPressure,
   selectionLayerScope,
   selectionCustomLayerIds,
@@ -299,6 +316,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onToggleStylusOnly,
   onSetActivePopover,
   onSelectTool,
+  onSelectCustomBrush,
+  onSelectDockFolder,
+  onOpenBrushStudio,
   onUpdateBrushSettings,
   onChangeSelectionLayerScope,
   onToggleSelectionCustomLayer,
@@ -346,9 +366,52 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   const ActiveCreativeIcon = activeCreativeMeta.icon;
   const creativeIsActive = isCreativeTool(activeTool);
 
+  const activeCustomBrush = activeCustomBrushId
+    ? customBrushes.find((b) => b.id === activeCustomBrushId) ?? null
+    : null;
+  const activeCustomUsesStamp =
+    activeCustomBrush !== null && usesCustomStampEngine(activeCustomBrush);
+  const creativeCustomBrushes = customBrushes.filter(
+    (b) => b.engineKind !== 'eraser'
+  );
+  const eraserCustomBrushes = customBrushes.filter(
+    (b) => b.engineKind === 'eraser'
+  );
+
   const isEyedropper = activeTool === 'eyedropper';
   const isEraser = activeTool === 'eraser';
   const isSelectTool = activeTool === 'select';
+
+  const domainCustomBrushes = isEraser
+    ? eraserCustomBrushes
+    : creativeCustomBrushes;
+  const validFolderIds = new Set(customBrushFolders.map((f) => f.id));
+  const dockRelevantFolders = customBrushFolders.filter((f) =>
+    domainCustomBrushes.some((b) => b.folderId === f.id)
+  );
+  const dockUncategorizedCount = domainCustomBrushes.filter(
+    (b) => !b.folderId || !validFolderIds.has(b.folderId)
+  ).length;
+  const effectiveDockFolderId =
+    activeDockFolderId === 'all'
+      ? 'all'
+      : activeDockFolderId === 'uncategorized'
+        ? dockUncategorizedCount > 0 && dockRelevantFolders.length > 0
+          ? 'uncategorized'
+          : 'all'
+        : dockRelevantFolders.some((f) => f.id === activeDockFolderId)
+          ? activeDockFolderId
+          : 'all';
+  const filteredDomainCustomBrushes =
+    effectiveDockFolderId === 'all'
+      ? domainCustomBrushes
+      : effectiveDockFolderId === 'uncategorized'
+        ? domainCustomBrushes.filter(
+            (b) => !b.folderId || !validFolderIds.has(b.folderId)
+          )
+        : domainCustomBrushes.filter(
+            (b) => b.folderId === effectiveDockFolderId
+          );
   const showBrushSize =
     activeTool !== 'fill' &&
     activeTool !== 'hand' &&
@@ -480,19 +543,21 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
           {/* 1) Unified Brush / Color / Fill / Eraser / Eyedropper Settings */}
           {activePopover === 'tool' && activeTool !== 'hand' && (
             <div className="w-[min(316px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] overflow-y-auto rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 p-4 text-zinc-900">
-              <div className="flex items-center justify-between pb-2.5 border-b border-zinc-100">
-                <span className="text-xs font-semibold text-zinc-900">
-                  {isEraser
-                    ? '消しゴムの設定'
-                    : isEyedropper
-                      ? 'スポイトの設定'
-                      : `画材・カラー（${activeCreativeMeta.label}）`}
+              <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
+                <span className="text-xs font-semibold text-zinc-900 truncate">
+                  {activeCustomBrush
+                    ? `カスタム（${activeCustomBrush.name}）`
+                    : isEraser
+                      ? '消しゴムの設定'
+                      : isEyedropper
+                        ? 'スポイトの設定'
+                        : `画材・カラー（${activeCreativeMeta.label}）`}
                 </span>
                 <button
                   type="button"
                   onClick={() => onSetActivePopover(null)}
                   aria-label="設定を閉じる"
-                  className="w-8 h-8 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
+                  className="w-8 h-8 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -504,7 +569,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100">
                     {CREATIVE_TOOLS.map((tool) => {
                       const Icon = tool.icon;
-                      const active = activeTool === tool.id;
+                      const active =
+                        !activeCustomBrushId && activeTool === tool.id;
                       const hint = shortcutHints.tools[tool.id];
                       return (
                         <button
@@ -529,7 +595,186 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </div>
                 )}
 
-                {activeTool === 'pen' && (
+                {/* Custom Brush Switcher + Studio Trigger (shown in Creative & Eraser popovers) */}
+                {(creativeIsActive || isEraser) && (
+                  <div className="pt-2.5 border-t border-zinc-100 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-zinc-500">
+                        {isEraser ? 'カスタム消しゴム' : 'カスタムブラシ'}
+                        {(isEraser
+                          ? eraserCustomBrushes.length
+                          : creativeCustomBrushes.length) > 0 && (
+                          <span className="ml-1 font-mono tabular-nums text-zinc-400">
+                            (
+                            {isEraser
+                              ? eraserCustomBrushes.length
+                              : creativeCustomBrushes.length}
+                            )
+                          </span>
+                        )}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {!isEraser && creativeCustomBrushes.length === 0 && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenBrushStudio('import')}
+                            className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors whitespace-nowrap"
+                          >
+                            ファイル読込
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onOpenBrushStudio('editor')}
+                          className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-zinc-700 hover:text-zinc-900 hover:bg-zinc-100 transition-colors flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>追加・管理</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {domainCustomBrushes.length > 0 && (
+                      <>
+                        {/* Horizontal Folder Tabs (only rendered when folders contain brushes in this domain) */}
+                        {dockRelevantFolders.length > 0 && (
+                          <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                            <button
+                              type="button"
+                              aria-pressed={effectiveDockFolderId === 'all'}
+                              onClick={() => onSelectDockFolder('all')}
+                              className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                                effectiveDockFolderId === 'all'
+                                  ? 'bg-zinc-900 text-white'
+                                  : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-900'
+                              }`}
+                            >
+                              <span>すべて</span>
+                              <span className="font-mono tabular-nums opacity-75">
+                                {domainCustomBrushes.length}
+                              </span>
+                            </button>
+
+                            {dockRelevantFolders.map((folder) => {
+                              const count = domainCustomBrushes.filter(
+                                (b) => b.folderId === folder.id
+                              ).length;
+                              const isTabActive =
+                                effectiveDockFolderId === folder.id;
+                              return (
+                                <button
+                                  key={folder.id}
+                                  type="button"
+                                  aria-pressed={isTabActive}
+                                  onClick={() => onSelectDockFolder(folder.id)}
+                                  className={`min-h-[34px] max-w-[136px] px-2.5 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                                    isTabActive
+                                      ? 'bg-zinc-900 text-white'
+                                      : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-900'
+                                  }`}
+                                >
+                                  <span className="truncate">{folder.name}</span>
+                                  <span className="font-mono tabular-nums opacity-75 shrink-0">
+                                    {count}
+                                  </span>
+                                </button>
+                              );
+                            })}
+
+                            {dockUncategorizedCount > 0 && (
+                              <button
+                                type="button"
+                                aria-pressed={
+                                  effectiveDockFolderId === 'uncategorized'
+                                }
+                                onClick={() =>
+                                  onSelectDockFolder('uncategorized')
+                                }
+                                className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                                  effectiveDockFolderId === 'uncategorized'
+                                    ? 'bg-zinc-900 text-white'
+                                    : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-900'
+                                }`}
+                              >
+                                <span>未分類</span>
+                                <span className="font-mono tabular-nums opacity-75">
+                                  {dockUncategorizedCount}
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                          {filteredDomainCustomBrushes.map((cb) => {
+                            const isSelected = activeCustomBrushId === cb.id;
+                            return (
+                              <button
+                                key={cb.id}
+                                type="button"
+                                aria-pressed={isSelected}
+                                onClick={() => onSelectCustomBrush(cb.id)}
+                                className={`min-h-[46px] p-1.5 rounded-xl border text-left transition-colors flex flex-col justify-between ${
+                                  isSelected
+                                    ? 'border-zinc-900 bg-zinc-900 text-white'
+                                    : 'border-zinc-200 bg-zinc-50/70 text-zinc-800 hover:bg-zinc-100/80'
+                                }`}
+                              >
+                                <span className="text-[10px] font-medium truncate w-full leading-tight">
+                                  {cb.name}
+                                </span>
+                                {cb.previewDataUrl && (
+                                  <span
+                                    className={`mt-1 h-4 w-full rounded flex items-center justify-center overflow-hidden ${
+                                      isSelected ? 'bg-white/95' : 'bg-white'
+                                    }`}
+                                  >
+                                    <img
+                                      src={cb.previewDataUrl}
+                                      alt=""
+                                      className="h-3.5 w-full object-contain"
+                                    />
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
+
+                    {activeCustomBrush && (
+                      <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-zinc-500">
+                        <span className="truncate">
+                          {CUSTOM_BRUSH_ENGINE_META.find(
+                            (m) => m.id === activeCustomBrush.engineKind
+                          )?.label ?? activeCustomBrush.engineKind}
+                          {activeCustomUsesStamp && (
+                            <>
+                              {' · '}
+                              <span className="font-mono tabular-nums">
+                                間隔{' '}
+                                {Math.round(
+                                  activeCustomBrush.stamp.spacing * 100
+                                )}
+                                %
+                              </span>
+                            </>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onOpenBrushStudio('editor')}
+                          className="text-[11px] font-medium text-blue-600 hover:underline whitespace-nowrap shrink-0"
+                        >
+                          詳細調整
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {activeTool === 'pen' && !activeCustomUsesStamp && (
                   <div>
                     <span className="block text-[11px] font-medium text-zinc-500 mb-1.5">
                       ペン種別
