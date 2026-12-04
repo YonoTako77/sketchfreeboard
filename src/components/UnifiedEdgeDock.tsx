@@ -63,7 +63,10 @@ import {
   resolveBoardGridSettings,
 } from '../types/board';
 import {radToDeg} from '../engine/cameraMath';
-import {PRESSURE_CURVE_PRESETS} from '../engine/strokeDynamics';
+import {
+  PRESSURE_CURVE_PRESETS,
+  buildPressureCurveSvgPath,
+} from '../engine/strokeDynamics';
 import {
   PENCIL_HARDNESS_ORDER,
   PENCIL_HARDNESS_SPECS,
@@ -1324,11 +1327,19 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                                   strokeDasharray="2 2"
                                 />
                                 <path
-                                  d={`M 3 21 C ${(3 + globalPressure.cp1.x * 26).toFixed(1)} ${(21 - globalPressure.cp1.y * 18).toFixed(1)}, ${(3 + globalPressure.cp2.x * 26).toFixed(1)} ${(21 - globalPressure.cp2.y * 18).toFixed(1)}, 29 3`}
+                                  d={buildPressureCurveSvgPath(
+                                    globalPressure.points,
+                                    (x, y) => ({
+                                      sx: 3 + x * 26,
+                                      sy: 21 - y * 18,
+                                    }),
+                                    24
+                                  )}
                                   fill="none"
                                   stroke="#18181B"
                                   strokeWidth="1.8"
                                   strokeLinecap="round"
+                                  strokeLinejoin="round"
                                 />
                               </svg>
                               <div className="min-w-0">
@@ -1338,7 +1349,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                                 <div className="text-[10px] text-zinc-500 truncate">
                                   全ツール共通 ·{' '}
                                   {globalPressure.preset === 'custom'
-                                    ? 'カスタム'
+                                    ? `カスタム (${globalPressure.points.length}点)`
                                     : PRESSURE_CURVE_PRESETS[
                                         globalPressure.preset
                                       ].label}

@@ -44,6 +44,10 @@ export type PressureCurvePreset =
   | 's-curve'
   | 'custom';
 
+export const MIN_PRESSURE_CURVE_POINTS = 2;
+export const MAX_PRESSURE_CURVE_POINTS = 8;
+export const MIN_PRESSURE_POINT_GAP = 0.03;
+
 export interface PressureCurvePoint {
   x: number; // 0..1 (input pressure)
   y: number; // 0..1 (output pressure)
@@ -51,6 +55,9 @@ export interface PressureCurvePoint {
 
 export interface GlobalPressureSettings {
   preset: PressureCurvePreset;
+  /** Multi-point monotone cubic spline control points (2..8 pts, endpoints adjustable in x & y) */
+  points: PressureCurvePoint[];
+  /** Legacy 2-point cubic Bezier fallback synced for backward compatibility */
   cp1: PressureCurvePoint;
   cp2: PressureCurvePoint;
   lowLatencyPreview: boolean;

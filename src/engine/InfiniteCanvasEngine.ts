@@ -44,7 +44,7 @@ import {
   ZERO_STYLUS_TILT,
   computeStrokeDynamicsFactors,
   createDefaultGlobalPressureSettings,
-  evaluatePressureCurve,
+  evaluatePressureFromSettings,
   expSmoothingAlpha,
   fillVariableWidthCapsule,
 } from './strokeDynamics';
@@ -1469,11 +1469,7 @@ export class InfiniteCanvasEngine {
       ? clamp(pressure > 0 ? pressure : 0.22, 0.015, 1)
       : 0.72;
     const curvedPressure = hasRealPressure
-      ? evaluatePressureCurve(
-          rawInputPressure,
-          globalPressure.cp1,
-          globalPressure.cp2
-        )
+      ? evaluatePressureFromSettings(rawInputPressure, globalPressure)
       : 0.72;
 
     const initialTaper =
@@ -1960,10 +1956,9 @@ export class InfiniteCanvasEngine {
       stroke.rawSmoothedPressure =
         stroke.rawSmoothedPressure +
         (clampedRaw - stroke.rawSmoothedPressure) * pAlpha;
-      curvedPressure = evaluatePressureCurve(
+      curvedPressure = evaluatePressureFromSettings(
         stroke.rawSmoothedPressure,
-        stroke.globalPressure.cp1,
-        stroke.globalPressure.cp2
+        stroke.globalPressure
       );
     } else {
       curvedPressure = 0.72;

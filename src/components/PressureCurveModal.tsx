@@ -1,8 +1,12 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {RotateCcw, Trash2, X} from 'lucide-react';
+import {Plus, RotateCcw, Trash2, X} from 'lucide-react';
 import {
   BrushSettings,
   GlobalPressureSettings,
+  MAX_PRESSURE_CURVE_POINTS,
+  MIN_PRESSURE_CURVE_POINTS,
+  MIN_PRESSURE_POINT_GAP,
+  PressureCurvePoint,
   PressureCurvePreset,
   StrokeResponsePriority,
 } from '../types/board';
@@ -11,12 +15,18 @@ import {
   OneEuroPointFilter,
   PRESSURE_CURVE_PRESETS,
   StylusTiltInput,
+  buildPressureCurveSvgPath,
+  buildPressureSegmentSvgPath,
+  clonePressurePoints,
   computeStrokeDynamicsFactors,
   createDefaultGlobalPressureSettings,
-  evaluatePressureCurve,
+  deriveLegacyBeziersFromPoints,
+  evaluatePressureFromSettings,
+  evaluatePressureSpline,
   expSmoothingAlpha,
   extractStylusTilt,
   fillVariableWidthCapsule,
+  sanitizePressureCurvePoints,
 } from '../engine/strokeDynamics';
 import {
   PENCIL_HARDNESS_SPECS,
@@ -56,12 +66,12 @@ const RESPONSE_PRIORITY_OPTIONS: ReadonlyArray<{
   },
 ];
 
-const GRAPH_W = 280;
-const GRAPH_H = 180;
-const PAD_L = 28;
-const PAD_R = 14;
-const PAD_T = 14;
-const PAD_B = 24;
+const GRAPH_W = 316;
+const GRAPH_H = 204;
+const PAD_L = 32;
+const PAD_R = 16;
+const PAD_T = 16;
+const PAD_B = 28;
 const PLOT_W = GRAPH_W - PAD_L - PAD_R;
 const PLOT_H = GRAPH_H - PAD_T - PAD_B;
 
@@ -70,6 +80,62 @@ function normToSvg(x: number, y: number): {sx: number; sy: number} {
     sx: PAD_L + clamp(x, 0, 1) * PLOT_W,
     sy: PAD_T + (1 - clamp(y, 0, 1)) * PLOT_H,
   };
+}
+
+function getPointLabel(index: number, total: number): string {
+  if (index === 0) return '始点（入り）';
+  if (index === total - 1) return '終点（最大圧）';
+  return `調整点 #${index}`;
+}
+
+function describePointImpact(
+  point: PressureCurvePoint,
+  index: number,
+  total: number
+): string {
+  const xPct = Math.round(point.x * 100);
+  const yPct = Math.round(point.y * 100);
+
+  if (index === 0) {
+    if (point.x > 0.02 && point.y > 0.02) {
+      return `入力 ${xPct}% 未満を出力 ${yPct}% に固定し、軽い誤接触を抑えつつ最小太さを確保します`;
+    }
+    if (point.x > 0.02) {
+      return `入力 ${xPct}% 未満の微弱な接触を抑え、しっかりペンを当ててから反応させます`;
+    }
+    if (point.y > 0.02) {
+      return `ごく軽いタッチでも最小 ${yPct}% から描き始め、細い線の途切れを防ぎます`;
+    }
+    return '始点（0% → 0%）：右へ動かすと軽い接触の閾値、上へ動かすと最小出力の底上げになります';
+  }
+
+  if (index === total - 1) {
+    if (point.x < 0.98 && point.y < 0.98) {
+      return `入力 ${xPct}% で上限出力 ${yPct}% に到達し、弱い力でも安定した最大幅を保ちます`;
+    }
+    if (point.x < 0.98) {
+      return `入力 ${xPct}% で最大出力 100% に到達し、強く押し込まずに最大の太さ・濃さを出せます`;
+    }
+    if (point.y < 0.98) {
+      return `強く押し込んでも出力を ${yPct}% までに抑え、繊細なタッチを保ちやすくします`;
+    }
+    return '終点（100% → 100%）：左へ動かすと軽い力で最大到達、下へ動かすと最大出力の上限を抑えます';
+  }
+
+  const zone =
+    point.x < 0.35
+      ? '弱圧帯（入り・淡い描写）'
+      : point.x <= 0.7
+        ? '中圧帯（普段の主線）'
+        : '強圧帯（メリハリ・強調）';
+  const diff = yPct - xPct;
+  if (diff >= 5) {
+    return `${zone}でリニアより +${diff}% 強く反応し、軽い力でも太く・濃く出やすくなります`;
+  }
+  if (diff <= -5) {
+    return `${zone}でリニアより ${diff}% 控えめに反応し、細線や淡い階調を制御しやすくなります`;
+  }
+  return `${zone}で入力どおり素直に反応します（上下ドラッグで強弱を微調整）`;
 }
 
 export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
@@ -82,14 +148,34 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const testCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const pencilRendererRef = useRef<PencilGraphiteRenderer | null>(null);
-  const [draggingHandle, setDraggingHandle] = useState<'cp1' | 'cp2' | null>(
+  const lastPointTapRef = useRef<{index: number; time: number} | null>(null);
+
+  const points = useMemo(
+    () =>
+      globalPressure.points &&
+      globalPressure.points.length >= MIN_PRESSURE_CURVE_POINTS
+        ? globalPressure.points
+        : clonePressurePoints(PRESSURE_CURVE_PRESETS.standard.points),
+    [globalPressure.points]
+  );
+
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
+  const [hoverAddPoint, setHoverAddPoint] = useState<PressureCurvePoint | null>(
     null
   );
   const [liveSample, setLiveSample] = useState<{
     input: number;
     output: number;
     isStylus: boolean;
+    isDrawing: boolean;
     tiltDeg: number | null;
+    sizePx: number;
+    opacityPct: number;
+  } | null>(null);
+  const [recentStrokeRange, setRecentStrokeRange] = useState<{
+    min: number;
+    max: number;
   } | null>(null);
   const [hasTestStrokes, setHasTestStrokes] = useState(false);
 
@@ -106,6 +192,8 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     hasTilt: boolean;
     totalDist: number;
     residualDist: number;
+    minInput: number;
+    maxInput: number;
   }>({
     active: false,
     pointerId: null,
@@ -119,7 +207,16 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     hasTilt: false,
     totalDist: 0,
     residualDist: 0,
+    minInput: 0,
+    maxInput: 0,
   });
+
+  // Keep selected index valid if points shrink
+  useEffect(() => {
+    if (selectedIndex !== null && selectedIndex >= points.length) {
+      setSelectedIndex(null);
+    }
+  }, [points.length, selectedIndex]);
 
   const getPencilRenderer = useCallback(() => {
     if (!pencilRendererRef.current) {
@@ -128,18 +225,56 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     return pencilRendererRef.current;
   }, []);
 
-  // Close on Escape
+  const commitPoints = useCallback(
+    (nextRaw: PressureCurvePoint[]) => {
+      const clean = sanitizePressureCurvePoints(nextRaw, points);
+      const {cp1, cp2} = deriveLegacyBeziersFromPoints(clean);
+      onChangeGlobalPressure({
+        ...globalPressure,
+        preset: 'custom',
+        points: clean,
+        cp1,
+        cp2,
+      });
+    },
+    [globalPressure, onChangeGlobalPressure, points]
+  );
+
+  const deletePointAt = useCallback(
+    (index: number) => {
+      if (index <= 0 || index >= points.length - 1) return;
+      if (points.length <= MIN_PRESSURE_CURVE_POINTS) return;
+      const next = points.filter((_, i) => i !== index);
+      commitPoints(next);
+      setDraggingIndex(null);
+      setSelectedIndex(null);
+    },
+    [commitPoints, points]
+  );
+
+  // Keyboard shortcuts: Escape closes modal, Delete/Backspace removes selected intermediate point
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
+        return;
+      }
+      if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        selectedIndex !== null &&
+        selectedIndex > 0 &&
+        selectedIndex < points.length - 1
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        deletePointAt(selectedIndex);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, selectedIndex, points.length, deletePointAt]);
 
   const initTestCanvas = useCallback(() => {
     const canvas = testCanvasRef.current;
@@ -159,6 +294,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     }
     setHasTestStrokes(false);
     setLiveSample(null);
+    setRecentStrokeRange(null);
   }, []);
 
   useEffect(() => {
@@ -167,77 +303,188 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     return () => window.cancelAnimationFrame(raf);
   }, [isOpen, initTestCanvas]);
 
-  const updateHandleFromClient = useCallback(
-    (handle: 'cp1' | 'cp2', clientX: number, clientY: number) => {
+  const clientToNormalized = useCallback(
+    (clientX: number, clientY: number): {nx: number; ny: number} | null => {
       const svg = svgRef.current;
-      if (!svg) return;
+      if (!svg) return null;
       const rect = svg.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-
+      if (rect.width <= 0 || rect.height <= 0) return null;
       const svgX = ((clientX - rect.left) / rect.width) * GRAPH_W;
       const svgY = ((clientY - rect.top) / rect.height) * GRAPH_H;
-      const nx = clamp((svgX - PAD_L) / PLOT_W, 0.03, 0.97);
-      const ny = clamp(1 - (svgY - PAD_T) / PLOT_H, 0, 1);
-
-      if (handle === 'cp1') {
-        const clampedX = clamp(
-          nx,
-          0.03,
-          Math.max(0.05, globalPressure.cp2.x - 0.04)
-        );
-        onChangeGlobalPressure({
-          ...globalPressure,
-          preset: 'custom',
-          cp1: {x: Number(clampedX.toFixed(3)), y: Number(ny.toFixed(3))},
-        });
-      } else {
-        const clampedX = clamp(
-          nx,
-          Math.min(0.95, globalPressure.cp1.x + 0.04),
-          0.97
-        );
-        onChangeGlobalPressure({
-          ...globalPressure,
-          preset: 'custom',
-          cp2: {x: Number(clampedX.toFixed(3)), y: Number(ny.toFixed(3))},
-        });
-      }
+      return {
+        nx: clamp((svgX - PAD_L) / PLOT_W, 0, 1),
+        ny: clamp(1 - (svgY - PAD_T) / PLOT_H, 0, 1),
+      };
     },
-    [globalPressure, onChangeGlobalPressure]
+    []
   );
 
-  const handleSelectPreset = (preset: Exclude<PressureCurvePreset, 'custom'>) => {
+  const updatePointFromClient = useCallback(
+    (index: number, clientX: number, clientY: number) => {
+      const norm = clientToNormalized(clientX, clientY);
+      if (!norm || index < 0 || index >= points.length) return;
+
+      const minX =
+        index === 0 ? 0 : points[index - 1].x + MIN_PRESSURE_POINT_GAP;
+      const maxX =
+        index === points.length - 1
+          ? 1
+          : points[index + 1].x - MIN_PRESSURE_POINT_GAP;
+
+      const nextX = Number(clamp(norm.nx, minX, maxX).toFixed(3));
+      const nextY = Number(clamp(norm.ny, 0, 1).toFixed(3));
+      const next = points.map((pt, i) =>
+        i === index ? {x: nextX, y: nextY} : pt
+      );
+      commitPoints(next);
+    },
+    [clientToNormalized, commitPoints, points]
+  );
+
+  const canInsertAtX = useCallback(
+    (nx: number): boolean => {
+      if (points.length >= MAX_PRESSURE_CURVE_POINTS) return false;
+      for (const pt of points) {
+        if (Math.abs(nx - pt.x) < MIN_PRESSURE_POINT_GAP + 0.012) {
+          return false;
+        }
+      }
+      return true;
+    },
+    [points]
+  );
+
+  const insertPointAtX = useCallback(
+    (nx: number): number | null => {
+      const clampedX = Number(clamp(nx, 0, 1).toFixed(3));
+      if (!canInsertAtX(clampedX)) return null;
+      const ny = Number(
+        evaluatePressureSpline(clampedX, points).toFixed(3)
+      );
+      const next = [...points, {x: clampedX, y: ny}].sort((a, b) => a.x - b.x);
+      const insertedIdx = next.findIndex(
+        (pt) => Math.abs(pt.x - clampedX) < 1e-4
+      );
+      commitPoints(next);
+      return insertedIdx >= 0 ? insertedIdx : null;
+    },
+    [canInsertAtX, commitPoints, points]
+  );
+
+  const handleAddPointInLargestGap = () => {
+    if (points.length >= MAX_PRESSURE_CURVE_POINTS) return;
+    let bestMid = 0.5;
+    let bestSpan = -1;
+    for (let i = 0; i < points.length - 1; i++) {
+      const span = points[i + 1].x - points[i].x;
+      if (span > bestSpan) {
+        bestSpan = span;
+        bestMid = (points[i].x + points[i + 1].x) * 0.5;
+      }
+    }
+    const insertedIdx = insertPointAtX(bestMid);
+    if (insertedIdx !== null) {
+      setSelectedIndex(insertedIdx);
+    }
+  };
+
+  const handleResetSelectedEndpoint = () => {
+    if (selectedIndex === null) return;
+    if (selectedIndex === 0) {
+      const next = points.map((pt, i) => (i === 0 ? {x: 0, y: 0} : pt));
+      commitPoints(next);
+    } else if (selectedIndex === points.length - 1) {
+      const next = points.map((pt, i) =>
+        i === points.length - 1 ? {x: 1, y: 1} : pt
+      );
+      commitPoints(next);
+    }
+  };
+
+  const handleSelectPreset = (
+    preset: Exclude<PressureCurvePreset, 'custom'>
+  ) => {
     const def = PRESSURE_CURVE_PRESETS[preset];
     onChangeGlobalPressure({
       ...globalPressure,
       preset,
+      points: clonePressurePoints(def.points),
       cp1: {...def.cp1},
       cp2: {...def.cp2},
     });
+    setSelectedIndex(null);
+    setDraggingIndex(null);
   };
 
   const handleResetAll = () => {
     onChangeGlobalPressure(createDefaultGlobalPressureSettings());
+    setSelectedIndex(null);
+    setDraggingIndex(null);
   };
 
-  // Build smooth SVG path for the cubic Bezier pressure curve
-  const {curvePath, areaPath, p0, c1, c2, p3} = useMemo(() => {
-    const start = normToSvg(0, 0);
-    const ctrl1 = normToSvg(globalPressure.cp1.x, globalPressure.cp1.y);
-    const ctrl2 = normToSvg(globalPressure.cp2.x, globalPressure.cp2.y);
-    const end = normToSvg(1, 1);
-    const path = `M ${start.sx.toFixed(1)} ${start.sy.toFixed(1)} C ${ctrl1.sx.toFixed(1)} ${ctrl1.sy.toFixed(1)}, ${ctrl2.sx.toFixed(1)} ${ctrl2.sy.toFixed(1)}, ${end.sx.toFixed(1)} ${end.sy.toFixed(1)}`;
+  // Compute SVG geometry for multi-point PCHIP curve, plateaus, and active influence segment
+  const {
+    curvePath,
+    areaPath,
+    activeSegmentPath,
+    activeInfluenceBounds,
+    svgPoints,
+    startPt,
+    endPt,
+  } = useMemo(() => {
+    const path = buildPressureCurveSvgPath(points, normToSvg, 72);
+    const bottomLeft = normToSvg(0, 0);
     const bottomRight = normToSvg(1, 0);
-    const area = `${path} L ${bottomRight.sx.toFixed(1)} ${bottomRight.sy.toFixed(1)} L ${start.sx.toFixed(1)} ${start.sy.toFixed(1)} Z`;
+    const area = `${path} L ${bottomRight.sx.toFixed(1)} ${bottomRight.sy.toFixed(1)} L ${bottomLeft.sx.toFixed(1)} ${bottomLeft.sy.toFixed(1)} Z`;
+
+    const focusIdx = draggingIndex ?? selectedIndex;
+    let segPath = '';
+    let bounds: {x0: number; x1: number} | null = null;
+    if (focusIdx !== null && focusIdx >= 0 && focusIdx < points.length) {
+      const leftX = focusIdx === 0 ? 0 : points[focusIdx - 1].x;
+      const rightX =
+        focusIdx === points.length - 1 ? 1 : points[focusIdx + 1].x;
+      segPath = buildPressureSegmentSvgPath(
+        points,
+        leftX,
+        rightX,
+        normToSvg,
+        36
+      );
+      bounds = {x0: leftX, x1: rightX};
+    }
+
     return {
       curvePath: path,
       areaPath: area,
-      p0: start,
-      c1: ctrl1,
-      c2: ctrl2,
-      p3: end,
+      activeSegmentPath: segPath,
+      activeInfluenceBounds: bounds,
+      svgPoints: points.map((pt) => normToSvg(pt.x, pt.y)),
+      startPt: points[0],
+      endPt: points[points.length - 1],
     };
-  }, [globalPressure.cp1, globalPressure.cp2]);
+  }, [points, draggingIndex, selectedIndex]);
+
+  const computeEstimatedBrushOutput = useCallback(
+    (outP: number, hasRealPressure: boolean) => {
+      const {sizeFactor, opacityFactor} = computeStrokeDynamicsFactors({
+        curvedPressure: outP,
+        hasRealPressure,
+        pressureEnabled: true,
+        pressureSizeEnabled: activeBrush.pressureSizeEnabled,
+        pressureMinSize: activeBrush.pressureMinSize,
+        pressureOpacityEnabled: activeBrush.pressureOpacityEnabled,
+        pressureMinOpacity: activeBrush.pressureMinOpacity,
+        taperFactor: 1,
+        taperEnabled: false,
+      });
+      return {
+        sizePx: Math.max(0.5, Number((activeBrush.size * sizeFactor).toFixed(1))),
+        opacityPct: Math.round(clamp(activeBrush.opacity * opacityFactor, 0.02, 1) * 100),
+      };
+    },
+    [activeBrush]
+  );
 
   const isPencilMode = activeBrush.penVariant === 'pencil';
 
@@ -256,9 +503,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
       e.pointerType === 'pen' ||
       (e.pointerType === 'touch' && e.pressure > 0 && e.pressure !== 0.5);
     const rawP = hasRealPressure ? clamp(e.pressure || 0.22, 0.015, 1) : 0.72;
-    const outP = hasRealPressure
-      ? evaluatePressureCurve(rawP, globalPressure.cp1, globalPressure.cp2)
-      : 0.72;
+    const outP = evaluatePressureFromSettings(rawP, globalPressure);
     const tilt: StylusTiltInput = extractStylusTilt(nativeEvent, 0);
 
     const testSize = clamp(activeBrush.size, 4, 24);
@@ -301,6 +546,8 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
       hasTilt: tilt.hasTilt,
       totalDist: 0,
       residualDist: 0,
+      minInput: rawP,
+      maxInput: rawP,
     };
 
     const drawColor =
@@ -345,12 +592,17 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
       ctx.restore();
     }
 
+    const est = computeEstimatedBrushOutput(outP, true);
     setHasTestStrokes(true);
+    setRecentStrokeRange(hasRealPressure ? {min: rawP, max: rawP} : null);
     setLiveSample({
       input: rawP,
       output: outP,
       isStylus: hasRealPressure,
+      isDrawing: true,
       tiltDeg: tilt.hasTilt ? Math.round(tilt.tiltDeg) : null,
+      sizePx: est.sizePx,
+      opacityPct: est.opacityPct,
     });
   };
 
@@ -375,7 +627,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     const isLowLatency = globalPressure.responsePriority === 'low-latency';
 
     let latestIn = state.rawSmoothedPressure;
-    let latestOut = 0.72;
+    let latestOut = evaluatePressureFromSettings(latestIn, globalPressure);
     let latestTiltDeg: number | null = state.hasTilt ? 0 : null;
 
     for (const ev of list) {
@@ -399,7 +651,8 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
           state.lastTiltAzimuth = tilt.azimuthRad;
         } else {
           const magA = expSmoothingAlpha(dtSec, 0.014);
-          state.lastTiltAmount += (tilt.tiltAmount - state.lastTiltAmount) * magA;
+          state.lastTiltAmount +=
+            (tilt.tiltAmount - state.lastTiltAmount) * magA;
           let azDiff = (tilt.azimuthRad - state.lastTiltAzimuth) % (Math.PI * 2);
           if (azDiff > Math.PI) azDiff -= Math.PI * 2;
           if (azDiff < -Math.PI) azDiff += Math.PI * 2;
@@ -408,12 +661,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
         latestTiltDeg = Math.round(tilt.tiltDeg);
       }
 
-      const dx = filtered.x - state.lastPoint.x;
-      const dy = filtered.y - state.lastPoint.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist < 0.35) continue;
-
-      let outP = 0.72;
+      // Always update pressure tracking even during stationary press-testing
       if (state.hasRealPressure) {
         const rawP = clamp(ev.pressure > 0 ? ev.pressure : 0.015, 0.015, 1);
         const tau =
@@ -429,15 +677,18 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
           state.rawSmoothedPressure +
           (rawP - state.rawSmoothedPressure) * alpha;
         latestIn = state.rawSmoothedPressure;
-        outP = evaluatePressureCurve(
-          state.rawSmoothedPressure,
-          globalPressure.cp1,
-          globalPressure.cp2
-        );
+        state.minInput = Math.min(state.minInput, latestIn);
+        state.maxInput = Math.max(state.maxInput, latestIn);
       } else {
         latestIn = 0.72;
       }
+      const outP = evaluatePressureFromSettings(latestIn, globalPressure);
       latestOut = outP;
+
+      const dx = filtered.x - state.lastPoint.x;
+      const dy = filtered.y - state.lastPoint.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 0.35) continue;
 
       if (isPencilMode) {
         const baseR = Math.max(0.5, testSize * 0.5);
@@ -570,11 +821,18 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
       }
     }
 
+    const est = computeEstimatedBrushOutput(latestOut, true);
+    if (state.hasRealPressure) {
+      setRecentStrokeRange({min: state.minInput, max: state.maxInput});
+    }
     setLiveSample({
       input: latestIn,
       output: latestOut,
       isStylus: state.hasRealPressure,
+      isDrawing: true,
       tiltDeg: latestTiltDeg,
+      sizePx: est.sizePx,
+      opacityPct: est.opacityPct,
     });
   };
 
@@ -582,6 +840,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     if (testStrokeRef.current.pointerId === e.pointerId) {
       testStrokeRef.current.active = false;
       testStrokeRef.current.pointerId = null;
+      setLiveSample((prev) => (prev ? {...prev, isDrawing: false} : null));
     }
   };
 
@@ -596,16 +855,44 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     (opt) => opt.id === globalPressure.responsePriority
   );
 
-  const liveSvgDot = liveSample
-    ? normToSvg(liveSample.input, liveSample.output)
+  // Re-evaluate live sample output dynamically when curve changes while idle
+  const effectiveLiveOutput = liveSample
+    ? liveSample.isDrawing
+      ? liveSample.output
+      : evaluatePressureSpline(liveSample.input, points)
     : null;
+  const effectiveLiveEst =
+    liveSample && effectiveLiveOutput !== null
+      ? computeEstimatedBrushOutput(effectiveLiveOutput, true)
+      : null;
+  const liveSvgDot =
+    liveSample && effectiveLiveOutput !== null
+      ? normToSvg(liveSample.input, effectiveLiveOutput)
+      : null;
 
-  const activeHandleInfo =
-    draggingHandle === 'cp1'
-      ? globalPressure.cp1
-      : draggingHandle === 'cp2'
-        ? globalPressure.cp2
-        : null;
+  const activePointIndex = draggingIndex ?? selectedIndex;
+  const activePoint =
+    activePointIndex !== null && activePointIndex < points.length
+      ? points[activePointIndex]
+      : null;
+  const isSelectedEndpoint =
+    activePointIndex === 0 || activePointIndex === points.length - 1;
+  const isSelectedEndpointAtDefault =
+    (activePointIndex === 0 &&
+      Math.abs(points[0].x) < 0.005 &&
+      Math.abs(points[0].y) < 0.005) ||
+    (activePointIndex === points.length - 1 &&
+      Math.abs(points[points.length - 1].x - 1) < 0.005 &&
+      Math.abs(points[points.length - 1].y - 1) < 0.005);
+
+  const diagStart = normToSvg(0, 0);
+  const diagEnd = normToSvg(1, 1);
+  const startThresholdWidth = startPt.x > 0.005 ? startPt.x * PLOT_W : 0;
+  const endCeilingWidth = endPt.x < 0.995 ? (1 - endPt.x) * PLOT_W : 0;
+  const hoverAddSvg = hoverAddPoint
+    ? normToSvg(hoverAddPoint.x, hoverAddPoint.y)
+    : null;
+  const canAddMorePoints = points.length < MAX_PRESSURE_CURVE_POINTS;
 
   return (
     <div
@@ -618,7 +905,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="pressure-curve-modal-title"
-        className="w-full max-w-[448px] max-h-[90dvh] overflow-y-auto rounded-2xl bg-white border border-zinc-200 shadow-2xl text-zinc-900"
+        className="w-full max-w-[480px] max-h-[92dvh] overflow-y-auto rounded-2xl bg-white border border-zinc-200 shadow-2xl text-zinc-900"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-100">
@@ -630,7 +917,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
               筆圧カーブ・描画追従設定
             </h2>
             <p className="text-[11px] text-zinc-500 mt-0.5">
-              全ツール共通の筆圧感度カーブとペンタブ低遅延設定を調整できます
+              曲線上タップで調整点を追加（最大{MAX_PRESSURE_CURVE_POINTS}点）・両端も調整できます
             </p>
           </div>
           <button
@@ -653,7 +940,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
               <button
                 type="button"
                 onClick={handleResetAll}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-900 transition-colors py-1 px-1.5 rounded-lg hover:bg-zinc-100"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-900 transition-colors py-1 px-1.5 rounded-lg hover:bg-zinc-100 whitespace-nowrap"
               >
                 <RotateCcw className="w-3 h-3" />
                 <span>初期値に戻す</span>
@@ -682,27 +969,43 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
             <p className="mt-1.5 text-[11px] text-zinc-500">
               {activePresetMeta
                 ? activePresetMeta.desc
-                : 'カスタムカーブ（制御点をドラッグして調整中）'}
+                : `カスタムカーブ · ${points.length}点（単調スプライン補間）`}
             </p>
           </div>
 
-          {/* Interactive SVG Pressure Curve Graph */}
+          {/* Interactive Multi-Point SVG Pressure Curve Graph + Selected Point Inspector */}
           <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3">
-            <div className="flex items-center justify-between text-[11px] text-zinc-500 mb-1.5 gap-2">
-              <span className="whitespace-nowrap">
-                筆圧カーブ（入力 / 出力）
-              </span>
-              <span className="font-mono tabular-nums text-zinc-700 truncate">
-                {activeHandleInfo
-                  ? `制御点 ${Math.round(activeHandleInfo.x * 100)}% → ${Math.round(activeHandleInfo.y * 100)}%`
-                  : liveSample
-                    ? `入力 ${Math.round(liveSample.input * 100)}% → 出力 ${Math.round(liveSample.output * 100)}%${
-                        liveSample.tiltDeg !== null
-                          ? ` · 傾き ${liveSample.tiltDeg}°`
-                          : ''
-                      }`
-                    : '2点をドラッグで調整'}
-              </span>
+            <div className="flex items-center justify-between text-[11px] text-zinc-500 mb-2 gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-medium text-zinc-700 whitespace-nowrap">
+                  筆圧カーブ
+                </span>
+                <span className="font-mono tabular-nums text-zinc-400 whitespace-nowrap">
+                  {points.length}/{MAX_PRESSURE_CURVE_POINTS}点
+                </span>
+              </div>
+              <div className="flex items-center gap-2 min-w-0">
+                {liveSample && effectiveLiveOutput !== null && effectiveLiveEst ? (
+                  <span className="font-mono tabular-nums text-blue-700 truncate">
+                    入力 {Math.round(liveSample.input * 100)}% → 出力{' '}
+                    {Math.round(effectiveLiveOutput * 100)}% ·{' '}
+                    {effectiveLiveEst.sizePx}px · {effectiveLiveEst.opacityPct}%
+                    {liveSample.tiltDeg !== null
+                      ? ` · ${liveSample.tiltDeg}°`
+                      : ''}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!canAddMorePoints}
+                    onClick={handleAddPointInLargestGap}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-700 hover:text-zinc-950 disabled:opacity-40 transition-colors py-0.5 px-1.5 rounded-md hover:bg-zinc-200/70 whitespace-nowrap"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>点を追加</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             <svg
@@ -710,12 +1013,22 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
               viewBox={`0 0 ${GRAPH_W} ${GRAPH_H}`}
               className="w-full h-auto select-none touch-none block"
               onPointerMove={(e) => {
-                if (!draggingHandle) return;
-                e.preventDefault();
-                updateHandleFromClient(draggingHandle, e.clientX, e.clientY);
+                if (draggingIndex !== null) {
+                  e.preventDefault();
+                  updatePointFromClient(draggingIndex, e.clientX, e.clientY);
+                }
               }}
-              onPointerUp={() => setDraggingHandle(null)}
-              onPointerCancel={() => setDraggingHandle(null)}
+              onPointerUp={(e) => {
+                if (draggingIndex !== null) {
+                  try {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  } catch {
+                    // ignore
+                  }
+                  setDraggingIndex(null);
+                }
+              }}
+              onPointerCancel={() => setDraggingIndex(null)}
             >
               {/* Plot background */}
               <rect
@@ -728,6 +1041,64 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
                 stroke="#E4E4E7"
                 strokeWidth={1}
               />
+
+              {/* Start deadzone / threshold region shading when start x > 0 */}
+              {startThresholdWidth > 0 && (
+                <g>
+                  <rect
+                    x={PAD_L}
+                    y={PAD_T}
+                    width={startThresholdWidth}
+                    height={PLOT_H}
+                    fill="rgba(113, 113, 122, 0.08)"
+                  />
+                  <line
+                    x1={PAD_L + startThresholdWidth}
+                    y1={PAD_T}
+                    x2={PAD_L + startThresholdWidth}
+                    y2={PAD_T + PLOT_H}
+                    stroke="#A1A1AA"
+                    strokeWidth={1}
+                    strokeDasharray="2 2"
+                  />
+                </g>
+              )}
+
+              {/* End max-saturation plateau shading when end x < 1 */}
+              {endCeilingWidth > 0 && (
+                <g>
+                  <rect
+                    x={PAD_L + PLOT_W - endCeilingWidth}
+                    y={PAD_T}
+                    width={endCeilingWidth}
+                    height={PLOT_H}
+                    fill="rgba(37, 99, 235, 0.06)"
+                  />
+                  <line
+                    x1={PAD_L + PLOT_W - endCeilingWidth}
+                    y1={PAD_T}
+                    x2={PAD_L + PLOT_W - endCeilingWidth}
+                    y2={PAD_T + PLOT_H}
+                    stroke="#93C5FD"
+                    strokeWidth={1}
+                    strokeDasharray="2 2"
+                  />
+                </g>
+              )}
+
+              {/* Active point influence span soft band */}
+              {activeInfluenceBounds && (
+                <rect
+                  x={PAD_L + activeInfluenceBounds.x0 * PLOT_W}
+                  y={PAD_T}
+                  width={
+                    (activeInfluenceBounds.x1 - activeInfluenceBounds.x0) *
+                    PLOT_W
+                  }
+                  height={PLOT_H}
+                  fill="rgba(37, 99, 235, 0.045)"
+                />
+              )}
 
               {/* 25 / 50 / 75% grid lines */}
               {[0.25, 0.5, 0.75].map((step) => {
@@ -755,120 +1126,282 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
                 );
               })}
 
+              {/* Quiet corner visual reading hints */}
+              <text
+                x={PAD_L + 6}
+                y={PAD_T + 12}
+                fontSize={8.5}
+                fill="#A1A1AA"
+                className="pointer-events-none"
+              >
+                ↑ 軽圧で太く・濃く
+              </text>
+              <text
+                x={PAD_L + PLOT_W - 6}
+                y={PAD_T + PLOT_H - 6}
+                textAnchor="end"
+                fontSize={8.5}
+                fill="#A1A1AA"
+                className="pointer-events-none"
+              >
+                ↓ 強押しで太く
+              </text>
+
               {/* Linear diagonal reference y = x */}
               <line
-                x1={p0.sx}
-                y1={p0.sy}
-                x2={p3.sx}
-                y2={p3.sy}
+                x1={diagStart.sx}
+                y1={diagStart.sy}
+                x2={diagEnd.sx}
+                y2={diagEnd.sy}
                 stroke="#D4D4D8"
                 strokeWidth={1}
                 strokeDasharray="4 4"
               />
 
-              {/* Area subtle tint under curve */}
-              <path d={areaPath} fill="rgba(37, 99, 235, 0.06)" />
+              {/* Subtle area tint under curve */}
+              <path d={areaPath} fill="rgba(24, 24, 27, 0.04)" />
 
-              {/* Control tangent lines */}
-              <line
-                x1={p0.sx}
-                y1={p0.sy}
-                x2={c1.sx}
-                y2={c1.sy}
-                stroke="#A1A1AA"
-                strokeWidth={1}
-                strokeDasharray="2 2"
-              />
-              <line
-                x1={p3.sx}
-                y1={p3.sy}
-                x2={c2.sx}
-                y2={c2.sy}
-                stroke="#A1A1AA"
-                strokeWidth={1}
-                strokeDasharray="2 2"
-              />
+              {/* Recent test-stroke used pressure range strip along bottom of plot */}
+              {recentStrokeRange && recentStrokeRange.max > recentStrokeRange.min + 0.005 && (
+                <g className="pointer-events-none">
+                  <rect
+                    x={PAD_L + recentStrokeRange.min * PLOT_W}
+                    y={PAD_T + PLOT_H - 5}
+                    width={Math.max(
+                      3,
+                      (recentStrokeRange.max - recentStrokeRange.min) * PLOT_W
+                    )}
+                    height={5}
+                    rx={2}
+                    fill="rgba(37, 99, 235, 0.28)"
+                  />
+                </g>
+              )}
 
-              {/* Main cubic pressure curve */}
+              {/* Main monotone spline curve */}
               <path
                 d={curvePath}
                 fill="none"
                 stroke="#18181B"
-                strokeWidth={2.5}
+                strokeWidth={2.4}
                 strokeLinecap="round"
+                strokeLinejoin="round"
               />
 
-              {/* Anchors at (0,0) and (1,1) */}
-              <circle cx={p0.sx} cy={p0.sy} r={3} fill="#71717A" />
-              <circle cx={p3.sx} cy={p3.sy} r={3} fill="#71717A" />
+              {/* Highlighted active influence segment for selected/dragged point */}
+              {activeSegmentPath && (
+                <path
+                  d={activeSegmentPath}
+                  fill="none"
+                  stroke="#2563EB"
+                  strokeWidth={3.2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
 
-              {/* Live input -> output indicator dot from test pad */}
-              {liveSvgDot && (
-                <g>
+              {/* Wide invisible hit path along curve for 1-tap point insertion */}
+              <path
+                d={curvePath}
+                fill="none"
+                stroke="transparent"
+                strokeWidth={22}
+                className={canAddMorePoints ? 'cursor-copy' : 'cursor-default'}
+                onPointerMove={(e) => {
+                  if (draggingIndex !== null || !canAddMorePoints) {
+                    setHoverAddPoint(null);
+                    return;
+                  }
+                  const norm = clientToNormalized(e.clientX, e.clientY);
+                  if (!norm || !canInsertAtX(norm.nx)) {
+                    setHoverAddPoint(null);
+                    return;
+                  }
+                  setHoverAddPoint({
+                    x: norm.nx,
+                    y: evaluatePressureSpline(norm.nx, points),
+                  });
+                }}
+                onPointerLeave={() => setHoverAddPoint(null)}
+                onPointerDown={(e) => {
+                  if (e.button === 2) return;
+                  const norm = clientToNormalized(e.clientX, e.clientY);
+                  if (!norm) return;
+                  const insertedIdx = insertPointAtX(norm.nx);
+                  if (insertedIdx !== null) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setHoverAddPoint(null);
+                    setSelectedIndex(insertedIdx);
+                    setDraggingIndex(insertedIdx);
+                    try {
+                      svgRef.current?.setPointerCapture(e.pointerId);
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }}
+              />
+
+              {/* Hover preview "+" marker when hovering along curve */}
+              {hoverAddSvg && draggingIndex === null && (
+                <g className="pointer-events-none">
+                  <circle
+                    cx={hoverAddSvg.sx}
+                    cy={hoverAddSvg.sy}
+                    r={6.5}
+                    fill="#EFF6FF"
+                    stroke="#2563EB"
+                    strokeWidth={1.5}
+                    strokeDasharray="2 1.5"
+                  />
+                  <line
+                    x1={hoverAddSvg.sx - 2.8}
+                    y1={hoverAddSvg.sy}
+                    x2={hoverAddSvg.sx + 2.8}
+                    y2={hoverAddSvg.sy}
+                    stroke="#2563EB"
+                    strokeWidth={1.3}
+                    strokeLinecap="round"
+                  />
+                  <line
+                    x1={hoverAddSvg.sx}
+                    y1={hoverAddSvg.sy - 2.8}
+                    x2={hoverAddSvg.sx}
+                    y2={hoverAddSvg.sy + 2.8}
+                    stroke="#2563EB"
+                    strokeWidth={1.3}
+                    strokeLinecap="round"
+                  />
+                </g>
+              )}
+
+              {/* Real-time test-pad crosshair & tracking dot on curve */}
+              {liveSvgDot && liveSample && effectiveLiveOutput !== null && (
+                <g className="pointer-events-none">
+                  <line
+                    x1={liveSvgDot.sx}
+                    y1={PAD_T + PLOT_H}
+                    x2={liveSvgDot.sx}
+                    y2={liveSvgDot.sy}
+                    stroke="rgba(37, 99, 235, 0.55)"
+                    strokeWidth={1.2}
+                    strokeDasharray="3 2.5"
+                  />
+                  <line
+                    x1={PAD_L}
+                    y1={liveSvgDot.sy}
+                    x2={liveSvgDot.sx}
+                    y2={liveSvgDot.sy}
+                    stroke="rgba(37, 99, 235, 0.55)"
+                    strokeWidth={1.2}
+                    strokeDasharray="3 2.5"
+                  />
+                  {/* Axis projections */}
+                  <circle
+                    cx={liveSvgDot.sx}
+                    cy={PAD_T + PLOT_H}
+                    r={2.5}
+                    fill="#2563EB"
+                  />
+                  <circle
+                    cx={PAD_L}
+                    cy={liveSvgDot.sy}
+                    r={2.5}
+                    fill="#2563EB"
+                  />
+                  {/* Tracking halo + core dot */}
                   <circle
                     cx={liveSvgDot.sx}
                     cy={liveSvgDot.sy}
-                    r={8}
+                    r={liveSample.isDrawing ? 10 : 7.5}
                     fill="rgba(37, 99, 235, 0.2)"
                   />
                   <circle
                     cx={liveSvgDot.sx}
                     cy={liveSvgDot.sy}
-                    r={4}
+                    r={4.2}
                     fill="#2563EB"
                     stroke="#FFFFFF"
-                    strokeWidth={1.5}
+                    strokeWidth={1.6}
                   />
                 </g>
               )}
 
-              {/* Draggable Control Point 1 (44px equivalent hit area) */}
-              <g
-                className="cursor-grab active:cursor-grabbing"
-                onPointerDown={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  (e.currentTarget as SVGGElement).setPointerCapture(
-                    e.pointerId
-                  );
-                  setDraggingHandle('cp1');
-                }}
-              >
-                <circle cx={c1.sx} cy={c1.sy} r={20} fill="transparent" />
-                <circle
-                  cx={c1.sx}
-                  cy={c1.sy}
-                  r={draggingHandle === 'cp1' ? 8 : 6.5}
-                  fill={draggingHandle === 'cp1' ? '#2563EB' : '#FFFFFF'}
-                  stroke="#18181B"
-                  strokeWidth={2}
-                />
-              </g>
+              {/* All Draggable Control Points (Start / Intermediate / End) */}
+              {svgPoints.map((sp, idx) => {
+                const isEndpoint = idx === 0 || idx === points.length - 1;
+                const isDragging = draggingIndex === idx;
+                const isSelected = selectedIndex === idx;
+                const active = isDragging || isSelected;
+                return (
+                  <g
+                    key={idx}
+                    className="cursor-grab active:cursor-grabbing"
+                    onContextMenu={(e) => {
+                      if (!isEndpoint) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        deletePointAt(idx);
+                      }
+                    }}
+                    onPointerDown={(e) => {
+                      if (e.button === 2) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setHoverAddPoint(null);
 
-              {/* Draggable Control Point 2 (44px equivalent hit area) */}
-              <g
-                className="cursor-grab active:cursor-grabbing"
-                onPointerDown={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  (e.currentTarget as SVGGElement).setPointerCapture(
-                    e.pointerId
-                  );
-                  setDraggingHandle('cp2');
-                }}
-              >
-                <circle cx={c2.sx} cy={c2.sy} r={20} fill="transparent" />
-                <circle
-                  cx={c2.sx}
-                  cy={c2.sy}
-                  r={draggingHandle === 'cp2' ? 8 : 6.5}
-                  fill={draggingHandle === 'cp2' ? '#2563EB' : '#FFFFFF'}
-                  stroke="#18181B"
-                  strokeWidth={2}
-                />
-              </g>
+                      // Double-tap / double-click on intermediate point deletes it
+                      const now = performance.now();
+                      if (
+                        !isEndpoint &&
+                        lastPointTapRef.current &&
+                        lastPointTapRef.current.index === idx &&
+                        now - lastPointTapRef.current.time < 320
+                      ) {
+                        lastPointTapRef.current = null;
+                        deletePointAt(idx);
+                        return;
+                      }
+                      lastPointTapRef.current = {index: idx, time: now};
 
-              {/* Axis numeric labels */}
+                      setSelectedIndex(idx);
+                      setDraggingIndex(idx);
+                      try {
+                        svgRef.current?.setPointerCapture(e.pointerId);
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                  >
+                    {/* Generous 44px-equivalent invisible touch/stylus hit target */}
+                    <circle cx={sp.sx} cy={sp.sy} r={19} fill="transparent" />
+                    {isEndpoint ? (
+                      <rect
+                        x={sp.sx - (isDragging ? 6.5 : 5.5)}
+                        y={sp.sy - (isDragging ? 6.5 : 5.5)}
+                        width={isDragging ? 13 : 11}
+                        height={isDragging ? 13 : 11}
+                        rx={3}
+                        fill={active ? '#2563EB' : '#18181B'}
+                        stroke="#FFFFFF"
+                        strokeWidth={2}
+                      />
+                    ) : (
+                      <circle
+                        cx={sp.sx}
+                        cy={sp.sy}
+                        r={isDragging ? 7.5 : isSelected ? 6.8 : 5.8}
+                        fill={active ? '#2563EB' : '#FFFFFF'}
+                        stroke={active ? '#1D4ED8' : '#18181B'}
+                        strokeWidth={2}
+                      />
+                    )}
+                  </g>
+                );
+              })}
+
+              {/* Axis labels */}
               <text
                 x={PAD_L - 6}
                 y={PAD_T + 5}
@@ -878,6 +1411,16 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
                 className="font-mono"
               >
                 100
+              </text>
+              <text
+                x={PAD_L - 6}
+                y={PAD_T + PLOT_H * 0.5 + 3}
+                textAnchor="end"
+                fontSize={8.5}
+                fill="#A1A1AA"
+                className="font-mono"
+              >
+                50
               </text>
               <text
                 x={PAD_L - 6}
@@ -891,14 +1434,87 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
               </text>
               <text
                 x={PAD_L + PLOT_W * 0.5}
-                y={GRAPH_H - 6}
+                y={GRAPH_H - 7}
                 textAnchor="middle"
                 fontSize={9}
                 fill="#71717A"
               >
-                入力筆圧 →
+                入力筆圧（弱 → 強）
+              </text>
+              <text
+                x={PAD_L + PLOT_W}
+                y={GRAPH_H - 7}
+                textAnchor="end"
+                fontSize={8.5}
+                fill="#A1A1AA"
+                className="font-mono"
+              >
+                100%
               </text>
             </svg>
+
+            {/* Selected Point Inspector & Live Cause-and-Effect Guide */}
+            <div className="mt-2.5 pt-2.5 border-t border-zinc-200/80 space-y-1.5">
+              {activePoint && activePointIndex !== null ? (
+                <>
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-semibold text-zinc-900 whitespace-nowrap">
+                        {getPointLabel(activePointIndex, points.length)}
+                      </span>
+                      <span className="font-mono tabular-nums text-zinc-600 whitespace-nowrap">
+                        入力 {Math.round(activePoint.x * 100)}% → 出力{' '}
+                        {Math.round(activePoint.y * 100)}%
+                      </span>
+                    </div>
+                    {isSelectedEndpoint ? (
+                      <button
+                        type="button"
+                        disabled={isSelectedEndpointAtDefault}
+                        onClick={handleResetSelectedEndpoint}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-zinc-200/70 disabled:opacity-35 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>初期端へ</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => deletePointAt(activePointIndex)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-red-600 hover:bg-red-50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>この点を削除</span>
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-zinc-600 leading-relaxed">
+                    {describePointImpact(
+                      activePoint,
+                      activePointIndex,
+                      points.length
+                    )}
+                  </p>
+                </>
+              ) : (
+                <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+                  <p className="leading-relaxed">
+                    線上タップで点追加 · ダブルタップ/右クリックで削除 ·
+                    試し描きで現在筆圧をリアルタイム追従
+                  </p>
+                  {canAddMorePoints && liveSample && (
+                    <button
+                      type="button"
+                      onClick={handleAddPointInLargestGap}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-zinc-700 hover:text-zinc-950 hover:bg-zinc-200/70 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>点追加</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Live Test-Stroke Canvas Pad */}
@@ -909,27 +1525,29 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
                 {isPencilMode
                   ? ` · 鉛筆 ${PENCIL_HARDNESS_SPECS[activeBrush.pencilHardness].label}`
                   : ''}
-                {liveSample && !liveSample.isStylus
-                  ? ' · マウス／タッチ'
-                  : ''}
+                {recentStrokeRange && recentStrokeRange.max > recentStrokeRange.min + 0.01
+                  ? ` · 使用筆圧 ${Math.round(recentStrokeRange.min * 100)}–${Math.round(recentStrokeRange.max * 100)}%`
+                  : liveSample && !liveSample.isStylus
+                    ? ' · マウス／タッチ'
+                    : ''}
               </span>
               <button
                 type="button"
                 onClick={initTestCanvas}
                 disabled={!hasTestStrokes}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-900 disabled:opacity-40 transition-colors py-1 px-1.5 rounded-lg hover:bg-zinc-100 shrink-0"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-900 disabled:opacity-40 transition-colors py-1 px-1.5 rounded-lg hover:bg-zinc-100 shrink-0 whitespace-nowrap"
               >
                 <Trash2 className="w-3 h-3" />
                 <span>クリア</span>
               </button>
             </div>
-            <div className="relative h-[108px] rounded-xl border border-zinc-200 bg-white overflow-hidden">
+            <div className="relative h-[112px] rounded-xl border border-zinc-200 bg-white overflow-hidden">
               {!hasTestStrokes && (
                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none px-4 text-center">
                   <span className="text-xs text-zinc-400">
                     {isPencilMode
-                      ? '軽く塗って重ねると鉛筆の濃淡と紙目・傾きを確認できます'
-                      : 'ここに線を引いて筆圧と滑らかさを確認できます'}
+                      ? '軽く塗って重ねると鉛筆の濃淡と現在筆圧を上のグラフで確認できます'
+                      : 'ここに線を引くと現在の筆圧位置が上のグラフをリアルタイム追従します'}
                   </span>
                 </div>
               )}
