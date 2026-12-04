@@ -405,6 +405,30 @@ export async function deleteCustomBrush(brushId: string): Promise<void> {
   });
 }
 
+export async function deleteCustomBrushesBatch(
+  brushIds: readonly string[]
+): Promise<void> {
+  if (brushIds.length === 0) return;
+  const uniqueIds = Array.from(new Set(brushIds));
+  const db = await openDb();
+  if (!db) {
+    for (const id of uniqueIds) {
+      memoryCustomBrushes.delete(id);
+    }
+    return;
+  }
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CUSTOM_BRUSHES, 'readwrite');
+    const store = tx.objectStore(STORE_CUSTOM_BRUSHES);
+    for (const id of uniqueIds) {
+      store.delete(id);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
+  });
+}
+
 export async function importCustomBrushesToDb(
   brushes: readonly CustomBrushRecord[],
   mode: 'merge' | 'replace'

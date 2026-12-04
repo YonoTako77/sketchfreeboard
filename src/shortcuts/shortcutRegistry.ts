@@ -1,5 +1,6 @@
 export type ShortcutActionId =
   | 'eyedropperInstant'
+  | 'straightLineHold'
   | 'toolPen'
   | 'toolWatercolor'
   | 'toolOil'
@@ -192,6 +193,13 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     defaultBinding: {code: 'Alt', mod: false, shift: false, alt: false},
   },
   {
+    id: 'straightLineHold',
+    category: 'スポイト・ブラシ',
+    label: '長押しで直線描画',
+    description: '押し続けている間だけ直線を描画（プレビュー／リアルタイム切替可）',
+    defaultBinding: {code: 'Shift', mod: false, shift: false, alt: false},
+  },
+  {
     id: 'brushSmaller',
     category: 'スポイト・ブラシ',
     label: 'ブラシサイズを小さく',
@@ -248,7 +256,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
   {
     id: 'toolHand',
     category: '描画ツール',
-    label: '移動ツール（Space長押しでも可）',
+    label: '移動ツール',
     defaultBinding: {code: 'KeyH', key: 'H', mod: false, shift: false, alt: false},
   },
   {
@@ -459,7 +467,12 @@ export function saveShortcuts(map: ShortcutMap): void {
 }
 
 export function bindingsEqual(a: KeyBinding, b: KeyBinding): boolean {
-  if (a.code === 'Alt' || b.code === 'Alt') {
+  if (
+    a.code === 'Alt' ||
+    b.code === 'Alt' ||
+    a.code === 'Shift' ||
+    b.code === 'Shift'
+  ) {
     return a.code === b.code;
   }
 
@@ -501,7 +514,7 @@ export type CaptureKeyResult =
  * while keeping physical code for IME-resilient letter/digit matching.
  */
 export function captureKeyBinding(e: KeyboardEvent): CaptureKeyResult {
-  if (e.code === 'Escape' || e.code === 'Space') {
+  if (e.code === 'Escape') {
     return {status: 'ignore'};
   }
 
@@ -556,6 +569,7 @@ export function captureKeyBinding(e: KeyboardEvent): CaptureKeyResult {
 
   // 2) Named special / function / numpad keys
   if (
+    e.code === 'Space' ||
     e.code === 'Tab' ||
     e.code.startsWith('Numpad') ||
     e.code.startsWith('Arrow') ||
@@ -615,6 +629,14 @@ export function matchesKeyBinding(
       (e.code === 'AltLeft' || e.code === 'AltRight' || e.key === 'Alt') &&
       !isMod &&
       !e.shiftKey
+    );
+  }
+
+  if (binding.code === 'Shift') {
+    return (
+      (e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.key === 'Shift') &&
+      !isMod &&
+      !e.altKey
     );
   }
 
@@ -703,11 +725,49 @@ const CODE_DISPLAY_MAP: Record<string, string> = {
   Delete: 'Del',
   Enter: 'Enter',
   Tab: 'Tab',
+  Space: 'Space',
 };
+
+/**
+ * Returns true if a keyup event releases the primary key (or required modifier) of a hold binding.
+ */
+export function matchesKeyBindingRelease(
+  e: KeyboardEvent,
+  binding: KeyBinding
+): boolean {
+  if (binding.code === 'Shift') {
+    return e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.key === 'Shift';
+  }
+  if (binding.code === 'Alt') {
+    return e.code === 'AltLeft' || e.code === 'AltRight' || e.key === 'Alt';
+  }
+  if (binding.mod && !e.ctrlKey && !e.metaKey) {
+    return true;
+  }
+  if (binding.shift && !e.shiftKey) {
+    return true;
+  }
+  if (binding.alt && !e.altKey) {
+    return true;
+  }
+  if (binding.code && e.code === binding.code) {
+    return true;
+  }
+  if (binding.key) {
+    const logical = resolveEventLogicalKey(e);
+    if (logical && logical === normalizeLogicalKey(binding.key)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function formatKeyBinding(binding: KeyBinding, isMac: boolean): string {
   if (binding.code === 'Alt') {
     return isMac ? 'Option (⌥)' : 'Alt';
+  }
+  if (binding.code === 'Shift') {
+    return isMac ? 'Shift (⇧)' : 'Shift';
   }
 
   let keyLabel = '';

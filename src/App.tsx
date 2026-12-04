@@ -24,10 +24,12 @@ import {
   LayerId,
   MAX_LAYERS,
   MIN_LAYERS,
+  RulerSettings,
   SelectionLayerScope,
   ToolBrushProfileMap,
   ToolType,
   createDefaultCamera,
+  createDefaultRulerSettings,
   createDefaultToolBrushProfiles,
   createNewBoard,
   createNextLayer,
@@ -36,6 +38,7 @@ import {
   normalizeHistoryLimit,
   reindexLayers,
   resolveBoardGridSettings,
+  resolveRulerSettings,
   resolveSelectionTargetLayerIds,
   resolveToolBrushProfileMap,
 } from './types/board';
@@ -43,6 +46,7 @@ import {
   deleteBoard,
   deleteBoardLayerTiles,
   deleteCustomBrush,
+  deleteCustomBrushesBatch,
   deleteCustomBrushFolder,
   duplicateBoard,
   importBoardsAndTiles,
@@ -60,6 +64,7 @@ import {
   saveCustomBrushesBatch,
 } from './storage/boardDb';
 import {
+  CustomBrushCategory,
   CustomBrushFolder,
   CustomBrushRecord,
   CustomBrushRuntimeAssets,
@@ -89,6 +94,7 @@ import {
   extractImageFilesFromList,
 } from './engine/imageImport';
 import {
+  StylusTiltInput,
   createDefaultGlobalPressureSettings,
   extractStylusTilt,
   resolveGlobalPressureSettings,
@@ -116,6 +122,13 @@ import {
   pointInPolygon,
   worldDeltaToLocalAxes,
 } from './engine/selectionMath';
+import {
+  StrokeGuideSession,
+  computeStraightLineEndpoint,
+  constrainStrokePoint,
+  createStrokeGuideSession,
+  getActiveSymmetryTransforms,
+} from './engine/rulerMath';
 import {BoardLibraryDrawer} from './components/BoardLibraryDrawer';
 import {BrushStudioModal} from './components/BrushStudioModal';
 import {ClipboardPasteBar} from './components/ClipboardPasteBar';
@@ -124,6 +137,10 @@ import {DataTransferModal} from './components/DataTransferModal';
 import {ExportModal} from './components/ExportModal';
 import {OfflineIndicator} from './components/PWAInstallButton';
 import {PressureCurveModal} from './components/PressureCurveModal';
+import {
+  RulerOverlay,
+  StraightLinePreviewState,
+} from './components/RulerOverlay';
 import {
   ActiveTransformSession,
   SelectionOverlay,
@@ -140,6 +157,7 @@ import {
   formatKeyBinding,
   loadShortcuts,
   matchesKeyBinding,
+  matchesKeyBindingRelease,
   saveShortcuts,
 } from './shortcuts/shortcutRegistry';
 
@@ -149,6 +167,7 @@ const STYLUS_ONLY_STORAGE_KEY = 'shiroboard-stylus-only-v1';
 const GLOBAL_PRESSURE_STORAGE_KEY = 'shiroboard-global-pressure-v1';
 const TOOL_PROFILES_STORAGE_KEY = 'shiroboard-tool-profiles-v1';
 const HISTORY_LIMIT_STORAGE_KEY = 'shiroboard-history-limit-v1';
+const RULER_SETTINGS_STORAGE_KEY = 'shiroboard-ruler-settings-v1';
 
 function loadInitialHistoryLimit(): number {
   if (typeof window !== 'undefined') {
@@ -424,7 +443,7 @@ export default function App() {
   const [showDataTransferModal, setShowDataTransferModal] = useState(false);
   const [showBrushStudioModal, setShowBrushStudioModal] = useState(false);
   const [brushStudioInitialMode, setBrushStudioInitialMode] = useState<
-    'editor' | 'import'
+    'editor' | 'organize' | 'import'
   >('editor');
   const [customBrushes, setCustomBrushes] = useState<CustomBrushRecord[]>([]);
   const [customBrushFolders, setCustomBrushFolders] = useState<
@@ -466,7 +485,6 @@ export default function App() {
     color: string;
     isEraser: boolean;
   } | null>(null);
-  const [spacePressed, setSpacePressed] = useState(false);
   const [isCanvasHoverPointer, setIsCanvasHoverPointer] = useState(false);
 
   // Selection & Non-Destructive Floating Transform state
@@ -489,6 +507,37 @@ export default function App() {
   const [clipboard, setClipboard] = useState<ClipboardSelectionData | null>(
     null
   );
+
+  // Canvas Rulers (4 types) & Hold-Key Straight-Line Drawing State
+  const [rulerSettings, setRulerSettings] = useState<RulerSettings>(() => {
+    if (typeof window === 'undefined') return createDefaultRulerSettings();
+    try {
+      const raw = window.localStorage.getItem(RULER_SETTINGS_STORAGE_KEY);
+      if (!raw) return createDefaultRulerSettings();
+      return resolveRulerSettings(JSON.parse(raw));
+    } catch {
+      return createDefaultRulerSettings();
+    }
+  });
+  const rulerSettingsRef = useRef(rulerSettings);
+  rulerSettingsRef.current = rulerSettings;
+  const [straightPreview, setStraightPreview] =
+    useState<StraightLinePreviewState | null>(null);
+  const straightLineKeyHeldRef = useRef(false);
+  const strokeGuideSessionRef = useRef<StrokeGuideSession | null>(null);
+  const straightLineDraftRef = useRef<{
+    startWorld: Point2D;
+    endWorld: Point2D;
+    tool: ToolType;
+    layerId: LayerId;
+    startPressure: number;
+    peakPressure: number;
+    lastPressure: number;
+    hasRealPressure: boolean;
+    tilt: StylusTiltInput;
+    customBrushId: string | null;
+    angleSnap15: boolean;
+  } | null>(null);
   const [pasteTargetLayerId, setPasteTargetLayerId] =
     useState<LayerId>('layer-1');
   const pasteTargetManuallySetRef = useRef(false);
@@ -551,8 +600,6 @@ export default function App() {
   globalPressureRef.current = globalPressure;
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
-  const spacePressedRef = useRef(spacePressed);
-  spacePressedRef.current = spacePressed;
   const isOverlayBlockingRef = useRef(isOverlayBlocking);
   isOverlayBlockingRef.current = isOverlayBlocking;
   const shortcutsRef = useRef(shortcuts);
@@ -609,7 +656,6 @@ export default function App() {
       cursor.pointerType !== '' &&
       cursor.pointerType !== 'touch' &&
       isSizedBrushTool(tool) &&
-      !spacePressedRef.current &&
       !isOverlayBlockingRef.current &&
       !transformSessionRef.current;
 
@@ -636,7 +682,7 @@ export default function App() {
   }, []);
 
   // Synchronize pointer ring immediately even when pointer is stationary
-  // (e.g. keyboard brush size shortcuts, zoom, tool switch, Space hold, modals)
+  // (e.g. keyboard brush size shortcuts, zoom, tool switch, modals)
   useLayoutEffect(() => {
     syncBrushCursorElement();
   }, [
@@ -644,7 +690,6 @@ export default function App() {
     brushSettings.size,
     camera.zoom,
     activeTool,
-    spacePressed,
     isOverlayBlocking,
     transformSession,
     viewport.vw,
@@ -720,6 +765,50 @@ export default function App() {
       return next;
     });
   }, [showToast]);
+
+  const handleUpdateRulerSettings = useCallback(
+    (updater: (prev: RulerSettings) => RulerSettings) => {
+      setRulerSettings((prev) => {
+        const next = resolveRulerSettings(updater(prev));
+        try {
+          window.localStorage.setItem(
+            RULER_SETTINGS_STORAGE_KEY,
+            JSON.stringify(next)
+          );
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleCenterRulerOnViewport = useCallback(() => {
+    const cam = cameraRef.current;
+    const vp = viewportRef.current;
+    const targetRadius = Math.max(
+      24,
+      (Math.min(vp.vw, vp.vh) * 0.22) / Math.max(0.05, cam.zoom)
+    );
+    handleUpdateRulerSettings((prev) => ({
+      ...prev,
+      centerX: cam.x,
+      centerY: cam.y,
+      ellipseRx: !prev.initializedOnCanvas ? targetRadius : prev.ellipseRx,
+      ellipseRy: !prev.initializedOnCanvas ? targetRadius : prev.ellipseRy,
+      initializedOnCanvas: true,
+    }));
+  }, [handleUpdateRulerSettings]);
+
+  const isStraightLineKeyHeld = useCallback(
+    (ev?: {shiftKey?: boolean}): boolean => {
+      if (straightLineKeyHeldRef.current) return true;
+      const binding = shortcutsRef.current.straightLineHold;
+      return binding.code === 'Shift' && Boolean(ev?.shiftKey);
+    },
+    []
+  );
 
   // Persist board metadata & thumbnail (debounced)
   const boardSaveTimerRef = useRef<number | null>(null);
@@ -2952,7 +3041,11 @@ export default function App() {
   );
 
   const handleDeleteCustomBrushFolder = useCallback(
-    async (folderId: string, mode: 'keep-brushes' | 'delete-brushes') => {
+    async (
+      folderId: string,
+      mode: 'keep-brushes' | 'delete-brushes',
+      silent = false
+    ) => {
       await deleteCustomBrushFolder(folderId, mode);
       setCustomBrushFolders((prev) => prev.filter((f) => f.id !== folderId));
 
@@ -2974,7 +3067,9 @@ export default function App() {
           activeCustomBrushIdRef.current = null;
           setActiveCustomBrushId(null);
         }
-        showToast('フォルダと中のブラシを削除しました');
+        if (!silent) {
+          showToast('フォルダと中のブラシを削除しました');
+        }
       } else {
         const now = Date.now();
         setCustomBrushes((prev) =>
@@ -2982,7 +3077,9 @@ export default function App() {
             b.folderId === folderId ? {...b, folderId: null, updatedAt: now} : b
           )
         );
-        showToast('フォルダを削除しました（ブラシは未分類へ移動）');
+        if (!silent) {
+          showToast('フォルダを削除しました（ブラシは未分類へ移動）');
+        }
       }
 
       setActiveDockFolderId((prev) => {
@@ -3011,9 +3108,69 @@ export default function App() {
         return updated;
       });
       if (changed.length === 0) return;
-      setCustomBrushes(nextAll);
       await saveCustomBrushesBatch(changed);
+      setCustomBrushes(nextAll);
       showToast(`${changed.length} 本のブラシを移動しました`);
+    },
+    [showToast]
+  );
+
+  const handleUpdateCustomBrushesBatch = useCallback(
+    async (
+      updates: ReadonlyArray<{
+        id: string;
+        folderId?: string | null;
+        category?: CustomBrushCategory;
+        updatedAt?: number;
+      }>,
+      toastMessage?: string
+    ) => {
+      if (updates.length === 0) return;
+      const updateMap = new Map(updates.map((u) => [u.id, u]));
+      const now = Date.now();
+      const changed: CustomBrushRecord[] = [];
+      const nextAll = customBrushesRef.current.map((b) => {
+        const patch = updateMap.get(b.id);
+        if (!patch) return b;
+        const updated: CustomBrushRecord = {
+          ...b,
+          folderId:
+            patch.folderId !== undefined ? patch.folderId : b.folderId ?? null,
+          category:
+            patch.category !== undefined ? patch.category : b.category,
+          updatedAt: patch.updatedAt ?? now,
+        };
+        changed.push(updated);
+        return updated;
+      });
+      if (changed.length === 0) return;
+      await saveCustomBrushesBatch(changed);
+      setCustomBrushes(nextAll);
+      if (toastMessage) {
+        showToast(toastMessage);
+      }
+    },
+    [showToast]
+  );
+
+  const handleDeleteCustomBrushesBatch = useCallback(
+    async (brushIds: readonly string[]) => {
+      if (brushIds.length === 0) return;
+      const removeSet = new Set(brushIds);
+      await deleteCustomBrushesBatch(brushIds);
+      for (const id of removeSet) {
+        brushAssetCacheRef.current.delete(id);
+        engineRef.current?.invalidateCustomBrushCache(id);
+      }
+      setCustomBrushes((prev) => prev.filter((b) => !removeSet.has(b.id)));
+      if (
+        activeCustomBrushIdRef.current &&
+        removeSet.has(activeCustomBrushIdRef.current)
+      ) {
+        activeCustomBrushIdRef.current = null;
+        setActiveCustomBrushId(null);
+      }
+      showToast(`${removeSet.size} 本のカスタムブラシを削除しました`);
     },
     [showToast]
   );
@@ -3561,13 +3718,27 @@ export default function App() {
         return;
       }
 
-      if (e.code === 'Space') {
+      if (
+        e.code === 'Escape' &&
+        interactionRef.current.mode === 'straight-preview'
+      ) {
         e.preventDefault();
-        setSpacePressed(true);
+        straightLineDraftRef.current = null;
+        setStraightPreview(null);
+        finalizeCanvasInteractionsRef.current?.(false);
         return;
       }
 
       const map = shortcutsRef.current;
+
+      // Hold-key straight-line drawing activation (default: standalone Shift; customizable)
+      if (matchesKeyBinding(e, map.straightLineHold)) {
+        straightLineKeyHeldRef.current = true;
+        if (map.straightLineHold.code !== 'Shift') {
+          e.preventDefault();
+          return;
+        }
+      }
 
       if (matchesKeyBinding(e, map.toggleDock)) {
         e.preventDefault();
@@ -3661,7 +3832,7 @@ export default function App() {
 
       if (e.repeat) {
         if (
-          e.code === 'Tab' &&
+          (e.code === 'Tab' || e.code === 'Space') &&
           Object.values(map).some((binding) => matchesKeyBinding(e, binding))
         ) {
           e.preventDefault();
@@ -3810,8 +3981,11 @@ export default function App() {
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') {
-        setSpacePressed(false);
+      if (
+        straightLineKeyHeldRef.current &&
+        matchesKeyBindingRelease(e, shortcutsRef.current.straightLineHold)
+      ) {
+        straightLineKeyHeldRef.current = false;
       }
       const rep = historyRepeatRef.current;
       if (
@@ -3823,7 +3997,7 @@ export default function App() {
     };
 
     const onBlur = () => {
-      setSpacePressed(false);
+      straightLineKeyHeldRef.current = false;
       stopHistoryRepeat();
       finalizeCanvasInteractionsRef.current?.(true);
       lastCursorRef.current.insideCanvas = false;
@@ -3869,6 +4043,7 @@ export default function App() {
     mode:
       | 'idle'
       | 'draw'
+      | 'straight-preview'
       | 'pan'
       | 'gesture'
       | 'fill-rect'
@@ -4015,6 +4190,11 @@ export default function App() {
         setIsActivelyDrawing(false);
         requestRender();
       }
+      if (state.mode === 'straight-preview') {
+        straightLineDraftRef.current = null;
+        setStraightPreview(null);
+        setIsActivelyDrawing(false);
+      }
       if (state.mode === 'fill-rect' || state.mode === 'fill-lasso') {
         state.fillScreenPoints = [];
         setFillOverlay(null);
@@ -4061,7 +4241,7 @@ export default function App() {
     // Single pointer interaction
     const tool = activeToolRef.current;
     const isMiddleClick = e.button === 1;
-    if (tool === 'hand' || spacePressedRef.current || isMiddleClick) {
+    if (tool === 'hand' || isMiddleClick) {
       state.mode = 'pan';
       state.primaryPointerId = e.pointerId;
       state.primaryPointerType = e.pointerType;
@@ -4207,11 +4387,49 @@ export default function App() {
         ) ?? null
       : null;
 
+    const straightHeld = isStraightLineKeyHeld(e);
+    const currentRuler = rulerSettingsRef.current;
+
+    // Straight-Line Preview Commit Mode (rubber-band preview -> full brush commit on release)
+    if (straightHeld && currentRuler.straightLineMode === 'preview') {
+      state.mode = 'straight-preview';
+      strokeGuideSessionRef.current = null;
+      straightLineDraftRef.current = {
+        startWorld: {...worldPos},
+        endWorld: {...worldPos},
+        tool,
+        layerId: activeLayerIdRef.current,
+        startPressure: pressure,
+        peakPressure: pressure,
+        lastPressure: pressure,
+        hasRealPressure,
+        tilt: downTilt,
+        customBrushId: activeCustomBrushIdRef.current,
+        angleSnap15: currentRuler.straightLineAngleSnap15,
+      };
+      setStraightPreview({
+        startWorld: {...worldPos},
+        endWorld: {...worldPos},
+        angleDeg: 0,
+        lengthWorld: 0,
+        snapped: currentRuler.straightLineAngleSnap15,
+      });
+      return;
+    }
+
+    const {session: guideSession, initialWorld} = createStrokeGuideSession(
+      worldPos,
+      currentRuler,
+      straightHeld && currentRuler.straightLineMode === 'realtime'
+    );
+    strokeGuideSessionRef.current = guideSession;
+    const symmetryTransforms = getActiveSymmetryTransforms(currentRuler);
+
     engine.beginStroke(
       activeLayerIdRef.current,
       tool,
       brushSettingsRef.current,
-      worldPos,
+      initialWorld,
       pressure,
       {
         globalPressure: globalPressureRef.current,
@@ -4227,6 +4445,7 @@ export default function App() {
               ),
             }
           : null,
+        symmetryTransforms,
       }
     );
     if (globalPressureRef.current.responsePriority === 'low-latency') {
@@ -4246,8 +4465,13 @@ export default function App() {
           : [nativeEvent];
       const list = events.length > 0 ? events : [nativeEvent];
 
+      const activeGuide = strokeGuideSessionRef.current;
+      const isGuideConstrained =
+        activeGuide !== null && activeGuide.mode !== 'none';
+
       let predictedWorldPoints: Point2D[] | undefined;
       if (
+        !isGuideConstrained &&
         globalPressureRef.current.lowLatencyPreview &&
         typeof nativeEvent.getPredictedEvents === 'function'
       ) {
@@ -4303,13 +4527,31 @@ export default function App() {
         const pressure = hasRealPressure ? ev.pressure : 0.72;
         const tilt = extractStylusTilt(ev, cam.rotation);
         const isLast = i === list.length - 1;
-        engine.continueStroke(worldPos, pressure, {
-          zoom: cam.zoom,
-          timestamp: effectiveTs,
-          tilt,
-          predictedWorldPoints: isLast ? predictedWorldPoints : undefined,
-        });
-        didAppend = true;
+
+        if (isGuideConstrained && activeGuide) {
+          const constrainedPts = constrainStrokePoint(
+            activeGuide,
+            worldPos,
+            cam.zoom,
+            brushSettingsRef.current.size
+          );
+          for (let k = 0; k < constrainedPts.length; k++) {
+            engine.continueStroke(constrainedPts[k], pressure, {
+              zoom: cam.zoom,
+              timestamp: effectiveTs + k * 0.25,
+              tilt,
+            });
+            didAppend = true;
+          }
+        } else {
+          engine.continueStroke(worldPos, pressure, {
+            zoom: cam.zoom,
+            timestamp: effectiveTs,
+            tilt,
+            predictedWorldPoints: isLast ? predictedWorldPoints : undefined,
+          });
+          didAppend = true;
+        }
       }
 
       if (didAppend) {
@@ -4562,6 +4804,46 @@ export default function App() {
       return;
     }
 
+    if (
+      state.mode === 'straight-preview' &&
+      state.primaryPointerId === e.pointerId
+    ) {
+      const draft = straightLineDraftRef.current;
+      if (draft) {
+        const rawWorld = screenToWorld(
+          e.clientX,
+          e.clientY,
+          viewportRef.current.vw,
+          viewportRef.current.vh,
+          cameraRef.current
+        );
+        const res = computeStraightLineEndpoint(
+          draft.startWorld,
+          rawWorld,
+          draft.angleSnap15
+        );
+        draft.endWorld = res.end;
+        if (draft.hasRealPressure && e.pressure > 0) {
+          draft.lastPressure = e.pressure;
+          if (e.pressure > draft.peakPressure) {
+            draft.peakPressure = e.pressure;
+          }
+        }
+        draft.tilt = extractStylusTilt(
+          e.nativeEvent as PointerEvent,
+          cameraRef.current.rotation
+        );
+        setStraightPreview({
+          startWorld: draft.startWorld,
+          endWorld: res.end,
+          angleDeg: res.angleDeg,
+          lengthWorld: res.lengthWorld,
+          snapped: res.snapped,
+        });
+      }
+      return;
+    }
+
     if (state.mode === 'draw' && state.primaryPointerId === e.pointerId) {
       processDrawPointerEvent(e.nativeEvent as PointerEvent, 'move');
     }
@@ -4582,6 +4864,8 @@ export default function App() {
     state.fillScreenPoints = [];
     state.selectStartScreen = null;
     state.selectScreenPoints = [];
+    strokeGuideSessionRef.current = null;
+    straightLineDraftRef.current = null;
     lastDrawEventTimeStampRef.current = -1;
     lastDrawEventSourceRef.current = 'down';
     setIsActivelyDrawing(false);
@@ -4617,6 +4901,10 @@ export default function App() {
         engineRef.current?.abortStroke();
       }
       requestRender();
+    }
+    if (state.mode === 'straight-preview') {
+      straightLineDraftRef.current = null;
+      setStraightPreview(null);
     }
     if (state.mode === 'fill-rect' || state.mode === 'fill-lasso') {
       setFillOverlay(null);
@@ -4730,6 +5018,57 @@ export default function App() {
       // Commit drawn stroke cleanly up to the last valid coordinate on release or capture loss
       engineRef.current?.endStroke();
       requestRender();
+    } else if (state.mode === 'straight-preview') {
+      const draft = straightLineDraftRef.current;
+      straightLineDraftRef.current = null;
+      setStraightPreview(null);
+      if (isExplicitRelease && draft) {
+        const finalRaw = screenToWorld(
+          clientX,
+          clientY,
+          viewportRef.current.vw,
+          viewportRef.current.vh,
+          cameraRef.current
+        );
+        const finalRes = computeStraightLineEndpoint(
+          draft.startWorld,
+          finalRaw,
+          draft.angleSnap15
+        );
+        const draftCustomBrush = draft.customBrushId
+          ? customBrushesRef.current.find((b) => b.id === draft.customBrushId) ??
+            null
+          : null;
+        const symTransforms = getActiveSymmetryTransforms(
+          rulerSettingsRef.current
+        );
+        engineRef.current?.commitStraightLineStroke(
+          draft.layerId,
+          draft.tool,
+          brushSettingsRef.current,
+          draft.startWorld,
+          finalRes.end,
+          {
+            startPressure: draft.startPressure,
+            peakPressure: draft.peakPressure,
+            endPressure: draft.lastPressure,
+            globalPressure: globalPressureRef.current,
+            hasRealPressure: draft.hasRealPressure,
+            zoom: cameraRef.current.zoom,
+            tilt: draft.tilt,
+            customBrush: draftCustomBrush
+              ? {
+                  brush: draftCustomBrush,
+                  assets: brushAssetCacheRef.current.getSync(
+                    draftCustomBrush.id
+                  ),
+                }
+              : null,
+            symmetryTransforms: symTransforms,
+          }
+        );
+        requestRender();
+      }
     } else if (state.mode === 'eyedropper-tap') {
       if (eventKind === 'pointerup') {
         const start = state.eyedropperStartScreen;
@@ -5001,12 +5340,11 @@ export default function App() {
   const showBrushCursorRing =
     isCanvasHoverPointer &&
     isSizedBrushTool(activeTool) &&
-    !spacePressed &&
     !isOverlayBlocking &&
     !transformSession;
 
   const canvasCursorClass =
-    activeTool === 'hand' || spacePressed
+    activeTool === 'hand'
       ? 'cursor-grab active:cursor-grabbing'
       : showBrushCursorRing
         ? 'cursor-none'
@@ -5128,6 +5466,19 @@ export default function App() {
             />
           )}
         </svg>
+      )}
+
+      {/* Interactive Canvas Rulers & Straight-Line Preview Overlay */}
+      {!isSelectingCrop && activeBoard && (
+        <RulerOverlay
+          ruler={rulerSettings}
+          camera={camera}
+          vw={viewport.vw}
+          vh={viewport.vh}
+          isActivelyDrawing={isActivelyDrawing}
+          straightPreview={straightPreview}
+          onChangeRuler={handleUpdateRulerSettings}
+        />
       )}
 
       {/* Selection Outline, Transform Handles & Floating Edit Menu Bar */}
@@ -5264,6 +5615,11 @@ export default function App() {
           activeTool={activeTool}
           lastCreativeTool={lastCreativeTool}
           brushSettings={brushSettings}
+          rulerSettings={rulerSettings}
+          straightLineShortcutLabel={formatKeyBinding(
+            shortcuts.straightLineHold,
+            isMac
+          )}
           customBrushes={customBrushes}
           customBrushFolders={customBrushFolders}
           activeCustomBrushId={activeCustomBrushId}
@@ -5295,6 +5651,8 @@ export default function App() {
             setActivePopover(null);
           }}
           onUpdateBrushSettings={handleUpdateBrushSettings}
+          onUpdateRulerSettings={handleUpdateRulerSettings}
+          onCenterRulerOnViewport={handleCenterRulerOnViewport}
           onChangeSelectionLayerScope={handleChangeSelectionLayerScope}
           onToggleSelectionCustomLayer={handleToggleSelectionCustomLayer}
           onFillWholeViewport={handleFillWholeViewport}
@@ -5388,6 +5746,8 @@ export default function App() {
         onSaveBrush={handleSaveCustomBrush}
         onAddBrushesBatch={handleAddCustomBrushesBatch}
         onDeleteBrush={handleDeleteCustomBrush}
+        onDeleteBrushesBatch={handleDeleteCustomBrushesBatch}
+        onUpdateBrushesBatch={handleUpdateCustomBrushesBatch}
         onReorderBrushes={handleReorderCustomBrushes}
         onSaveFolder={handleSaveCustomBrushFolder}
         onSaveFoldersBatch={handleSaveCustomBrushFoldersBatch}

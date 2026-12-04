@@ -12,6 +12,7 @@ import {
   FolderInput,
   FolderPlus,
   ImagePlus,
+  LayoutGrid,
   Loader2,
   Pencil,
   Plus,
@@ -22,6 +23,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import {BrushBulkOrganizerPane} from './BrushBulkOrganizerPane';
 import {GlobalPressureSettings, PencilHardness} from '../types/board';
 import {
   CUSTOM_BRUSH_CATEGORY_LABELS,
@@ -85,7 +87,7 @@ interface BrushStudioModalProps {
   assetCache: CustomBrushAssetCache;
   globalPressure: GlobalPressureSettings;
   defaultColor: string;
-  initialMode?: 'editor' | 'import';
+  initialMode?: 'editor' | 'organize' | 'import';
   onClose: () => void;
   onSelectBrush: (brushId: string) => void;
   onSaveBrush: (
@@ -99,12 +101,23 @@ interface BrushStudioModalProps {
     }>
   ) => Promise<void>;
   onDeleteBrush: (brushId: string) => Promise<void>;
+  onDeleteBrushesBatch: (brushIds: readonly string[]) => Promise<void>;
+  onUpdateBrushesBatch: (
+    updates: ReadonlyArray<{
+      id: string;
+      folderId?: string | null;
+      category?: CustomBrushCategory;
+      updatedAt?: number;
+    }>,
+    toastMessage?: string
+  ) => Promise<void>;
   onReorderBrushes: (orderedIds: string[]) => Promise<void>;
   onSaveFolder: (folder: CustomBrushFolder) => Promise<void>;
   onSaveFoldersBatch: (folders: readonly CustomBrushFolder[]) => Promise<void>;
   onDeleteFolder: (
     folderId: string,
-    mode: 'keep-brushes' | 'delete-brushes'
+    mode: 'keep-brushes' | 'delete-brushes',
+    silent?: boolean
   ) => Promise<void>;
   onMoveBrushesToFolder: (
     brushIds: readonly string[],
@@ -160,13 +173,17 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
   onSaveBrush,
   onAddBrushesBatch,
   onDeleteBrush,
+  onDeleteBrushesBatch,
+  onUpdateBrushesBatch,
   onReorderBrushes,
   onSaveFolder,
   onSaveFoldersBatch,
   onDeleteFolder,
   onMoveBrushesToFolder,
 }) => {
-  const [paneMode, setPaneMode] = useState<'editor' | 'import'>(initialMode);
+  const [paneMode, setPaneMode] = useState<'editor' | 'organize' | 'import'>(
+    initialMode
+  );
   const [editingId, setEditingId] = useState<string | null>(activeBrushId);
   const [activeFolderFilter, setActiveFolderFilter] = useState<string>('all');
   const [isCreatingFolder, setIsCreatingFolder] = useState(false);
@@ -269,9 +286,11 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
     setPaneMode(
       initialMode === 'import'
         ? 'import'
-        : brushes.length === 0
-          ? 'import'
-          : 'editor'
+        : initialMode === 'organize'
+          ? 'organize'
+          : brushes.length === 0
+            ? 'import'
+            : 'editor'
     );
     setEditingId(activeBrushId ?? brushes[0]?.id ?? null);
     if (
@@ -316,7 +335,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
   }, [isOpen, selectedBrush, editingId]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || paneMode === 'organize') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !isFinalizingImport) {
         e.preventDefault();
@@ -325,7 +344,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, isFinalizingImport, onClose]);
+  }, [isOpen, paneMode, isFinalizingImport, onClose]);
 
   // Ensure selected brush assets are decoded and build mini tip/grain previews
   useEffect(() => {
@@ -1454,6 +1473,18 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setPaneMode('organize')}
+                className={`min-h-[36px] px-3 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                  paneMode === 'organize'
+                    ? 'bg-white text-zinc-900 shadow-xs'
+                    : 'text-zinc-600 hover:text-zinc-900'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span>一括整理</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setPaneMode('import')}
                 className={`min-h-[36px] px-3 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   paneMode === 'import'
@@ -1477,7 +1508,30 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
           </div>
         </div>
 
-        {/* Body: 2-column studio split on desktop, stacked on narrow screens */}
+        {/* Body: Full-width Bulk Organizer OR 2-column studio split */}
+        {paneMode === 'organize' ? (
+          <BrushBulkOrganizerPane
+            brushes={brushes}
+            folders={folders}
+            activeBrushId={activeBrushId}
+            initialFolderFilter={activeFolderFilter}
+            onUpdateBrushesBatch={onUpdateBrushesBatch}
+            onDeleteBrushesBatch={onDeleteBrushesBatch}
+            onSaveFolder={onSaveFolder}
+            onDeleteFolder={onDeleteFolder}
+            onExportBrushes={handleExportBrushes}
+            onEditBrush={(brushId) => {
+              setEditingId(brushId);
+              setPaneMode('editor');
+              setHasManualTestStroke(false);
+            }}
+            onSwitchToImport={() => setPaneMode('import')}
+            onSwitchToEditor={() => setPaneMode('editor')}
+            onRequestClose={() => {
+              if (!isFinalizingImport) onClose();
+            }}
+          />
+        ) : (
         <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
           {/* Left Sidebar: Folders & Saved Custom Brushes */}
           <aside className="w-full md:w-80 border-b md:border-b-0 md:border-r border-zinc-200 bg-zinc-50/70 flex flex-col shrink-0 max-h-[38dvh] md:max-h-none">
@@ -3486,6 +3540,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
             )}
           </div>
         </div>
+        )}
       </div>
     </div>
   );

@@ -41,15 +41,62 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
 
+    let pendingStandaloneShift = false;
+
+    const commitCapturedBinding = (captured: KeyBinding) => {
+      if (!recordingId) return;
+      const conflictId = findConflictingAction(
+        shortcuts,
+        captured,
+        recordingId
+      );
+      onUpdateShortcut(recordingId, captured);
+
+      if (conflictId) {
+        const conflictMeta = SHORTCUT_DEFINITIONS.find(
+          (d) => d.id === conflictId
+        );
+        setNotice(
+          `「${conflictMeta?.label ?? ''}」と割り当てキー（${formatKeyBinding(captured, isMac)}）を入れ替えました`
+        );
+      } else {
+        const meta = SHORTCUT_DEFINITIONS.find((d) => d.id === recordingId);
+        setNotice(
+          `「${meta?.label ?? ''}」を ${formatKeyBinding(captured, isMac)} に変更しました`
+        );
+      }
+
+      setRecordingId(null);
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (recordingId) {
         e.preventDefault();
         e.stopPropagation();
 
         if (e.code === 'Escape') {
+          pendingStandaloneShift = false;
           setRecordingId(null);
           return;
         }
+
+        // Track standalone Shift press so releasing Shift without another key captures standalone 'Shift'
+        if (
+          (e.code === 'ShiftLeft' ||
+            e.code === 'ShiftRight' ||
+            e.key === 'Shift') &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey
+        ) {
+          if (!e.repeat) {
+            pendingStandaloneShift = true;
+          }
+          return;
+        }
+
+        // Any other key cancels standalone Shift so Shift+Key combos record normally
+        pendingStandaloneShift = false;
 
         const result = captureKeyBinding(e);
         if (result.status === 'ignore') return;
@@ -60,29 +107,7 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
           return;
         }
 
-        const captured = result.binding;
-        const conflictId = findConflictingAction(
-          shortcuts,
-          captured,
-          recordingId
-        );
-        onUpdateShortcut(recordingId, captured);
-
-        if (conflictId) {
-          const conflictMeta = SHORTCUT_DEFINITIONS.find(
-            (d) => d.id === conflictId
-          );
-          setNotice(
-            `「${conflictMeta?.label ?? ''}」と割り当てキー（${formatKeyBinding(captured, isMac)}）を入れ替えました`
-          );
-        } else {
-          const meta = SHORTCUT_DEFINITIONS.find((d) => d.id === recordingId);
-          setNotice(
-            `「${meta?.label ?? ''}」を ${formatKeyBinding(captured, isMac)} に変更しました`
-          );
-        }
-
-        setRecordingId(null);
+        commitCapturedBinding(result.binding);
         return;
       }
 
@@ -94,8 +119,31 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
       }
     };
 
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (!recordingId || !pendingStandaloneShift) return;
+      if (
+        e.code === 'ShiftLeft' ||
+        e.code === 'ShiftRight' ||
+        e.key === 'Shift'
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        pendingStandaloneShift = false;
+        commitCapturedBinding({
+          code: 'Shift',
+          mod: false,
+          shift: false,
+          alt: false,
+        });
+      }
+    };
+
     window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('keyup', handleKeyUp, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('keyup', handleKeyUp, true);
+    };
   }, [isOpen, isMac, onClose, onUpdateShortcut, recordingId, shortcuts]);
 
   if (!isOpen) return null;
@@ -174,9 +222,10 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
 
                         <button
                           type="button"
-                          onClick={() =>
-                            setRecordingId(isRecording ? null : item.id)
-                          }
+                          onClick={(e) => {
+                            e.currentTarget.blur();
+                            setRecordingId(isRecording ? null : item.id);
+                          }}
                           className={`min-h-[34px] min-w-[88px] px-3 rounded-lg border text-xs font-mono font-medium transition-colors whitespace-nowrap shrink-0 ${
                             isRecording
                               ? 'bg-blue-600 text-white border-blue-600 ring-2 ring-blue-200'
@@ -196,9 +245,7 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
           {/* Fixed Gesture / Mouse Reference */}
           <section className="pt-2 border-t border-zinc-100 text-[11px] text-zinc-500 leading-relaxed space-y-1">
             <div>
-              固定操作: <span className="font-mono text-zinc-700">Space</span>{' '}
-              長押し＋ドラッグで一時移動 ·{' '}
-              <span className="font-mono text-zinc-700">ホイール</span>{' '}
+              固定操作: <span className="font-mono text-zinc-700">ホイール</span>{' '}
               で拡大縮小 ·{' '}
               <span className="font-mono text-zinc-700">Shift + ホイール</span>{' '}
               で回転

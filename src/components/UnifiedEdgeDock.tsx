@@ -6,12 +6,15 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Circle,
   CircleDashed,
   Compass,
+  Crosshair,
   Download,
   Droplets,
   Eraser,
   FileArchive,
+  FlipHorizontal2,
   FolderOpen,
   Hand,
   Keyboard,
@@ -34,9 +37,11 @@ import {
   Redo2,
   RotateCcw,
   RotateCw,
+  Ruler,
   SprayCan,
   SquareDashed,
   Undo2,
+  Unlock,
   X,
 } from 'lucide-react';
 import {
@@ -56,6 +61,9 @@ import {
   MIN_HISTORY_LIMIT,
   PRESET_SWATCHES,
   PenVariant,
+  RulerSettings,
+  RulerType,
+  SYMMETRY_COUNT_OPTIONS,
   SelectionLayerScope,
   SelectionShape,
   ToolType,
@@ -92,6 +100,8 @@ interface UnifiedEdgeDockProps {
   activeTool: ToolType;
   lastCreativeTool: CreativeToolType;
   brushSettings: BrushSettings;
+  rulerSettings: RulerSettings;
+  straightLineShortcutLabel: string;
   customBrushes: readonly CustomBrushRecord[];
   customBrushFolders: readonly CustomBrushFolder[];
   activeCustomBrushId: string | null;
@@ -121,8 +131,12 @@ interface UnifiedEdgeDockProps {
   onSelectTool: (tool: ToolType, keepPopoverOpen?: boolean) => void;
   onSelectCustomBrush: (brushId: string) => void;
   onSelectDockFolder: (folderId: string) => void;
-  onOpenBrushStudio: (mode?: 'editor' | 'import') => void;
+  onOpenBrushStudio: (mode?: 'editor' | 'organize' | 'import') => void;
   onUpdateBrushSettings: (partial: Partial<BrushSettings>) => void;
+  onUpdateRulerSettings: (
+    updater: (prev: RulerSettings) => RulerSettings
+  ) => void;
+  onCenterRulerOnViewport: () => void;
   onChangeSelectionLayerScope: (scope: SelectionLayerScope) => void;
   onToggleSelectionCustomLayer: (id: LayerId) => void;
   onFillWholeViewport: () => void;
@@ -296,6 +310,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   activeTool,
   lastCreativeTool,
   brushSettings,
+  rulerSettings,
+  straightLineShortcutLabel,
   customBrushes,
   customBrushFolders,
   activeCustomBrushId,
@@ -320,6 +336,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onSelectDockFolder,
   onOpenBrushStudio,
   onUpdateBrushSettings,
+  onUpdateRulerSettings,
+  onCenterRulerOnViewport,
   onChangeSelectionLayerScope,
   onToggleSelectionCustomLayer,
   onFillWholeViewport,
@@ -621,6 +639,15 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                             className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors whitespace-nowrap"
                           >
                             ファイル読込
+                          </button>
+                        )}
+                        {domainCustomBrushes.length >= 2 && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenBrushStudio('organize')}
+                            className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors whitespace-nowrap"
+                          >
+                            一括整理
                           </button>
                         )}
                         <button
@@ -1682,6 +1709,425 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             />
           )}
 
+          {/* 2b) Canvas Rulers (4 Types) & Hold-Key Straight-Line Settings */}
+          {activePopover === 'ruler' && (
+            <div className="w-[min(320px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] overflow-y-auto rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 p-4 text-zinc-900">
+              <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Ruler className="w-4 h-4 text-zinc-700 shrink-0" />
+                  <span className="text-xs font-semibold text-zinc-900 truncate">
+                    定規・直線描画
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSetActivePopover(null)}
+                  aria-label="定規設定を閉じる"
+                  className="w-8 h-8 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="mt-3 space-y-3.5">
+                {/* Master ON/OFF & Lock Row */}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={rulerSettings.enabled}
+                    onClick={() => {
+                      const willEnable = !rulerSettings.enabled;
+                      if (willEnable && !rulerSettings.initializedOnCanvas) {
+                        onCenterRulerOnViewport();
+                      }
+                      onUpdateRulerSettings((prev) => ({
+                        ...prev,
+                        enabled: !prev.enabled,
+                        initializedOnCanvas: true,
+                      }));
+                    }}
+                    className={`flex-1 min-h-[38px] px-3 rounded-xl text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                      rulerSettings.enabled
+                        ? 'bg-blue-600 text-white hover:bg-blue-700'
+                        : 'bg-zinc-100 text-zinc-700 hover:bg-zinc-200/80'
+                    }`}
+                  >
+                    <Ruler className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {rulerSettings.enabled ? '定規 ON' : '定規 OFF'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!rulerSettings.enabled}
+                    aria-pressed={rulerSettings.locked}
+                    onClick={() =>
+                      onUpdateRulerSettings((prev) => ({
+                        ...prev,
+                        locked: !prev.locked,
+                      }))
+                    }
+                    title={
+                      rulerSettings.locked
+                        ? '定規ハンドルをロック解除'
+                        : '誤操作防止のため定規ハンドルをロック'
+                    }
+                    className={`min-h-[38px] px-3 rounded-xl border text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                      rulerSettings.locked
+                        ? 'border-zinc-900 bg-zinc-900 text-white'
+                        : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
+                    }`}
+                  >
+                    {rulerSettings.locked ? (
+                      <Lock className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <Unlock className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{rulerSettings.locked ? 'ロック中' : 'ロック'}</span>
+                  </button>
+                </div>
+
+                {/* 4-Way Ruler Type Selector */}
+                <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-zinc-100">
+                  {(
+                    [
+                      {id: 'line', label: '直線'},
+                      {id: 'parallel', label: '平行線'},
+                      {id: 'ellipse', label: '円・楕円'},
+                      {id: 'symmetry', label: '対称'},
+                    ] as ReadonlyArray<{id: RulerType; label: string}>
+                  ).map((item) => {
+                    const active = rulerSettings.type === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (!rulerSettings.initializedOnCanvas) {
+                            onCenterRulerOnViewport();
+                          }
+                          onUpdateRulerSettings((prev) => ({
+                            ...prev,
+                            type: item.id,
+                            enabled: true,
+                            initializedOnCanvas: true,
+                            // Default symmetry axis to vertical (90°) when switching from horizontal 0°
+                            angleRad:
+                              item.id === 'symmetry' &&
+                              prev.type !== 'symmetry' &&
+                              Math.abs(prev.angleRad) < 0.001
+                                ? Math.PI * 0.5
+                                : prev.angleRad,
+                          }));
+                        }}
+                        className={`min-h-[36px] px-1.5 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-white text-zinc-900 shadow-xs font-semibold'
+                            : 'text-zinc-600 hover:text-zinc-900'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Contextual Controls for Active Ruler Type */}
+                <div className="space-y-2.5">
+                  {(rulerSettings.type === 'line' ||
+                    rulerSettings.type === 'parallel') && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-[11px] text-zinc-500">
+                        <span>角度プリセット</span>
+                        <span className="font-mono tabular-nums text-zinc-800 font-medium">
+                          {(
+                            (((rulerSettings.angleRad * 180) / Math.PI) % 360 +
+                              360) %
+                            360
+                          ).toFixed(1)}
+                          °
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1">
+                        {[0, 45, 90, 135].map((deg) => (
+                          <button
+                            key={deg}
+                            type="button"
+                            onClick={() =>
+                              onUpdateRulerSettings((prev) => ({
+                                ...prev,
+                                angleRad: (deg * Math.PI) / 180,
+                              }))
+                            }
+                            className="min-h-[34px] rounded-lg border border-zinc-200 bg-white text-xs font-mono tabular-nums text-zinc-700 hover:bg-zinc-100 transition-colors"
+                          >
+                            {deg}°
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {rulerSettings.type === 'ellipse' && (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          aria-pressed={rulerSettings.ellipseLockCircle}
+                          onClick={() =>
+                            onUpdateRulerSettings((prev) => {
+                              const nextLock = !prev.ellipseLockCircle;
+                              return {
+                                ...prev,
+                                ellipseLockCircle: nextLock,
+                                ellipseRy: nextLock
+                                  ? prev.ellipseRx
+                                  : prev.ellipseRy,
+                              };
+                            })
+                          }
+                          className={`min-h-[36px] px-2.5 rounded-xl border text-[11px] font-medium transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                            rulerSettings.ellipseLockCircle
+                              ? 'border-zinc-900 bg-zinc-900 text-white'
+                              : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
+                          }`}
+                        >
+                          <Circle className="w-3.5 h-3.5 shrink-0" />
+                          <span>正円固定 (1:1)</span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={rulerSettings.ellipseConcentric}
+                          onClick={() =>
+                            onUpdateRulerSettings((prev) => ({
+                              ...prev,
+                              ellipseConcentric: !prev.ellipseConcentric,
+                            }))
+                          }
+                          className={`min-h-[36px] px-2.5 rounded-xl border text-[11px] font-medium transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                            rulerSettings.ellipseConcentric
+                              ? 'border-zinc-900 bg-zinc-900 text-white'
+                              : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
+                          }`}
+                        >
+                          <span>同心円モード</span>
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-zinc-500 leading-relaxed">
+                        {rulerSettings.ellipseConcentric
+                          ? '描き始めた位置の半径で同心円（楕円）を描画します。'
+                          : 'ガイド周上になぞって描画します。ハンドルで縦横比・回転を調整できます。'}
+                      </p>
+                    </div>
+                  )}
+
+                  {rulerSettings.type === 'symmetry' && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-[11px] text-zinc-500">
+                        <span>対称数</span>
+                        <span className="font-mono tabular-nums text-zinc-700">
+                          {rulerSettings.symmetryCount === 2
+                            ? '2（左右/軸対称）'
+                            : `${rulerSettings.symmetryCount} 分割`}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-6 gap-1">
+                        {SYMMETRY_COUNT_OPTIONS.map((cnt) => (
+                          <button
+                            key={cnt}
+                            type="button"
+                            aria-pressed={rulerSettings.symmetryCount === cnt}
+                            onClick={() =>
+                              onUpdateRulerSettings((prev) => ({
+                                ...prev,
+                                symmetryCount: cnt,
+                              }))
+                            }
+                            className={`min-h-[34px] rounded-lg border text-xs font-mono tabular-nums font-medium transition-colors ${
+                              rulerSettings.symmetryCount === cnt
+                                ? 'border-zinc-900 bg-zinc-900 text-white'
+                                : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
+                            }`}
+                          >
+                            {cnt}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        {rulerSettings.symmetryCount >= 3 && (
+                          <button
+                            type="button"
+                            aria-pressed={rulerSettings.symmetryMirror}
+                            onClick={() =>
+                              onUpdateRulerSettings((prev) => ({
+                                ...prev,
+                                symmetryMirror: !prev.symmetryMirror,
+                              }))
+                            }
+                            className={`flex-1 min-h-[34px] px-2.5 rounded-lg border text-[11px] font-medium transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
+                              rulerSettings.symmetryMirror
+                                ? 'border-zinc-900 bg-zinc-900 text-white'
+                                : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
+                            }`}
+                          >
+                            <FlipHorizontal2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>鏡像反転（万華鏡）</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateRulerSettings((prev) => ({
+                              ...prev,
+                              angleRad: Math.PI * 0.5,
+                            }))
+                          }
+                          className="min-h-[34px] px-2.5 rounded-lg border border-zinc-200 bg-white text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap"
+                        >
+                          垂直
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateRulerSettings((prev) => ({
+                              ...prev,
+                              angleRad: 0,
+                            }))
+                          }
+                          className="min-h-[34px] px-2.5 rounded-lg border border-zinc-200 bg-white text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap"
+                        >
+                          水平
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Common Ruler Options: 15° Snap + Recenter */}
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      aria-pressed={rulerSettings.angleSnap15}
+                      onClick={() =>
+                        onUpdateRulerSettings((prev) => ({
+                          ...prev,
+                          angleSnap15: !prev.angleSnap15,
+                        }))
+                      }
+                      className={`flex-1 min-h-[34px] px-2.5 rounded-lg border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        rulerSettings.angleSnap15
+                          ? 'border-zinc-900 bg-zinc-900 text-white'
+                          : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
+                      }`}
+                    >
+                      回転15°スナップ {rulerSettings.angleSnap15 ? 'ON' : 'OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onCenterRulerOnViewport}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-zinc-200 bg-white text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 transition-colors flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Crosshair className="w-3.5 h-3.5 shrink-0" />
+                      <span>中央へ戻す</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Hold-Key Straight-Line Drawing Settings */}
+                <div className="pt-3 border-t border-zinc-100 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-900">
+                        キー長押し直線描画
+                      </div>
+                      <div className="text-[11px] text-zinc-500 mt-0.5">
+                        現在キー:{' '}
+                        <span className="font-mono text-zinc-800 font-medium">
+                          {straightLineShortcutLabel}
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSetActivePopover(null);
+                        onOpenShortcutModal();
+                      }}
+                      className="min-h-[32px] px-2.5 rounded-lg border border-zinc-200 bg-white text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      キー変更
+                    </button>
+                  </div>
+
+                  {/* Mode Switcher: Preview Commit vs Realtime Trace */}
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-zinc-100">
+                    <button
+                      type="button"
+                      aria-pressed={
+                        rulerSettings.straightLineMode === 'preview'
+                      }
+                      onClick={() =>
+                        onUpdateRulerSettings((prev) => ({
+                          ...prev,
+                          straightLineMode: 'preview',
+                        }))
+                      }
+                      className={`min-h-[34px] px-2 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        rulerSettings.straightLineMode === 'preview'
+                          ? 'bg-white text-zinc-900 shadow-xs font-semibold'
+                          : 'text-zinc-600 hover:text-zinc-900'
+                      }`}
+                    >
+                      プレビュー確定
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={
+                        rulerSettings.straightLineMode === 'realtime'
+                      }
+                      onClick={() =>
+                        onUpdateRulerSettings((prev) => ({
+                          ...prev,
+                          straightLineMode: 'realtime',
+                        }))
+                      }
+                      className={`min-h-[34px] px-2 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        rulerSettings.straightLineMode === 'realtime'
+                          ? 'bg-white text-zinc-900 shadow-xs font-semibold'
+                          : 'text-zinc-600 hover:text-zinc-900'
+                      }`}
+                    >
+                      リアルタイムなぞり
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    aria-pressed={rulerSettings.straightLineAngleSnap15}
+                    onClick={() =>
+                      onUpdateRulerSettings((prev) => ({
+                        ...prev,
+                        straightLineAngleSnap15: !prev.straightLineAngleSnap15,
+                      }))
+                    }
+                    className={`w-full min-h-[34px] px-3 rounded-lg border text-[11px] font-medium transition-colors flex items-center justify-between whitespace-nowrap ${
+                      rulerSettings.straightLineAngleSnap15
+                        ? 'border-zinc-900 bg-zinc-900 text-white'
+                        : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
+                    }`}
+                  >
+                    <span>長押し直線の15°角度スナップ</span>
+                    <span className="font-mono">
+                      {rulerSettings.straightLineAngleSnap15 ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* 3) Integrated Menu: Camera Zoom/Rotate + Boards + Export + Dock Edge + Shortcuts + PWA */}
           {activePopover === 'more' && (
             <div className="w-[min(300px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] overflow-y-auto rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 p-4 text-zinc-900 space-y-3.5">
@@ -2113,7 +2559,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             onClick={() => onSelectTool('hand')}
             title={
               shortcutHints.tools.hand
-                ? `移動 (${shortcutHints.tools.hand} / Space長押し)`
+                ? `移動 (${shortcutHints.tools.hand})`
                 : '移動'
             }
             aria-label="移動"
@@ -2179,6 +2625,37 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               </span>
             </button>
           )}
+
+          {/* 5c. Ruler & Hold-Key Straight-Line Popover Trigger */}
+          <button
+            type="button"
+            onClick={() => togglePopover('ruler')}
+            title={`定規・直線描画 (${straightLineShortcutLabel}長押しで直線)`}
+            aria-label="定規・直線描画設定を開く"
+            aria-expanded={activePopover === 'ruler'}
+            className={`${
+              isVertical
+                ? 'w-[42px] h-[40px]'
+                : isTouchDevice
+                  ? 'w-[32px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                  : 'w-[34px] h-[40px] sm:w-[42px] sm:h-[42px]'
+            } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
+              activePopover === 'ruler'
+                ? 'bg-zinc-900 text-white shadow-xs'
+                : rulerSettings.enabled
+                  ? 'bg-blue-600 text-white shadow-xs hover:bg-blue-700'
+                  : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+            }`}
+          >
+            <Ruler className="w-[17px] h-[17px]" />
+            <span
+              className={`${
+                isVertical ? 'block' : 'hidden sm:block'
+              } text-[9px] leading-none mt-1 font-medium whitespace-nowrap`}
+            >
+              定規
+            </span>
+          </button>
 
           <div className={dividerClass} />
 

@@ -162,7 +162,124 @@ export type CreativeToolType =
   | 'fill'
   | 'select';
 export type DockPosition = 'top' | 'bottom' | 'left' | 'right';
-export type DockPopover = 'tool' | 'layers' | 'more' | null;
+export type DockPopover = 'tool' | 'layers' | 'ruler' | 'more' | null;
+
+export type RulerType = 'line' | 'parallel' | 'ellipse' | 'symmetry';
+export type StraightLineMode = 'preview' | 'realtime';
+export type SymmetryCount = 2 | 3 | 4 | 6 | 8 | 12;
+
+export const SYMMETRY_COUNT_OPTIONS: readonly SymmetryCount[] = [
+  2, 3, 4, 6, 8, 12,
+] as const;
+
+export interface RulerSettings {
+  enabled: boolean;
+  type: RulerType;
+  locked: boolean;
+  angleSnap15: boolean;
+  /** World-space center of the active ruler */
+  centerX: number;
+  centerY: number;
+  /** Orientation angle in radians (0 = horizontal, PI/2 = vertical) */
+  angleRad: number;
+  /** Ellipse semi-axes in world px */
+  ellipseRx: number;
+  ellipseRy: number;
+  ellipseLockCircle: boolean;
+  ellipseConcentric: boolean;
+  /** Symmetry divisions (2 = bilateral mirror, 3..12 = radial/kaleidoscope) */
+  symmetryCount: SymmetryCount;
+  symmetryMirror: boolean;
+  /** Hold-key straight-line drawing behavior */
+  straightLineMode: StraightLineMode;
+  straightLineAngleSnap15: boolean;
+  /** Whether the ruler has been positioned on the canvas at least once */
+  initializedOnCanvas: boolean;
+}
+
+export function createDefaultRulerSettings(): RulerSettings {
+  return {
+    enabled: false,
+    type: 'line',
+    locked: false,
+    angleSnap15: true,
+    centerX: 0,
+    centerY: 0,
+    angleRad: 0,
+    ellipseRx: 220,
+    ellipseRy: 160,
+    ellipseLockCircle: false,
+    ellipseConcentric: false,
+    symmetryCount: 2,
+    symmetryMirror: true,
+    straightLineMode: 'preview',
+    straightLineAngleSnap15: true,
+    initializedOnCanvas: false,
+  };
+}
+
+export function resolveRulerSettings(raw: unknown): RulerSettings {
+  const def = createDefaultRulerSettings();
+  if (!raw || typeof raw !== 'object') return def;
+  const r = raw as Partial<RulerSettings>;
+  const validType: RulerType =
+    r.type === 'line' ||
+    r.type === 'parallel' ||
+    r.type === 'ellipse' ||
+    r.type === 'symmetry'
+      ? r.type
+      : def.type;
+  const validSym: SymmetryCount =
+    r.symmetryCount === 2 ||
+    r.symmetryCount === 3 ||
+    r.symmetryCount === 4 ||
+    r.symmetryCount === 6 ||
+    r.symmetryCount === 8 ||
+    r.symmetryCount === 12
+      ? r.symmetryCount
+      : def.symmetryCount;
+  return {
+    enabled: Boolean(r.enabled),
+    type: validType,
+    locked: Boolean(r.locked),
+    angleSnap15:
+      typeof r.angleSnap15 === 'boolean' ? r.angleSnap15 : def.angleSnap15,
+    centerX:
+      typeof r.centerX === 'number' && Number.isFinite(r.centerX)
+        ? r.centerX
+        : def.centerX,
+    centerY:
+      typeof r.centerY === 'number' && Number.isFinite(r.centerY)
+        ? r.centerY
+        : def.centerY,
+    angleRad:
+      typeof r.angleRad === 'number' && Number.isFinite(r.angleRad)
+        ? r.angleRad
+        : def.angleRad,
+    ellipseRx:
+      typeof r.ellipseRx === 'number' && Number.isFinite(r.ellipseRx)
+        ? Math.max(16, Math.min(20000, r.ellipseRx))
+        : def.ellipseRx,
+    ellipseRy:
+      typeof r.ellipseRy === 'number' && Number.isFinite(r.ellipseRy)
+        ? Math.max(16, Math.min(20000, r.ellipseRy))
+        : def.ellipseRy,
+    ellipseLockCircle: Boolean(r.ellipseLockCircle),
+    ellipseConcentric: Boolean(r.ellipseConcentric),
+    symmetryCount: validSym,
+    symmetryMirror:
+      typeof r.symmetryMirror === 'boolean'
+        ? r.symmetryMirror
+        : def.symmetryMirror,
+    straightLineMode:
+      r.straightLineMode === 'realtime' ? 'realtime' : 'preview',
+    straightLineAngleSnap15:
+      typeof r.straightLineAngleSnap15 === 'boolean'
+        ? r.straightLineAngleSnap15
+        : def.straightLineAngleSnap15,
+    initializedOnCanvas: Boolean(r.initializedOnCanvas),
+  };
+}
 
 export const FIXED_LAYER_IDS: readonly LayerId[] = [
   'layer-1',

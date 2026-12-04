@@ -39,6 +39,11 @@ import {
   transformSelectionRegion,
 } from './selectionMath';
 import {
+  SymmetryTransform,
+  applySymmetryToPoint,
+  applySymmetryToTilt,
+} from './rulerMath';
+import {
   OneEuroPointFilter,
   StylusTiltInput,
   ZERO_STYLUS_TILT,
@@ -282,6 +287,10 @@ export class InfiniteCanvasEngine {
   private redoStack: HistoryEntry[] = [];
   private historyLimit = DEFAULT_HISTORY_LIMIT;
   private activeStroke: ActiveStrokeState | null = null;
+  private activeMirrorStrokes: Array<{
+    stroke: ActiveStrokeState;
+    transform: SymmetryTransform;
+  }> = [];
   private selectionMask: SelectionRegion | null = null;
   private floatingTransform: FloatingTransformBuffer | null = null;
   private pencilRenderer: PencilGraphiteRenderer;
@@ -1462,6 +1471,199 @@ export class InfiniteCanvasEngine {
     return minTip + (1 - minTip) * smooth;
   }
 
+  private createAndTouchStrokeBranch(
+    layerId: LayerId,
+    tool: ToolType,
+    settings: BrushSettings,
+    worldPos: Point2D,
+    rawInputPressure: number,
+    curvedPressure: number,
+    initialTaper: number,
+    initialRadius: number,
+    initialDynamics: {sizeFactor: number; opacityFactor: number},
+    globalPressure: GlobalPressureSettings,
+    hasRealPressure: boolean,
+    zoom: number,
+    now: number,
+    initTilt: StylusTiltInput,
+    customStamp: ActiveStrokeState['customStamp'],
+    sharedHistory: HistoryEntry,
+    sharedWatercolorTiles: Map<string, HTMLCanvasElement> | null,
+    sharedInkBufferTiles: Map<string, HTMLCanvasElement> | null
+  ): ActiveStrokeState {
+    const oilInitialRadius = Math.max(1.1, initialRadius);
+    const oilState =
+      !customStamp && tool === 'oil'
+        ? this.createOilStrokeState(layerId, settings, worldPos, oilInitialRadius)
+        : null;
+
+    const branch: ActiveStrokeState = {
+      layerId,
+      tool,
+      settings: {...settings},
+      globalPressure,
+      hasRealPressure,
+      zoom,
+      stabilizer: new OneEuroPointFilter(
+        worldPos,
+        now,
+        settings.smoothing,
+        globalPressure.responsePriority
+      ),
+      lastRawWorld: {...worldPos},
+      predictedPoints: [],
+      lastWorld: {...worldPos},
+      lastMid: {...worldPos},
+      lastDrawnPoint: {...worldPos},
+      lastDrawnRadius: initialRadius,
+      lastDrawnOpacityFactor: initialDynamics.opacityFactor,
+      lastDrawnPencilPreviewAlpha: clamp(
+        settings.opacity * initialDynamics.opacityFactor * 0.45,
+        0.04,
+        0.55
+      ),
+      lastDirection: {x: 1, y: 0},
+      lastSpeedScreenPxPerSec: 0,
+      rawSmoothedPressure: rawInputPressure,
+      lastPressure: curvedPressure,
+      lastTiltAmount: initTilt.hasTilt ? initTilt.tiltAmount : 0,
+      lastTiltAzimuth: initTilt.hasTilt ? initTilt.azimuthRad : 0,
+      hasTilt: initTilt.hasTilt,
+      lastTimestamp: now,
+      totalDist: 0,
+      residualDist: 0,
+      hasMoved: false,
+      oilState,
+      watercolorTiles: sharedWatercolorTiles,
+      inkBufferTiles: sharedInkBufferTiles,
+      customStamp,
+      activeHistory: sharedHistory,
+    };
+
+    // Render initial contact dab
+    if (customStamp) {
+      const initStep = Math.max(
+        0.65,
+        initialRadius * 2 * customStamp.stamp.spacing
+      );
+      const initDabs = computeStampDabsForStep({
+        x: worldPos.x,
+        y: worldPos.y,
+        baseRadius: initialRadius,
+        stepDist: initStep,
+        curvedPressure,
+        hasRealPressure,
+        pressureEnabled: settings.pressureEnabled,
+        pressureOpacityEnabled: settings.pressureOpacityEnabled,
+        pressureMinOpacity: settings.pressureMinOpacity,
+        toolOpacity: settings.opacity,
+        taperFactor: initialTaper,
+        taperEnabled: settings.taperEnabled,
+        strokeAngle: 0,
+        tiltAmount: branch.lastTiltAmount,
+        tiltAzimuth: branch.lastTiltAzimuth,
+        stamp: customStamp.stamp,
+      });
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const d of initDabs) {
+        const r = Math.hypot(d.radiusX, d.radiusY) + 2;
+        if (d.x - r < minX) minX = d.x - r;
+        if (d.y - r < minY) minY = d.y - r;
+        if (d.x + r > maxX) maxX = d.x + r;
+        if (d.y + r > maxY) maxY = d.y + r;
+      }
+      if (minX < maxX) {
+        this.drawAcrossTiles(
+          layerId,
+          {minX, minY, maxX, maxY},
+          branch.activeHistory,
+          null,
+          (ctx) => {
+            this.stampRenderer.renderDabBatch(
+              ctx,
+              {
+                brushId: customStamp.brushId,
+                color: settings.color,
+                isEraser: customStamp.isEraser,
+                stamp: customStamp.stamp,
+                assets: customStamp.assets,
+              },
+              initDabs
+            );
+          }
+        );
+      }
+    } else if (tool === 'oil') {
+      this.renderOilInitialTouch(
+        branch,
+        worldPos.x,
+        worldPos.y,
+        oilInitialRadius
+      );
+    } else if (tool === 'pen' && settings.penVariant === 'pencil') {
+      const dab = computePencilDabSample({
+        x: worldPos.x,
+        y: worldPos.y,
+        baseRadius: initialRadius,
+        stepDist: Math.max(0.6, initialRadius * 0.72),
+        curvedPressure,
+        hasRealPressure,
+        pressureEnabled: settings.pressureEnabled,
+        pressureOpacityEnabled: settings.pressureOpacityEnabled,
+        pressureMinOpacity: settings.pressureMinOpacity,
+        toolOpacity: settings.opacity,
+        taperFactor: initialTaper,
+        taperEnabled: settings.taperEnabled,
+        hardness: settings.pencilHardness,
+        grainStrength: settings.pencilGrain,
+        tiltEnabled: settings.pencilTiltEnabled,
+        tiltAmount: branch.lastTiltAmount,
+        azimuthRad: branch.lastTiltAzimuth,
+        strokeAngle: 0,
+      });
+      branch.lastDrawnPencilPreviewAlpha = clamp(
+        dab.dabAlpha * 1.6,
+        0.04,
+        0.52
+      );
+      const pad = Math.max(dab.majorR, dab.minorR) + 2;
+      this.drawAcrossTiles(
+        layerId,
+        {
+          minX: worldPos.x - pad,
+          minY: worldPos.y - pad,
+          maxX: worldPos.x + pad,
+          maxY: worldPos.y + pad,
+        },
+        branch.activeHistory,
+        null,
+        (ctx) => {
+          this.pencilRenderer.renderDabBatch(
+            ctx,
+            settings.color,
+            settings.pencilGrain,
+            [dab]
+          );
+        }
+      );
+    } else {
+      this.stampDab(
+        branch,
+        worldPos.x,
+        worldPos.y,
+        curvedPressure,
+        0,
+        initialTaper,
+        true
+      );
+    }
+
+    return branch;
+  }
+
   public beginStroke(
     layerId: LayerId,
     tool: ToolType,
@@ -1478,6 +1680,7 @@ export class InfiniteCanvasEngine {
         brush: CustomBrushRecord;
         assets: CustomBrushRuntimeAssets;
       } | null;
+      symmetryTransforms?: readonly SymmetryTransform[];
     }
   ): void {
     if (this.activeStroke) {
@@ -1533,181 +1736,68 @@ export class InfiniteCanvasEngine {
           }
         : null;
 
-    const oilInitialRadius = Math.max(1.1, initialRadius);
-    const oilState =
-      !customStamp && tool === 'oil'
-        ? this.createOilStrokeState(layerId, settings, worldPos, oilInitialRadius)
-        : null;
-
     const useInkBuffer =
       !customStamp &&
       tool === 'pen' &&
       settings.penVariant === 'ink' &&
       settings.opacity < 0.995;
 
-    this.activeStroke = {
+    const sharedHistory: HistoryEntry = {tiles: new Map()};
+    const sharedWatercolorTiles =
+      !customStamp && tool === 'watercolor'
+        ? new Map<string, HTMLCanvasElement>()
+        : null;
+    const sharedInkBufferTiles = useInkBuffer
+      ? new Map<string, HTMLCanvasElement>()
+      : null;
+
+    this.activeStroke = this.createAndTouchStrokeBranch(
       layerId,
       tool,
-      settings: {...settings},
+      settings,
+      worldPos,
+      rawInputPressure,
+      curvedPressure,
+      initialTaper,
+      initialRadius,
+      initialDynamics,
       globalPressure,
       hasRealPressure,
       zoom,
-      stabilizer: new OneEuroPointFilter(
-        worldPos,
-        now,
-        settings.smoothing,
-        globalPressure.responsePriority
-      ),
-      lastRawWorld: {...worldPos},
-      predictedPoints: [],
-      lastWorld: {...worldPos},
-      lastMid: {...worldPos},
-      lastDrawnPoint: {...worldPos},
-      lastDrawnRadius: initialRadius,
-      lastDrawnOpacityFactor: initialDynamics.opacityFactor,
-      lastDrawnPencilPreviewAlpha: clamp(
-        settings.opacity * initialDynamics.opacityFactor * 0.45,
-        0.04,
-        0.55
-      ),
-      lastDirection: {x: 1, y: 0},
-      lastSpeedScreenPxPerSec: 0,
-      rawSmoothedPressure: rawInputPressure,
-      lastPressure: curvedPressure,
-      lastTiltAmount: initTilt.hasTilt ? initTilt.tiltAmount : 0,
-      lastTiltAzimuth: initTilt.hasTilt ? initTilt.azimuthRad : 0,
-      hasTilt: initTilt.hasTilt,
-      lastTimestamp: now,
-      totalDist: 0,
-      residualDist: 0,
-      hasMoved: false,
-      oilState,
-      watercolorTiles: !customStamp && tool === 'watercolor' ? new Map() : null,
-      inkBufferTiles: useInkBuffer ? new Map() : null,
+      now,
+      initTilt,
       customStamp,
-      activeHistory: {tiles: new Map()},
-    };
+      sharedHistory,
+      sharedWatercolorTiles,
+      sharedInkBufferTiles
+    );
 
-    // Render initial contact dab
-    if (customStamp) {
-      const initStep = Math.max(
-        0.65,
-        initialRadius * 2 * customStamp.stamp.spacing
-      );
-      const initDabs = computeStampDabsForStep({
-        x: worldPos.x,
-        y: worldPos.y,
-        baseRadius: initialRadius,
-        stepDist: initStep,
-        curvedPressure,
-        hasRealPressure,
-        pressureEnabled: settings.pressureEnabled,
-        pressureOpacityEnabled: settings.pressureOpacityEnabled,
-        pressureMinOpacity: settings.pressureMinOpacity,
-        toolOpacity: settings.opacity,
-        taperFactor: initialTaper,
-        taperEnabled: settings.taperEnabled,
-        strokeAngle: 0,
-        tiltAmount: this.activeStroke.lastTiltAmount,
-        tiltAzimuth: this.activeStroke.lastTiltAzimuth,
-        stamp: customStamp.stamp,
-      });
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (const d of initDabs) {
-        const r = Math.hypot(d.radiusX, d.radiusY) + 2;
-        if (d.x - r < minX) minX = d.x - r;
-        if (d.y - r < minY) minY = d.y - r;
-        if (d.x + r > maxX) maxX = d.x + r;
-        if (d.y + r > maxY) maxY = d.y + r;
-      }
-      if (minX < maxX) {
-        this.drawAcrossTiles(
-          layerId,
-          {minX, minY, maxX, maxY},
-          this.activeStroke.activeHistory,
-          null,
-          (ctx) => {
-            this.stampRenderer.renderDabBatch(
-              ctx,
-              {
-                brushId: customStamp.brushId,
-                color: settings.color,
-                isEraser: customStamp.isEraser,
-                stamp: customStamp.stamp,
-                assets: customStamp.assets,
-              },
-              initDabs
-            );
-          }
-        );
-      }
-    } else if (tool === 'oil') {
-      this.renderOilInitialTouch(
-        this.activeStroke,
-        worldPos.x,
-        worldPos.y,
-        oilInitialRadius
-      );
-    } else if (tool === 'pen' && settings.penVariant === 'pencil') {
-      const dab = computePencilDabSample({
-        x: worldPos.x,
-        y: worldPos.y,
-        baseRadius: initialRadius,
-        stepDist: Math.max(0.6, initialRadius * 0.72),
-        curvedPressure,
-        hasRealPressure,
-        pressureEnabled: settings.pressureEnabled,
-        pressureOpacityEnabled: settings.pressureOpacityEnabled,
-        pressureMinOpacity: settings.pressureMinOpacity,
-        toolOpacity: settings.opacity,
-        taperFactor: initialTaper,
-        taperEnabled: settings.taperEnabled,
-        hardness: settings.pencilHardness,
-        grainStrength: settings.pencilGrain,
-        tiltEnabled: settings.pencilTiltEnabled,
-        tiltAmount: this.activeStroke.lastTiltAmount,
-        azimuthRad: this.activeStroke.lastTiltAzimuth,
-        strokeAngle: 0,
-      });
-      this.activeStroke.lastDrawnPencilPreviewAlpha = clamp(
-        dab.dabAlpha * 1.6,
-        0.04,
-        0.52
-      );
-      const pad = Math.max(dab.majorR, dab.minorR) + 2;
-      this.drawAcrossTiles(
+    const symList = options?.symmetryTransforms ?? [];
+    this.activeMirrorStrokes = symList.map((transform) => {
+      const mirroredPos = applySymmetryToPoint(worldPos, transform);
+      const mirroredTilt = applySymmetryToTilt(initTilt, transform);
+      const branch = this.createAndTouchStrokeBranch(
         layerId,
-        {
-          minX: worldPos.x - pad,
-          minY: worldPos.y - pad,
-          maxX: worldPos.x + pad,
-          maxY: worldPos.y + pad,
-        },
-        this.activeStroke.activeHistory,
-        null,
-        (ctx) => {
-          this.pencilRenderer.renderDabBatch(
-            ctx,
-            settings.color,
-            settings.pencilGrain,
-            [dab]
-          );
-        }
-      );
-    } else {
-      this.stampDab(
-        this.activeStroke,
-        worldPos.x,
-        worldPos.y,
+        tool,
+        settings,
+        mirroredPos,
+        rawInputPressure,
         curvedPressure,
-        0,
         initialTaper,
-        true
+        initialRadius,
+        initialDynamics,
+        globalPressure,
+        hasRealPressure,
+        zoom,
+        now,
+        mirroredTilt,
+        customStamp,
+        sharedHistory,
+        sharedWatercolorTiles,
+        sharedInkBufferTiles
       );
-    }
+      return {stroke: branch, transform};
+    });
   }
 
   private renderQuadraticStrokeSegment(
@@ -2090,26 +2180,21 @@ export class InfiniteCanvasEngine {
     }
   }
 
-  public continueStroke(
+  private continueStrokeBranch(
+    stroke: ActiveStrokeState,
     worldPos: Point2D,
     pressure: number,
-    options?: {
-      zoom?: number;
-      timestamp?: number;
-      predictedWorldPoints?: Point2D[];
-      tilt?: StylusTiltInput;
-    }
+    now: number,
+    zoom: number | undefined,
+    predictedWorldPoints: Point2D[] | undefined,
+    incomingTilt: StylusTiltInput | undefined
   ): void {
-    const stroke = this.activeStroke;
-    if (!stroke) return;
-
-    const now = options?.timestamp ?? performance.now();
-    if (options?.zoom) {
-      stroke.zoom = Math.max(0.1, options.zoom);
+    if (zoom) {
+      stroke.zoom = Math.max(0.1, zoom);
     }
     stroke.lastRawWorld = {...worldPos};
-    stroke.predictedPoints = options?.predictedWorldPoints
-      ? options.predictedWorldPoints.map((pt) => ({...pt}))
+    stroke.predictedPoints = predictedWorldPoints
+      ? predictedWorldPoints.map((pt) => ({...pt}))
       : [];
 
     // 1) Velocity-adaptive One-Euro pointer stabilization with real monotonic dt
@@ -2150,7 +2235,6 @@ export class InfiniteCanvasEngine {
     const prevTiltAzimuth = stroke.lastTiltAzimuth;
     let nextTiltAmount = prevTiltAmount;
     let nextTiltAzimuth = prevTiltAzimuth;
-    const incomingTilt = options?.tilt;
     if (incomingTilt && incomingTilt.hasTilt) {
       if (!stroke.hasTilt) {
         stroke.hasTilt = true;
@@ -2208,6 +2292,48 @@ export class InfiniteCanvasEngine {
     stroke.lastTiltAmount = nextTiltAmount;
     stroke.lastTiltAzimuth = nextTiltAzimuth;
     stroke.lastTimestamp = now;
+  }
+
+  public continueStroke(
+    worldPos: Point2D,
+    pressure: number,
+    options?: {
+      zoom?: number;
+      timestamp?: number;
+      predictedWorldPoints?: Point2D[];
+      tilt?: StylusTiltInput;
+    }
+  ): void {
+    const stroke = this.activeStroke;
+    if (!stroke) return;
+
+    const now = options?.timestamp ?? performance.now();
+    this.continueStrokeBranch(
+      stroke,
+      worldPos,
+      pressure,
+      now,
+      options?.zoom,
+      options?.predictedWorldPoints,
+      options?.tilt
+    );
+
+    for (let i = 0; i < this.activeMirrorStrokes.length; i++) {
+      const mirror = this.activeMirrorStrokes[i];
+      const mPos = applySymmetryToPoint(worldPos, mirror.transform);
+      const mTilt = options?.tilt
+        ? applySymmetryToTilt(options.tilt, mirror.transform)
+        : undefined;
+      this.continueStrokeBranch(
+        mirror.stroke,
+        mPos,
+        pressure,
+        now,
+        options?.zoom,
+        undefined,
+        mTilt
+      );
+    }
   }
 
   private stampDab(
@@ -2436,67 +2562,76 @@ export class InfiniteCanvasEngine {
     }
   }
 
+  private flushStrokeBranchTail(stroke: ActiveStrokeState): void {
+    stroke.predictedPoints = [];
+    if (!stroke.hasMoved) return;
+
+    const p0 = stroke.lastMid;
+    const p1 = stroke.lastWorld;
+    let targetEnd = stroke.lastRawWorld;
+
+    const tailDist = Math.hypot(targetEnd.x - p0.x, targetEnd.y - p0.y);
+    const taperOn =
+      stroke.settings.taperEnabled && stroke.settings.taperStrength > 0.01;
+
+    // On fast flicks with taper enabled, add a crisp micro-flick tail along the exit vector
+    if (
+      taperOn &&
+      stroke.lastSpeedScreenPxPerSec > 260 &&
+      stroke.totalDist > stroke.settings.size * 0.75
+    ) {
+      const flickBoost = clamp(
+        ((stroke.lastSpeedScreenPxPerSec - 260) / 1400) *
+          stroke.settings.size *
+          1.25 *
+          stroke.settings.taperStrength,
+        0,
+        Math.max(4, stroke.settings.size * 1.4)
+      );
+      targetEnd = {
+        x: targetEnd.x + stroke.lastDirection.x * flickBoost,
+        y: targetEnd.y + stroke.lastDirection.y * flickBoost,
+      };
+    }
+
+    const finalTailLen = Math.hypot(targetEnd.x - p0.x, targetEnd.y - p0.y);
+    if (finalTailLen > Math.min(0.2, 0.28 / Math.max(1, stroke.zoom))) {
+      const endTaperTarget = taperOn
+        ? Math.max(0.08, 1 - 0.9 * stroke.settings.taperStrength)
+        : 1;
+      const endPressure = stroke.hasRealPressure
+        ? stroke.lastPressure * (taperOn ? 0.45 : 0.85)
+        : stroke.lastPressure;
+      this.renderQuadraticStrokeSegment(
+        stroke,
+        p0,
+        tailDist > 0.5
+          ? p1
+          : {x: (p0.x + targetEnd.x) * 0.5, y: (p0.y + targetEnd.y) * 0.5},
+        targetEnd,
+        stroke.lastPressure,
+        endPressure,
+        stroke.lastTiltAmount,
+        stroke.lastTiltAmount,
+        stroke.lastTiltAzimuth,
+        stroke.lastTiltAzimuth,
+        1,
+        endTaperTarget
+      );
+    }
+  }
+
   public endStroke(): void {
     const stroke = this.activeStroke;
     if (!stroke) return;
-    // Clear activeStroke up front so re-entrant or duplicate calls are strictly idempotent
+    const mirrors = this.activeMirrorStrokes;
+    // Clear activeStroke & mirrors up front so re-entrant or duplicate calls are strictly idempotent
     this.activeStroke = null;
+    this.activeMirrorStrokes = [];
 
-    stroke.predictedPoints = [];
-
-    // Flush remaining un-drawn Bezier tail with natural end taper (抜き) so strokes never clip short
-    if (stroke.hasMoved) {
-      const p0 = stroke.lastMid;
-      const p1 = stroke.lastWorld;
-      let targetEnd = stroke.lastRawWorld;
-
-      const tailDist = Math.hypot(targetEnd.x - p0.x, targetEnd.y - p0.y);
-      const taperOn =
-        stroke.settings.taperEnabled && stroke.settings.taperStrength > 0.01;
-
-      // On fast flicks with taper enabled, add a crisp micro-flick tail along the exit vector
-      if (
-        taperOn &&
-        stroke.lastSpeedScreenPxPerSec > 260 &&
-        stroke.totalDist > stroke.settings.size * 0.75
-      ) {
-        const flickBoost = clamp(
-          ((stroke.lastSpeedScreenPxPerSec - 260) / 1400) *
-            stroke.settings.size *
-            1.25 *
-            stroke.settings.taperStrength,
-          0,
-          Math.max(4, stroke.settings.size * 1.4)
-        );
-        targetEnd = {
-          x: targetEnd.x + stroke.lastDirection.x * flickBoost,
-          y: targetEnd.y + stroke.lastDirection.y * flickBoost,
-        };
-      }
-
-      const finalTailLen = Math.hypot(targetEnd.x - p0.x, targetEnd.y - p0.y);
-      if (finalTailLen > Math.min(0.2, 0.28 / Math.max(1, stroke.zoom))) {
-        const endTaperTarget = taperOn
-          ? Math.max(0.08, 1 - 0.9 * stroke.settings.taperStrength)
-          : 1;
-        const endPressure = stroke.hasRealPressure
-          ? stroke.lastPressure * (taperOn ? 0.45 : 0.85)
-          : stroke.lastPressure;
-        this.renderQuadraticStrokeSegment(
-          stroke,
-          p0,
-          tailDist > 0.5 ? p1 : {x: (p0.x + targetEnd.x) * 0.5, y: (p0.y + targetEnd.y) * 0.5},
-          targetEnd,
-          stroke.lastPressure,
-          endPressure,
-          stroke.lastTiltAmount,
-          stroke.lastTiltAmount,
-          stroke.lastTiltAzimuth,
-          stroke.lastTiltAzimuth,
-          1,
-          endTaperTarget
-        );
-      }
+    this.flushStrokeBranchTail(stroke);
+    for (let i = 0; i < mirrors.length; i++) {
+      this.flushStrokeBranchTail(mirrors[i].stroke);
     }
 
     // Commit temporary semi-transparent ink stroke tiles onto actual layer tiles once
@@ -2552,7 +2687,81 @@ export class InfiniteCanvasEngine {
     if (!stroke) return;
     this.rollbackHistoryEntry(stroke.activeHistory);
     this.activeStroke = null;
+    this.activeMirrorStrokes = [];
     this.invalidateCompositeCache();
+  }
+
+  /**
+   * Commits a crisp straight-line stroke from startWorld to endWorld using the full brush engine
+   * (preserving texture, dynamics, tilt, custom brushes, and optional symmetry transforms) as ONE Undo step.
+   */
+  public commitStraightLineStroke(
+    layerId: LayerId,
+    tool: ToolType,
+    settings: BrushSettings,
+    startWorld: Point2D,
+    endWorld: Point2D,
+    options?: {
+      startPressure?: number;
+      peakPressure?: number;
+      endPressure?: number;
+      globalPressure?: GlobalPressureSettings;
+      hasRealPressure?: boolean;
+      zoom?: number;
+      tilt?: StylusTiltInput;
+      customBrush?: {
+        brush: CustomBrushRecord;
+        assets: CustomBrushRuntimeAssets;
+      } | null;
+      symmetryTransforms?: readonly SymmetryTransform[];
+    }
+  ): void {
+    const startP = options?.startPressure ?? 0.72;
+    const peakP = options?.peakPressure ?? startP;
+    const endP = options?.endPressure ?? peakP;
+    const baseTs = performance.now();
+    // Use zero stabilizer lag for mathematically exact start -> end placement
+    const exactSettings: BrushSettings = {...settings, smoothing: 0};
+
+    this.beginStroke(layerId, tool, exactSettings, startWorld, startP, {
+      globalPressure: options?.globalPressure,
+      hasRealPressure: options?.hasRealPressure,
+      zoom: options?.zoom,
+      timestamp: baseTs,
+      tilt: options?.tilt,
+      customBrush: options?.customBrush,
+      symmetryTransforms: options?.symmetryTransforms,
+    });
+
+    const dist = Math.hypot(
+      endWorld.x - startWorld.x,
+      endWorld.y - startWorld.y
+    );
+    if (dist > 0.25) {
+      const stepWorld = Math.max(2, Math.min(12, settings.size * 0.45));
+      const steps = Math.max(2, Math.min(180, Math.ceil(dist / stepWorld)));
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const pt: Point2D = {
+          x: startWorld.x + (endWorld.x - startWorld.x) * t,
+          y: startWorld.y + (endWorld.y - startWorld.y) * t,
+        };
+        // Smooth pressure envelope: startP -> peakP -> endP
+        const sampleP =
+          t < 0.25
+            ? startP + (peakP - startP) * (t / 0.25)
+            : t > 0.8
+              ? peakP + (endP - peakP) * ((t - 0.8) / 0.2)
+              : peakP;
+        this.continueStroke(pt, sampleP, {
+          zoom: options?.zoom,
+          timestamp: baseTs + i * 4,
+          tilt: options?.tilt,
+        });
+      }
+    }
+
+    this.endStroke();
   }
 
   /**
