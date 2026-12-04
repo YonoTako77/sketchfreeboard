@@ -3,6 +3,7 @@ import {
   GlobalPressureSettings,
   PressureCurvePoint,
   PressureCurvePreset,
+  StrokeResponsePriority,
 } from '../types/board';
 
 export const PRESSURE_CURVE_PRESETS: Record<
@@ -46,6 +47,8 @@ export function createDefaultGlobalPressureSettings(): GlobalPressureSettings {
     cp1: {...PRESSURE_CURVE_PRESETS.standard.cp1},
     cp2: {...PRESSURE_CURVE_PRESETS.standard.cp2},
     lowLatencyPreview: true,
+    responsePriority: 'low-latency',
+    desynchronizedCanvas: true,
   };
 }
 
@@ -82,6 +85,11 @@ export function resolveGlobalPressureSettings(
   // Keep x ordered so cubic curve remains single-valued over [0, 1]
   const orderedCp1 = cp1.x <= cp2.x ? cp1 : {x: cp2.x, y: cp1.y};
   const orderedCp2 = cp1.x <= cp2.x ? cp2 : {x: cp1.x, y: cp2.y};
+  const responsePriority: StrokeResponsePriority =
+    raw.responsePriority === 'low-latency' ||
+    raw.responsePriority === 'balanced'
+      ? raw.responsePriority
+      : def.responsePriority;
   return {
     preset,
     cp1: orderedCp1,
@@ -90,6 +98,11 @@ export function resolveGlobalPressureSettings(
       typeof raw.lowLatencyPreview === 'boolean'
         ? raw.lowLatencyPreview
         : def.lowLatencyPreview,
+    responsePriority,
+    desynchronizedCanvas:
+      typeof raw.desynchronizedCanvas === 'boolean'
+        ? raw.desynchronizedCanvas
+        : def.desynchronizedCanvas,
   };
 }
 
@@ -156,6 +169,103 @@ export function evaluatePressureCurve(
 }
 
 /**
+ * Frame-rate-independent exponential smoothing factor for pressure & tilt
+ * across 60Hz, 120Hz, 200Hz, and 300Hz digitizers.
+ */
+export function expSmoothingAlpha(dtSec: number, tauSec: number): number {
+  const safeDt = clamp(dtSec, 0.00025, 0.1);
+  const safeTau = Math.max(0.001, tauSec);
+  return 1 - Math.exp(-safeDt / safeTau);
+}
+
+export interface StylusTiltInput {
+  /** Normalized tilt shading intensity: 0 (upright <= 22°) .. 1 (flat >= 72°) */
+  tiltAmount: number;
+  /** Raw lean angle from vertical in degrees (0 = upright, 90 = flat) */
+  tiltDeg: number;
+  /** World-space azimuth angle in radians pointing along the tilted barrel */
+  azimuthRad: number;
+  /** True when the pointer actually supplied tilt coordinates */
+  hasTilt: boolean;
+}
+
+export const ZERO_STYLUS_TILT: StylusTiltInput = {
+  tiltAmount: 0,
+  tiltDeg: 0,
+  azimuthRad: 0,
+  hasTilt: false,
+};
+
+/**
+ * Extracts normalized stylus tilt magnitude and world-space azimuth from a PointerEvent.
+ * Supports both Pointer Events Level 3 (altitudeAngle / azimuthAngle) and Level 2 (tiltX / tiltY).
+ * Applies an ergonomic 22° deadzone so normal upright writing stays crisp, while laying the nib
+ * down smoothly transitions into wide side-shading.
+ */
+export function extractStylusTilt(
+  ev: {
+    pointerType?: string;
+    tiltX?: number;
+    tiltY?: number;
+    altitudeAngle?: number;
+    azimuthAngle?: number;
+  },
+  canvasRotationRad = 0
+): StylusTiltInput {
+  if (ev.pointerType !== 'pen') {
+    return ZERO_STYLUS_TILT;
+  }
+
+  let tiltAngleRad = 0;
+  let screenAzimuth = 0;
+  let hasTilt = false;
+
+  const alt = ev.altitudeAngle;
+  const az = ev.azimuthAngle;
+  if (
+    typeof alt === 'number' &&
+    Number.isFinite(alt) &&
+    typeof az === 'number' &&
+    Number.isFinite(az) &&
+    alt < Math.PI * 0.5 - 0.015
+  ) {
+    tiltAngleRad = clamp(Math.PI * 0.5 - alt, 0, Math.PI * 0.5);
+    screenAzimuth = az;
+    hasTilt = true;
+  } else {
+    const tx = typeof ev.tiltX === 'number' && Number.isFinite(ev.tiltX) ? ev.tiltX : 0;
+    const ty = typeof ev.tiltY === 'number' && Number.isFinite(ev.tiltY) ? ev.tiltY : 0;
+    if (Math.abs(tx) > 0.5 || Math.abs(ty) > 0.5) {
+      const rx = clamp(tx, -89, 89) * (Math.PI / 180);
+      const ry = clamp(ty, -89, 89) * (Math.PI / 180);
+      const tanX = Math.tan(rx);
+      const tanY = Math.tan(ry);
+      tiltAngleRad = Math.atan(Math.hypot(tanX, tanY));
+      screenAzimuth = Math.atan2(tanY, tanX);
+      hasTilt = true;
+    }
+  }
+
+  if (!hasTilt) {
+    return ZERO_STYLUS_TILT;
+  }
+
+  const tiltDeg = clamp((tiltAngleRad * 180) / Math.PI, 0, 90);
+  // Ergonomic deadzone: 0..22° stays crisp tip, 22..72° smoothly opens into wide side shading
+  const deadzoneDeg = 22;
+  const fullTiltDeg = 72;
+  const rawNorm = clamp((tiltDeg - deadzoneDeg) / (fullTiltDeg - deadzoneDeg), 0, 1);
+  const tiltAmount = rawNorm * rawNorm * (3 - 2 * rawNorm);
+
+  return {
+    tiltAmount,
+    tiltDeg,
+    azimuthRad: screenAzimuth - canvasRotationRad,
+    hasTilt: true,
+  };
+}
+
+/**
  * Computes effective stroke radius and opacity factor from raw curved pressure,
  * per-tool pressure reflection settings, and start/end taper multiplier.
  */
@@ -193,7 +303,7 @@ export function computeStrokeDynamicsFactors(params: {
 
   let opacityFactor = 1;
   if (useStylusPressure && pressureOpacityEnabled) {
-    const minO = clamp(pressureMinOpacity, 0.05, 1);
+    const minO = clamp(pressureMinOpacity, 0.02, 1);
     opacityFactor = minO + (1 - minO) * p;
   }
 
@@ -206,14 +316,15 @@ export function computeStrokeDynamicsFactors(params: {
 
   return {
     sizeFactor: clamp(sizeFactor, 0.04, 1.25),
-    opacityFactor: clamp(opacityFactor, 0.05, 1),
+    opacityFactor: clamp(opacityFactor, 0.02, 1),
   };
 }
 
 /**
  * Velocity-Adaptive One-Euro Filter for 2D pointer stabilization.
- * - Slow detail drawing: strongly damps hand jitter according to `smoothing` (0..100).
- * - Fast flicks/sketching: automatically raises cutoff frequency so pen tip follows with minimal lag.
+ * - Uses true monotonic event timestamps (`ev.timeStamp`) down to sub-millisecond intervals
+ *   so 200Hz–300Hz liquid pen displays never suffer velocity spikes on coalesced bursts.
+ * - Supports 'low-latency' priority (snappy nib tracking) and 'balanced' priority.
  */
 export class OneEuroPointFilter {
   private prevFiltered: Point2D;
@@ -222,26 +333,37 @@ export class OneEuroPointFilter {
   private prevVelY = 0;
   private prevTimeMs: number;
   private readonly smoothingNorm: number; // 0..1
+  private readonly responsePriority: StrokeResponsePriority;
 
-  constructor(initial: Point2D, timestampMs: number, smoothingPercent: number) {
+  constructor(
+    initial: Point2D,
+    timestampMs: number,
+    smoothingPercent: number,
+    responsePriority: StrokeResponsePriority = 'low-latency'
+  ) {
     this.prevFiltered = {...initial};
     this.prevRaw = {...initial};
     this.prevTimeMs = timestampMs;
     this.smoothingNorm = clamp(smoothingPercent / 100, 0, 1);
+    this.responsePriority = responsePriority;
   }
 
   private alpha(cutoffHz: number, dtSec: number): number {
     const tau = 1 / (2 * Math.PI * Math.max(0.05, cutoffHz));
-    return 1 / (1 + tau / Math.max(0.0005, dtSec));
+    return 1 / (1 + tau / Math.max(0.00025, dtSec));
   }
 
   public filter(
     raw: Point2D,
     timestampMs: number,
     zoom = 1
-  ): {point: Point2D; speedScreenPxPerSec: number} {
-    const dtSec = clamp((timestampMs - this.prevTimeMs) / 1000, 0.001, 0.08);
-    this.prevTimeMs = timestampMs;
+  ): {point: Point2D; speedScreenPxPerSec: number; dtSec: number} {
+    const rawDeltaMs = timestampMs - this.prevTimeMs;
+    const safeDeltaMs =
+      rawDeltaMs > 0.25 ? Math.min(rawDeltaMs, 80) : 2.0;
+    const dtSec = safeDeltaMs / 1000;
+    this.prevTimeMs =
+      timestampMs > this.prevTimeMs ? timestampMs : this.prevTimeMs + safeDeltaMs;
 
     const dxWorld = raw.x - this.prevRaw.x;
     const dyWorld = raw.y - this.prevRaw.y;
@@ -251,22 +373,29 @@ export class OneEuroPointFilter {
     const velX = (dxWorld * safeZoom) / dtSec;
     const velY = (dyWorld * safeZoom) / dtSec;
 
-    // Smooth derivative slightly to prevent speed spikes
-    const dAlpha = this.alpha(14, dtSec);
+    // Smooth derivative slightly to prevent speed spikes on quantized digitizer grids
+    const dCutoff = this.responsePriority === 'low-latency' ? 18 : 14;
+    const dAlpha = this.alpha(dCutoff, dtSec);
     this.prevVelX = this.prevVelX + (velX - this.prevVelX) * dAlpha;
     this.prevVelY = this.prevVelY + (velY - this.prevVelY) * dAlpha;
     const speedScreenPxPerSec = Math.hypot(this.prevVelX, this.prevVelY);
 
     if (this.smoothingNorm <= 0.005) {
       this.prevFiltered = {...raw};
-      return {point: {...raw}, speedScreenPxPerSec};
+      return {point: {...raw}, speedScreenPxPerSec, dtSec};
     }
 
-    // Map smoothing 0..1 to minCutoff (lower = heavier damping at low speed)
-    // and beta (higher = faster snap-to-tip during rapid movement)
     const s = this.smoothingNorm;
-    const minCutoff = 16 * Math.pow(0.085, s); // ~16Hz at 0% -> ~1.36Hz at 100%
-    const beta = 0.018 * (1 - 0.55 * s); // still adapts quickly on fast flicks
+    let minCutoff: number;
+    let beta: number;
+    if (this.responsePriority === 'low-latency') {
+      // Pen-display optimized: damps slow jitter while snapping immediately on fast movement
+      minCutoff = 21 * Math.pow(0.11, s); // ~21Hz at 0% -> ~2.3Hz at 100%
+      beta = 0.034 * (1 - 0.42 * s);
+    } else {
+      minCutoff = 16 * Math.pow(0.085, s); // ~16Hz at 0% -> ~1.36Hz at 100%
+      beta = 0.018 * (1 - 0.55 * s);
+    }
     const cutoff = minCutoff + beta * speedScreenPxPerSec;
 
     const a = this.alpha(cutoff, dtSec);
@@ -274,7 +403,7 @@ export class OneEuroPointFilter {
     const fy = this.prevFiltered.y + (raw.y - this.prevFiltered.y) * a;
     this.prevFiltered = {x: fx, y: fy};
 
-    return {point: {x: fx, y: fy}, speedScreenPxPerSec};
+    return {point: {x: fx, y: fy}, speedScreenPxPerSec, dtSec};
   }
 
   public get current(): Point2D {

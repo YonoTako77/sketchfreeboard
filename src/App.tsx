@@ -69,6 +69,7 @@ import {
 } from './engine/imageImport';
 import {
   createDefaultGlobalPressureSettings,
+  extractStylusTilt,
   resolveGlobalPressureSettings,
 } from './engine/strokeDynamics';
 import {
@@ -347,6 +348,9 @@ export default function App() {
       pressureMinOpacity: initialPen.pressureMinOpacity,
       taperEnabled: initialPen.taperEnabled,
       taperStrength: initialPen.taperStrength,
+      pencilHardness: initialPen.pencilHardness ?? 'HB',
+      pencilGrain: initialPen.pencilGrain ?? 0.55,
+      pencilTiltEnabled: initialPen.pencilTiltEnabled ?? true,
     };
   });
 
@@ -801,7 +805,7 @@ export default function App() {
       window.visualViewport?.removeEventListener('resize', syncViewportSize);
       observer?.disconnect();
     };
-  }, [requestRender]);
+  }, [requestRender, globalPressure.desynchronizedCanvas]);
 
   // Flush active strokes and dirty tiles when tab hides or page closes
   useEffect(() => {
@@ -824,34 +828,42 @@ export default function App() {
     };
   }, [persistBoardMetadata]);
 
+  // Synchronous viewport paint helper (shared by rAF loop and low-latency pen input)
+  const lastDrawEventTimeStampRef = useRef<number>(-1);
+  const lastDrawEventSourceRef = useRef<'down' | 'raw' | 'move'>('down');
+
+  const renderViewportNow = useCallback(() => {
+    const canvas = canvasRef.current;
+    const engine = engineRef.current;
+    const board = activeBoardRef.current;
+    if (!canvas || !engine || !board) return;
+    engine.renderToViewport(
+      canvas,
+      viewportRef.current.vw,
+      viewportRef.current.vh,
+      cameraRef.current,
+      board.layers,
+      board.backgroundColor,
+      resolveBoardGridSettings(board.grid),
+      {desynchronized: globalPressureRef.current.desynchronizedCanvas}
+    );
+    needsRenderRef.current = false;
+  }, []);
+
   // Main 60fps RAF render loop (only paints when dirty)
   useEffect(() => {
     let rafId = 0;
     const loop = () => {
       if (needsRenderRef.current) {
-        const canvas = canvasRef.current;
-        const engine = engineRef.current;
-        const board = activeBoardRef.current;
-        if (canvas && engine && board) {
-          engine.renderToViewport(
-            canvas,
-            viewportRef.current.vw,
-            viewportRef.current.vh,
-            cameraRef.current,
-            board.layers,
-            board.backgroundColor,
-            resolveBoardGridSettings(board.grid)
-          );
-          needsRenderRef.current = false;
-        }
+        renderViewportNow();
       }
       rafId = window.requestAnimationFrame(loop);
     };
     rafId = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(rafId);
-  }, []);
+  }, [renderViewportNow]);
 
-  // Trigger render whenever camera, layers, board background color, or grid changes
+  // Trigger render whenever camera, layers, board background color, grid, or desync mode changes
   useEffect(() => {
     requestRender();
   }, [
@@ -860,6 +872,7 @@ export default function App() {
     activeBoard?.backgroundColor,
     activeBoard?.grid,
     viewport,
+    globalPressure.desynchronizedCanvas,
     requestRender,
   ]);
 
@@ -2609,14 +2622,31 @@ export default function App() {
           pressureMinOpacity: prof.pressureMinOpacity,
           taperEnabled: prof.taperEnabled,
           taperStrength: prof.taperStrength,
+          ...(prof.pencilHardness !== undefined
+            ? {pencilHardness: prof.pencilHardness}
+            : {}),
+          ...(prof.pencilGrain !== undefined
+            ? {pencilGrain: prof.pencilGrain}
+            : {}),
+          ...(prof.pencilTiltEnabled !== undefined
+            ? {pencilTiltEnabled: prof.pencilTiltEnabled}
+            : {}),
         }));
       }
-      if (!keepPopoverOpen) {
-        if (tool === 'fill' || tool === 'select') {
-          setActivePopover('tool');
-        } else if (tool === 'hand' || tool === 'eyedropper') {
-          setActivePopover(null);
-        }
+      if (tool === 'hand') {
+        setActivePopover(null);
+      } else if (keepPopoverOpen) {
+        setActivePopover('tool');
+      } else {
+        setActivePopover((prev) => {
+          if (prev !== null) {
+            return 'tool';
+          }
+          if (tool === 'fill' || tool === 'select') {
+            return 'tool';
+          }
+          return null;
+        });
       }
     },
     [clearImageQueue, commitActiveTransform]
@@ -2748,6 +2778,15 @@ export default function App() {
                 pressureMinOpacity: nextProf.pressureMinOpacity,
                 taperEnabled: nextProf.taperEnabled,
                 taperStrength: nextProf.taperStrength,
+                ...(nextProf.pencilHardness !== undefined
+                  ? {pencilHardness: nextProf.pencilHardness}
+                  : {}),
+                ...(nextProf.pencilGrain !== undefined
+                  ? {pencilGrain: nextProf.pencilGrain}
+                  : {}),
+                ...(nextProf.pencilTiltEnabled !== undefined
+                  ? {pencilTiltEnabled: nextProf.pencilTiltEnabled}
+                  : {}),
               }
             : {...prev, ...partial};
           brushSettingsRef.current = next;
@@ -2769,11 +2808,15 @@ export default function App() {
             partial.pressureOpacityEnabled !== undefined ||
             partial.pressureMinOpacity !== undefined ||
             partial.taperEnabled !== undefined ||
-            partial.taperStrength !== undefined)
+            partial.taperStrength !== undefined ||
+            partial.pencilHardness !== undefined ||
+            partial.pencilGrain !== undefined ||
+            partial.pencilTiltEnabled !== undefined)
         ) {
           toolProfilesRef.current = {
             ...toolProfilesRef.current,
             [profileKey]: {
+              ...toolProfilesRef.current[profileKey],
               size: next.size,
               opacity: next.opacity,
               smoothing: next.smoothing,
@@ -2784,6 +2827,13 @@ export default function App() {
               pressureMinOpacity: next.pressureMinOpacity,
               taperEnabled: next.taperEnabled,
               taperStrength: next.taperStrength,
+              ...(profileKey === 'pen-pencil'
+                ? {
+                    pencilHardness: next.pencilHardness,
+                    pencilGrain: next.pencilGrain,
+                    pencilTiltEnabled: next.pencilTiltEnabled,
+                  }
+                : {}),
             },
           };
           saveToolProfilesToStorage(toolProfilesRef.current);
@@ -3706,6 +3756,16 @@ export default function App() {
       e.pointerType === 'pen' ||
       (e.pointerType === 'touch' && e.pressure > 0 && e.pressure !== 0.5);
     const pressure = hasRealPressure ? e.pressure : 0.72;
+    const nativeDown = e.nativeEvent as PointerEvent;
+    const downTimestamp =
+      typeof nativeDown.timeStamp === 'number' &&
+      Number.isFinite(nativeDown.timeStamp) &&
+      nativeDown.timeStamp > 0
+        ? nativeDown.timeStamp
+        : performance.now();
+    lastDrawEventTimeStampRef.current = downTimestamp;
+    lastDrawEventSourceRef.current = 'down';
+    const downTilt = extractStylusTilt(nativeDown, cameraRef.current.rotation);
 
     engine.beginStroke(
       activeLayerIdRef.current,
@@ -3717,11 +3777,156 @@ export default function App() {
         globalPressure: globalPressureRef.current,
         hasRealPressure,
         zoom: cameraRef.current.zoom,
-        timestamp: performance.now(),
+        timestamp: downTimestamp,
+        tilt: downTilt,
       }
     );
-    requestRender();
+    if (globalPressureRef.current.responsePriority === 'low-latency') {
+      renderViewportNow();
+    } else {
+      requestRender();
+    }
   };
+
+  const processDrawPointerEvent = useCallback(
+    (nativeEvent: PointerEvent, source: 'raw' | 'move') => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const events =
+        typeof nativeEvent.getCoalescedEvents === 'function'
+          ? nativeEvent.getCoalescedEvents()
+          : [nativeEvent];
+      const list = events.length > 0 ? events : [nativeEvent];
+
+      let predictedWorldPoints: Point2D[] | undefined;
+      if (
+        globalPressureRef.current.lowLatencyPreview &&
+        typeof nativeEvent.getPredictedEvents === 'function'
+      ) {
+        const predicted = nativeEvent.getPredictedEvents();
+        if (predicted.length > 0) {
+          predictedWorldPoints = predicted.slice(0, 2).map((pev) =>
+            screenToWorld(
+              pev.clientX,
+              pev.clientY,
+              viewportRef.current.vw,
+              viewportRef.current.vh,
+              cameraRef.current
+            )
+          );
+        }
+      }
+
+      let didAppend = false;
+      const cam = cameraRef.current;
+      const vw = viewportRef.current.vw;
+      const vh = viewportRef.current.vh;
+
+      for (let i = 0; i < list.length; i++) {
+        const ev = list[i];
+        const rawTs =
+          typeof ev.timeStamp === 'number' &&
+          Number.isFinite(ev.timeStamp) &&
+          ev.timeStamp > 0
+            ? ev.timeStamp
+            : performance.now();
+
+        const prevTs = lastDrawEventTimeStampRef.current;
+        if (prevTs >= 0) {
+          // Deduplicate sub-events already delivered by pointerrawupdate before VSync pointermove
+          if (
+            rawTs < prevTs ||
+            (rawTs === prevTs &&
+              source === 'move' &&
+              lastDrawEventSourceRef.current === 'raw')
+          ) {
+            continue;
+          }
+        }
+        const effectiveTs =
+          prevTs >= 0 && rawTs <= prevTs ? prevTs + 0.25 : rawTs;
+        lastDrawEventTimeStampRef.current = effectiveTs;
+        lastDrawEventSourceRef.current = source;
+
+        const worldPos = screenToWorld(ev.clientX, ev.clientY, vw, vh, cam);
+        const hasRealPressure =
+          ev.pointerType === 'pen' ||
+          (ev.pointerType === 'touch' && ev.pressure > 0 && ev.pressure !== 0.5);
+        const pressure = hasRealPressure ? ev.pressure : 0.72;
+        const tilt = extractStylusTilt(ev, cam.rotation);
+        const isLast = i === list.length - 1;
+        engine.continueStroke(worldPos, pressure, {
+          zoom: cam.zoom,
+          timestamp: effectiveTs,
+          tilt,
+          predictedWorldPoints: isLast ? predictedWorldPoints : undefined,
+        });
+        didAppend = true;
+      }
+
+      if (didAppend) {
+        if (globalPressureRef.current.responsePriority === 'low-latency') {
+          renderViewportNow();
+        } else {
+          requestRender();
+        }
+      }
+    },
+    [renderViewportNow, requestRender]
+  );
+
+  // Native pointerrawupdate listener for immediate sub-VSync pen tablet input
+  useEffect(() => {
+    const canvasEl = canvasRef.current;
+    if (!canvasEl) return;
+
+    const handleRawUpdate = (event: Event) => {
+      if (globalPressureRef.current.responsePriority !== 'low-latency') return;
+      const pe = event as PointerEvent;
+      const state = interactionRef.current;
+      if (state.mode !== 'draw' || state.primaryPointerId !== pe.pointerId) {
+        return;
+      }
+
+      if (pe.pointerType !== 'touch' && pe.buttons === 0) {
+        finalizeSinglePointerRef.current?.(
+          pe.pointerId,
+          pe.pointerType,
+          'buttons-released',
+          pe.clientX,
+          pe.clientY,
+          pe.shiftKey
+        );
+        return;
+      }
+
+      const tracked = activePointersRef.current.get(pe.pointerId);
+      if (tracked) {
+        tracked.x = pe.clientX;
+        tracked.y = pe.clientY;
+        tracked.pressure = pe.pressure || 0.5;
+      }
+
+      if (pe.pointerType !== 'touch') {
+        lastCursorRef.current = {
+          x: pe.clientX,
+          y: pe.clientY,
+          insideCanvas: true,
+          pointerType: pe.pointerType,
+        };
+        syncBrushCursorElement();
+      }
+
+      processDrawPointerEvent(pe, 'raw');
+    };
+
+    canvasEl.addEventListener('pointerrawupdate', handleRawUpdate, {
+      passive: true,
+    });
+    return () => {
+      canvasEl.removeEventListener('pointerrawupdate', handleRawUpdate);
+    };
+  }, [globalPressure.desynchronizedCanvas, processDrawPointerEvent, syncBrushCursorElement]);
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const statePre = interactionRef.current;
@@ -3910,56 +4115,7 @@ export default function App() {
     }
 
     if (state.mode === 'draw' && state.primaryPointerId === e.pointerId) {
-      const engine = engineRef.current;
-      if (!engine) return;
-      const nativeEvent = e.nativeEvent as PointerEvent;
-      const events =
-        typeof nativeEvent.getCoalescedEvents === 'function'
-          ? nativeEvent.getCoalescedEvents()
-          : [nativeEvent];
-      const list = events.length > 0 ? events : [nativeEvent];
-
-      let predictedWorldPoints: Point2D[] | undefined;
-      if (
-        globalPressureRef.current.lowLatencyPreview &&
-        typeof nativeEvent.getPredictedEvents === 'function'
-      ) {
-        const predicted = nativeEvent.getPredictedEvents();
-        if (predicted.length > 0) {
-          predictedWorldPoints = predicted.slice(0, 2).map((pev) =>
-            screenToWorld(
-              pev.clientX,
-              pev.clientY,
-              viewportRef.current.vw,
-              viewportRef.current.vh,
-              cameraRef.current
-            )
-          );
-        }
-      }
-
-      const nowMs = performance.now();
-      for (let i = 0; i < list.length; i++) {
-        const ev = list[i];
-        const worldPos = screenToWorld(
-          ev.clientX,
-          ev.clientY,
-          viewportRef.current.vw,
-          viewportRef.current.vh,
-          cameraRef.current
-        );
-        const hasRealPressure =
-          ev.pointerType === 'pen' ||
-          (ev.pointerType === 'touch' && ev.pressure > 0 && ev.pressure !== 0.5);
-        const pressure = hasRealPressure ? ev.pressure : 0.72;
-        const isLast = i === list.length - 1;
-        engine.continueStroke(worldPos, pressure, {
-          zoom: cameraRef.current.zoom,
-          timestamp: nowMs,
-          predictedWorldPoints: isLast ? predictedWorldPoints : undefined,
-        });
-      }
-      requestRender();
+      processDrawPointerEvent(e.nativeEvent as PointerEvent, 'move');
     }
   };
 
@@ -3978,6 +4134,8 @@ export default function App() {
     state.fillScreenPoints = [];
     state.selectStartScreen = null;
     state.selectScreenPoints = [];
+    lastDrawEventTimeStampRef.current = -1;
+    lastDrawEventSourceRef.current = 'down';
     setIsActivelyDrawing(false);
   };
 
@@ -4434,6 +4592,7 @@ export default function App() {
       />
       {/* Infinite Canvas Viewport */}
       <canvas
+        key={globalPressure.desynchronizedCanvas ? 'canvas-desync' : 'canvas-sync'}
         ref={canvasRef}
         onPointerDown={handleCanvasPointerDown}
         onPointerMove={handleCanvasPointerMove}

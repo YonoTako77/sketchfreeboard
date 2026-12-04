@@ -64,6 +64,10 @@ import {
 } from '../types/board';
 import {radToDeg} from '../engine/cameraMath';
 import {PRESSURE_CURVE_PRESETS} from '../engine/strokeDynamics';
+import {
+  PENCIL_HARDNESS_ORDER,
+  PENCIL_HARDNESS_SPECS,
+} from '../engine/pencilEngine';
 import {LayerPanel} from './LayerPanel';
 import {PWAInstallButton} from './PWAInstallButton';
 
@@ -373,7 +377,12 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   const canStepLayerDown = activeLayerPos > 0;
   const stepActiveLayer = (delta: 1 | -1) => {
     const next = board.layers[activeLayerPos + delta];
-    if (next) onSelectLayer(next.id);
+    if (next) {
+      if (activePopover && activePopover !== 'layers') {
+        onSetActivePopover(null);
+      }
+      onSelectLayer(next.id);
+    }
   };
 
   // Collapsed single expand chip on chosen edge
@@ -397,7 +406,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
     return (
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className={`fixed z-20 transition-opacity duration-150 ${collapsedPosClass[dockPosition]} ${fadeClass}`}
+        className={`fixed z-[32] transition-opacity duration-150 ${collapsedPosClass[dockPosition]} ${fadeClass}`}
       >
         <button
           type="button"
@@ -426,16 +435,16 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   const dockAnchorClass: Record<DockPosition, string> = {
     top: 'top-2 left-1/2 -translate-x-1/2 pt-safe',
     bottom: 'bottom-2 left-1/2 -translate-x-1/2 pb-safe',
-    left: 'left-2.5 top-1/2 -translate-y-1/2',
-    right: 'right-2.5 top-1/2 -translate-y-1/2',
+    left: 'left-[calc(env(safe-area-inset-left,0px)+10px)] top-1/2 -translate-y-1/2',
+    right: 'right-[calc(env(safe-area-inset-right,0px)+10px)] top-1/2 -translate-y-1/2',
   };
 
-  // Contextual popover positioning anchored cleanly adjacent to active edge
+  // Contextual popover positioning anchored cleanly adjacent to active edge (safe-area aware, never overlaps dock)
   const popoverAnchorClass: Record<DockPosition, string> = {
-    top: 'top-[64px] left-1/2 -translate-x-1/2',
-    bottom: 'bottom-[68px] left-1/2 -translate-x-1/2',
-    left: 'left-[72px] top-1/2 -translate-y-1/2',
-    right: 'right-[72px] top-1/2 -translate-y-1/2',
+    top: 'top-[calc(env(safe-area-inset-top,0px)+72px)] left-1/2 -translate-x-1/2',
+    bottom: 'bottom-[calc(env(safe-area-inset-bottom,0px)+72px)] left-1/2 -translate-x-1/2',
+    left: 'left-[calc(env(safe-area-inset-left,0px)+72px)] top-1/2 -translate-y-1/2',
+    right: 'right-[calc(env(safe-area-inset-right,0px)+72px)] top-1/2 -translate-y-1/2',
   };
 
   const CollapseIcon =
@@ -545,6 +554,118 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                         );
                       })}
                     </div>
+
+                    {brushSettings.penVariant === 'pencil' && (
+                      <div className="mt-3 pt-3 border-t border-zinc-100 space-y-3">
+                        {/* Pencil Hardness Presets (2H - 6B) */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-zinc-600 font-medium">
+                              芯の硬さ（濃淡）
+                            </span>
+                            <span className="font-mono tabular-nums text-[11px] font-medium text-zinc-900">
+                              {
+                                PENCIL_HARDNESS_SPECS[
+                                  brushSettings.pencilHardness
+                                ].label
+                              }
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-zinc-100">
+                            {PENCIL_HARDNESS_ORDER.map((h) => {
+                              const active = brushSettings.pencilHardness === h;
+                              return (
+                                <button
+                                  key={h}
+                                  type="button"
+                                  aria-pressed={active}
+                                  onClick={() =>
+                                    onUpdateBrushSettings({pencilHardness: h})
+                                  }
+                                  className={`min-h-[38px] flex items-center justify-center rounded-lg font-mono text-xs font-semibold transition-colors whitespace-nowrap ${
+                                    active
+                                      ? 'bg-zinc-900 text-white shadow-xs'
+                                      : 'text-zinc-600 hover:text-zinc-900 hover:bg-white/75'
+                                  }`}
+                                >
+                                  {h}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <p className="text-[11px] text-zinc-500 leading-relaxed">
+                            {
+                              PENCIL_HARDNESS_SPECS[
+                                brushSettings.pencilHardness
+                              ].desc
+                            }
+                          </p>
+                        </div>
+
+                        {/* Paper Grain Strength */}
+                        <div>
+                          <div className="flex items-center justify-between text-xs mb-1.5">
+                            <span className="text-zinc-600 font-medium">
+                              紙目の強さ
+                            </span>
+                            <span className="font-mono tabular-nums text-zinc-900 font-medium">
+                              {Math.round(brushSettings.pencilGrain * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={5}
+                            value={Math.round(brushSettings.pencilGrain * 100)}
+                            onChange={(e) =>
+                              onUpdateBrushSettings({
+                                pencilGrain: Number(e.target.value) / 100,
+                              })
+                            }
+                            className="studio-slider w-full"
+                            aria-label="紙目の強さ"
+                          />
+                        </div>
+
+                        {/* Stylus Tilt Side-Shading Toggle */}
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs text-zinc-700 font-medium">
+                              傾きシェーディング
+                            </span>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-label="傾きシェーディング"
+                              aria-checked={brushSettings.pencilTiltEnabled}
+                              onClick={() =>
+                                onUpdateBrushSettings({
+                                  pencilTiltEnabled:
+                                    !brushSettings.pencilTiltEnabled,
+                                })
+                              }
+                              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                                brushSettings.pencilTiltEnabled
+                                  ? 'bg-zinc-900'
+                                  : 'bg-zinc-200'
+                              }`}
+                            >
+                              <span
+                                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                                  brushSettings.pencilTiltEnabled
+                                    ? 'translate-x-6'
+                                    : 'translate-x-1'
+                                }`}
+                              />
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-zinc-400 leading-relaxed">
+                            ペンを寝かせると芯の腹で広い面塗りができます
+                          </p>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1159,9 +1280,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                               {brushSettings.pressureOpacityEnabled && (
                                 <input
                                   type="range"
-                                  min={5}
+                                  min={2}
                                   max={95}
-                                  step={5}
+                                  step={1}
                                   value={Math.round(
                                     brushSettings.pressureMinOpacity * 100
                                   )}
@@ -1600,7 +1721,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
       <nav
         aria-label="統合ツールバー"
         onPointerDown={(e) => e.stopPropagation()}
-        className={`fixed z-20 transition-opacity duration-150 ${dockAnchorClass[dockPosition]} ${fadeClass}`}
+        className={`fixed z-[32] transition-opacity duration-150 ${dockAnchorClass[dockPosition]} ${fadeClass}`}
       >
         <div
           className={`flex ${
@@ -1763,7 +1884,10 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
           {isTouchDevice && (
             <button
               type="button"
-              onClick={onToggleStylusOnly}
+              onClick={() => {
+                if (activePopover !== null) onSetActivePopover(null);
+                onToggleStylusOnly();
+              }}
               title={
                 stylusOnlyMode
                   ? 'ペン専用 ON（1本指を無視・2本指操作は有効 / タップで解除）'
@@ -1861,7 +1985,12 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                         <button
                           key={layer.id}
                           type="button"
-                          onClick={() => onSelectLayer(layer.id)}
+                          onClick={() => {
+                            if (activePopover && activePopover !== 'layers') {
+                              onSetActivePopover(null);
+                            }
+                            onSelectLayer(layer.id);
+                          }}
                           title={`${layer.name}${layer.visible ? '' : '（非表示）'}`}
                           aria-label={`${layer.name}を選択`}
                           aria-pressed={selected}
@@ -2024,7 +2153,12 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                         <button
                           key={layer.id}
                           type="button"
-                          onClick={() => onSelectLayer(layer.id)}
+                          onClick={() => {
+                            if (activePopover && activePopover !== 'layers') {
+                              onSetActivePopover(null);
+                            }
+                            onSelectLayer(layer.id);
+                          }}
                           title={`${layer.name}${layer.visible ? '' : '（非表示）'}`}
                           aria-label={`${layer.name}を選択`}
                           aria-pressed={selected}

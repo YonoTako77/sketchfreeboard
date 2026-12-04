@@ -4,16 +4,25 @@ import {
   BrushSettings,
   GlobalPressureSettings,
   PressureCurvePreset,
+  StrokeResponsePriority,
 } from '../types/board';
 import {clamp} from '../engine/cameraMath';
 import {
   OneEuroPointFilter,
   PRESSURE_CURVE_PRESETS,
+  StylusTiltInput,
   computeStrokeDynamicsFactors,
   createDefaultGlobalPressureSettings,
   evaluatePressureCurve,
+  expSmoothingAlpha,
+  extractStylusTilt,
   fillVariableWidthCapsule,
 } from '../engine/strokeDynamics';
+import {
+  PENCIL_HARDNESS_SPECS,
+  PencilGraphiteRenderer,
+  computePencilDabSample,
+} from '../engine/pencilEngine';
 
 interface PressureCurveModalProps {
   isOpen: boolean;
@@ -28,6 +37,23 @@ const PRESET_ORDER: ReadonlyArray<Exclude<PressureCurvePreset, 'custom'>> = [
   'standard',
   'firm',
   's-curve',
+];
+
+const RESPONSE_PRIORITY_OPTIONS: ReadonlyArray<{
+  id: StrokeResponsePriority;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: 'low-latency',
+    label: '低遅延優先',
+    desc: '高レート入力と即応フィルタで液タブのペン先追従を最優先',
+  },
+  {
+    id: 'balanced',
+    label: '標準バランス',
+    desc: '滑らかな曲線補正と追従レスポンスのバランスを重視',
+  },
 ];
 
 const GRAPH_W = 280;
@@ -55,6 +81,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const testCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pencilRendererRef = useRef<PencilGraphiteRenderer | null>(null);
   const [draggingHandle, setDraggingHandle] = useState<'cp1' | 'cp2' | null>(
     null
   );
@@ -62,6 +89,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     input: number;
     output: number;
     isStylus: boolean;
+    tiltDeg: number | null;
   } | null>(null);
   const [hasTestStrokes, setHasTestStrokes] = useState(false);
 
@@ -73,7 +101,11 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     lastPoint: {x: number; y: number};
     lastRadius: number;
     rawSmoothedPressure: number;
+    lastTiltAmount: number;
+    lastTiltAzimuth: number;
+    hasTilt: boolean;
     totalDist: number;
+    residualDist: number;
   }>({
     active: false,
     pointerId: null,
@@ -82,8 +114,19 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     lastPoint: {x: 0, y: 0},
     lastRadius: 3,
     rawSmoothedPressure: 0.5,
+    lastTiltAmount: 0,
+    lastTiltAzimuth: 0,
+    hasTilt: false,
     totalDist: 0,
+    residualDist: 0,
   });
+
+  const getPencilRenderer = useCallback(() => {
+    if (!pencilRendererRef.current) {
+      pencilRendererRef.current = new PencilGraphiteRenderer();
+    }
+    return pencilRendererRef.current;
+  }, []);
 
   // Close on Escape
   useEffect(() => {
@@ -137,7 +180,11 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
       const ny = clamp(1 - (svgY - PAD_T) / PLOT_H, 0, 1);
 
       if (handle === 'cp1') {
-        const clampedX = clamp(nx, 0.03, Math.max(0.05, globalPressure.cp2.x - 0.04));
+        const clampedX = clamp(
+          nx,
+          0.03,
+          Math.max(0.05, globalPressure.cp2.x - 0.04)
+        );
         onChangeGlobalPressure({
           ...globalPressure,
           preset: 'custom',
@@ -192,6 +239,8 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     };
   }, [globalPressure.cp1, globalPressure.cp2]);
 
+  const isPencilMode = activeBrush.penVariant === 'pencil';
+
   // Interactive test pad handlers
   const handleTestPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = testCanvasRef.current;
@@ -202,13 +251,15 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    const nativeEvent = e.nativeEvent as PointerEvent;
     const hasRealPressure =
       e.pointerType === 'pen' ||
       (e.pointerType === 'touch' && e.pressure > 0 && e.pressure !== 0.5);
-    const rawP = hasRealPressure ? clamp(e.pressure || 0.35, 0.02, 1) : 0.72;
+    const rawP = hasRealPressure ? clamp(e.pressure || 0.22, 0.015, 1) : 0.72;
     const outP = hasRealPressure
       ? evaluatePressureCurve(rawP, globalPressure.cp1, globalPressure.cp2)
       : 0.72;
+    const tilt: StylusTiltInput = extractStylusTilt(nativeEvent, 0);
 
     const testSize = clamp(activeBrush.size, 4, 24);
     const startTaper =
@@ -227,6 +278,10 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
       taperEnabled: activeBrush.taperEnabled,
     });
     const radius = Math.max(0.6, testSize * 0.5 * sizeFactor);
+    const ts =
+      typeof nativeEvent.timeStamp === 'number' && nativeEvent.timeStamp > 0
+        ? nativeEvent.timeStamp
+        : performance.now();
 
     testStrokeRef.current = {
       active: true,
@@ -234,28 +289,69 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
       hasRealPressure,
       stabilizer: new OneEuroPointFilter(
         {x, y},
-        performance.now(),
-        activeBrush.smoothing
+        ts,
+        activeBrush.smoothing,
+        globalPressure.responsePriority
       ),
       lastPoint: {x, y},
       lastRadius: radius,
       rawSmoothedPressure: rawP,
+      lastTiltAmount: tilt.hasTilt ? tilt.tiltAmount : 0,
+      lastTiltAzimuth: tilt.hasTilt ? tilt.azimuthRad : 0,
+      hasTilt: tilt.hasTilt,
       totalDist: 0,
+      residualDist: 0,
     };
 
+    const drawColor =
+      activeBrush.color === '#FFFFFF' ? '#18181B' : activeBrush.color;
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.save();
-      ctx.globalAlpha = clamp(activeBrush.opacity * opacityFactor, 0.08, 1);
-      ctx.fillStyle = activeBrush.color === '#FFFFFF' ? '#18181B' : activeBrush.color;
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
-      ctx.fill();
+      if (isPencilMode) {
+        const dab = computePencilDabSample({
+          x,
+          y,
+          baseRadius: radius,
+          stepDist: Math.max(0.6, radius * 0.72),
+          curvedPressure: outP,
+          hasRealPressure,
+          pressureEnabled: true,
+          pressureOpacityEnabled: activeBrush.pressureOpacityEnabled,
+          pressureMinOpacity: activeBrush.pressureMinOpacity,
+          toolOpacity: activeBrush.opacity,
+          taperFactor: startTaper,
+          taperEnabled: activeBrush.taperEnabled,
+          hardness: activeBrush.pencilHardness,
+          grainStrength: activeBrush.pencilGrain,
+          tiltEnabled: activeBrush.pencilTiltEnabled,
+          tiltAmount: tilt.hasTilt ? tilt.tiltAmount : 0,
+          azimuthRad: tilt.hasTilt ? tilt.azimuthRad : 0,
+          strokeAngle: 0,
+        });
+        getPencilRenderer().renderDabBatch(
+          ctx,
+          drawColor,
+          activeBrush.pencilGrain,
+          [dab]
+        );
+      } else {
+        ctx.globalAlpha = clamp(activeBrush.opacity * opacityFactor, 0.08, 1);
+        ctx.fillStyle = drawColor;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.restore();
     }
 
     setHasTestStrokes(true);
-    setLiveSample({input: rawP, output: outP, isStylus: hasRealPressure});
+    setLiveSample({
+      input: rawP,
+      output: outP,
+      isStylus: hasRealPressure,
+      tiltDeg: tilt.hasTilt ? Math.round(tilt.tiltDeg) : null,
+    });
   };
 
   const handleTestPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -276,30 +372,59 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     const testSize = clamp(activeBrush.size, 4, 24);
     const drawColor =
       activeBrush.color === '#FFFFFF' ? '#18181B' : activeBrush.color;
+    const isLowLatency = globalPressure.responsePriority === 'low-latency';
 
     let latestIn = state.rawSmoothedPressure;
     let latestOut = 0.72;
+    let latestTiltDeg: number | null = state.hasTilt ? 0 : null;
 
     for (const ev of list) {
       const rx = ev.clientX - rect.left;
       const ry = ev.clientY - rect.top;
-      const {point: filtered} = state.stabilizer.filter(
+      const ts =
+        typeof ev.timeStamp === 'number' && ev.timeStamp > 0
+          ? ev.timeStamp
+          : performance.now();
+      const {point: filtered, dtSec} = state.stabilizer.filter(
         {x: rx, y: ry},
-        performance.now(),
+        ts,
         1
       );
 
-      const dist = Math.hypot(
-        filtered.x - state.lastPoint.x,
-        filtered.y - state.lastPoint.y
-      );
-      if (dist < 0.4) continue;
-      state.totalDist += dist;
+      const tilt = extractStylusTilt(ev, 0);
+      if (tilt.hasTilt) {
+        if (!state.hasTilt) {
+          state.hasTilt = true;
+          state.lastTiltAmount = tilt.tiltAmount;
+          state.lastTiltAzimuth = tilt.azimuthRad;
+        } else {
+          const magA = expSmoothingAlpha(dtSec, 0.014);
+          state.lastTiltAmount += (tilt.tiltAmount - state.lastTiltAmount) * magA;
+          let azDiff = (tilt.azimuthRad - state.lastTiltAzimuth) % (Math.PI * 2);
+          if (azDiff > Math.PI) azDiff -= Math.PI * 2;
+          if (azDiff < -Math.PI) azDiff += Math.PI * 2;
+          state.lastTiltAzimuth += azDiff * expSmoothingAlpha(dtSec, 0.018);
+        }
+        latestTiltDeg = Math.round(tilt.tiltDeg);
+      }
+
+      const dx = filtered.x - state.lastPoint.x;
+      const dy = filtered.y - state.lastPoint.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 0.35) continue;
 
       let outP = 0.72;
       if (state.hasRealPressure) {
-        const rawP = clamp(ev.pressure > 0 ? ev.pressure : 0.02, 0.02, 1);
-        const alpha = rawP >= state.rawSmoothedPressure ? 0.56 : 0.36;
+        const rawP = clamp(ev.pressure > 0 ? ev.pressure : 0.015, 0.015, 1);
+        const tau =
+          rawP >= state.rawSmoothedPressure
+            ? isLowLatency
+              ? 0.005
+              : 0.009
+            : isLowLatency
+              ? 0.011
+              : 0.017;
+        const alpha = expSmoothingAlpha(dtSec, tau);
         state.rawSmoothedPressure =
           state.rawSmoothedPressure +
           (rawP - state.rawSmoothedPressure) * alpha;
@@ -314,53 +439,142 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
       }
       latestOut = outP;
 
-      let startTaper = 1;
-      if (activeBrush.taperEnabled && activeBrush.taperStrength > 0.01) {
-        const taperLen = Math.max(
-          10,
-          testSize * (1.5 + activeBrush.taperStrength * 3.4)
+      if (isPencilMode) {
+        const baseR = Math.max(0.5, testSize * 0.5);
+        const tiltBoost =
+          activeBrush.pencilTiltEnabled && state.lastTiltAmount > 0.05
+            ? 1 + state.lastTiltAmount * 0.35
+            : 1;
+        const stepDist = clamp(baseR * 0.34 * tiltBoost, 0.5, 3.6);
+        const strokeAngle = Math.atan2(dy, dx);
+        const dabs = [];
+        let cursor = stepDist - state.residualDist;
+        if (cursor < 0) cursor = 0;
+
+        let sampled = false;
+        while (cursor <= dist) {
+          const t = clamp(cursor / dist, 0, 1);
+          const sx = state.lastPoint.x + dx * t;
+          const sy = state.lastPoint.y + dy * t;
+          state.totalDist += stepDist;
+
+          let startTaper = 1;
+          if (activeBrush.taperEnabled && activeBrush.taperStrength > 0.01) {
+            const taperLen = Math.max(
+              10,
+              testSize * (1.5 + activeBrush.taperStrength * 3.4)
+            );
+            const p = clamp(state.totalDist / taperLen, 0, 1);
+            const smooth = p * p * (3 - 2 * p);
+            const minTip = Math.max(0.16, 1 - 0.82 * activeBrush.taperStrength);
+            startTaper = minTip + (1 - minTip) * smooth;
+          }
+
+          const {sizeFactor} = computeStrokeDynamicsFactors({
+            curvedPressure: outP,
+            hasRealPressure: state.hasRealPressure,
+            pressureEnabled: true,
+            pressureSizeEnabled: activeBrush.pressureSizeEnabled,
+            pressureMinSize: activeBrush.pressureMinSize,
+            pressureOpacityEnabled: activeBrush.pressureOpacityEnabled,
+            pressureMinOpacity: activeBrush.pressureMinOpacity,
+            taperFactor: startTaper,
+            taperEnabled: activeBrush.taperEnabled,
+          });
+          const nextR = Math.max(0.55, testSize * 0.5 * sizeFactor);
+          dabs.push(
+            computePencilDabSample({
+              x: sx,
+              y: sy,
+              baseRadius: nextR,
+              stepDist,
+              curvedPressure: outP,
+              hasRealPressure: state.hasRealPressure,
+              pressureEnabled: true,
+              pressureOpacityEnabled: activeBrush.pressureOpacityEnabled,
+              pressureMinOpacity: activeBrush.pressureMinOpacity,
+              toolOpacity: activeBrush.opacity,
+              taperFactor: startTaper,
+              taperEnabled: activeBrush.taperEnabled,
+              hardness: activeBrush.pencilHardness,
+              grainStrength: activeBrush.pencilGrain,
+              tiltEnabled: activeBrush.pencilTiltEnabled,
+              tiltAmount: state.lastTiltAmount,
+              azimuthRad: state.lastTiltAzimuth,
+              strokeAngle,
+            })
+          );
+          state.lastRadius = nextR;
+          sampled = true;
+          cursor += stepDist;
+        }
+        if (sampled) {
+          state.residualDist = clamp(dist - (cursor - stepDist), 0, stepDist);
+        } else {
+          state.residualDist = clamp(state.residualDist + dist, 0, stepDist);
+        }
+        if (dabs.length > 0) {
+          ctx.save();
+          getPencilRenderer().renderDabBatch(
+            ctx,
+            drawColor,
+            activeBrush.pencilGrain,
+            dabs
+          );
+          ctx.restore();
+        }
+        state.lastPoint = filtered;
+      } else {
+        state.totalDist += dist;
+        let startTaper = 1;
+        if (activeBrush.taperEnabled && activeBrush.taperStrength > 0.01) {
+          const taperLen = Math.max(
+            10,
+            testSize * (1.5 + activeBrush.taperStrength * 3.4)
+          );
+          const p = clamp(state.totalDist / taperLen, 0, 1);
+          const smooth = p * p * (3 - 2 * p);
+          const minTip = Math.max(0.16, 1 - 0.82 * activeBrush.taperStrength);
+          startTaper = minTip + (1 - minTip) * smooth;
+        }
+
+        const {sizeFactor, opacityFactor} = computeStrokeDynamicsFactors({
+          curvedPressure: outP,
+          hasRealPressure: state.hasRealPressure,
+          pressureEnabled: true,
+          pressureSizeEnabled: activeBrush.pressureSizeEnabled,
+          pressureMinSize: activeBrush.pressureMinSize,
+          pressureOpacityEnabled: activeBrush.pressureOpacityEnabled,
+          pressureMinOpacity: activeBrush.pressureMinOpacity,
+          taperFactor: startTaper,
+          taperEnabled: activeBrush.taperEnabled,
+        });
+        const nextRadius = Math.max(0.55, testSize * 0.5 * sizeFactor);
+
+        ctx.save();
+        ctx.globalAlpha = clamp(activeBrush.opacity * opacityFactor, 0.08, 1);
+        ctx.fillStyle = drawColor;
+        fillVariableWidthCapsule(
+          ctx,
+          state.lastPoint.x,
+          state.lastPoint.y,
+          state.lastRadius,
+          filtered.x,
+          filtered.y,
+          nextRadius
         );
-        const p = clamp(state.totalDist / taperLen, 0, 1);
-        const smooth = p * p * (3 - 2 * p);
-        const minTip = Math.max(0.16, 1 - 0.82 * activeBrush.taperStrength);
-        startTaper = minTip + (1 - minTip) * smooth;
+        ctx.restore();
+
+        state.lastPoint = filtered;
+        state.lastRadius = nextRadius;
       }
-
-      const {sizeFactor, opacityFactor} = computeStrokeDynamicsFactors({
-        curvedPressure: outP,
-        hasRealPressure: state.hasRealPressure,
-        pressureEnabled: true,
-        pressureSizeEnabled: activeBrush.pressureSizeEnabled,
-        pressureMinSize: activeBrush.pressureMinSize,
-        pressureOpacityEnabled: activeBrush.pressureOpacityEnabled,
-        pressureMinOpacity: activeBrush.pressureMinOpacity,
-        taperFactor: startTaper,
-        taperEnabled: activeBrush.taperEnabled,
-      });
-      const nextRadius = Math.max(0.55, testSize * 0.5 * sizeFactor);
-
-      ctx.save();
-      ctx.globalAlpha = clamp(activeBrush.opacity * opacityFactor, 0.08, 1);
-      ctx.fillStyle = drawColor;
-      fillVariableWidthCapsule(
-        ctx,
-        state.lastPoint.x,
-        state.lastPoint.y,
-        state.lastRadius,
-        filtered.x,
-        filtered.y,
-        nextRadius
-      );
-      ctx.restore();
-
-      state.lastPoint = filtered;
-      state.lastRadius = nextRadius;
     }
 
     setLiveSample({
       input: latestIn,
       output: latestOut,
       isStylus: state.hasRealPressure,
+      tiltDeg: latestTiltDeg,
     });
   };
 
@@ -377,6 +591,10 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
     globalPressure.preset !== 'custom'
       ? PRESSURE_CURVE_PRESETS[globalPressure.preset]
       : null;
+
+  const activeResponseMeta = RESPONSE_PRIORITY_OPTIONS.find(
+    (opt) => opt.id === globalPressure.responsePriority
+  );
 
   const liveSvgDot = liveSample
     ? normToSvg(liveSample.input, liveSample.output)
@@ -400,7 +618,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="pressure-curve-modal-title"
-        className="w-full max-w-[440px] max-h-[90dvh] overflow-y-auto rounded-2xl bg-white border border-zinc-200 shadow-2xl text-zinc-900"
+        className="w-full max-w-[448px] max-h-[90dvh] overflow-y-auto rounded-2xl bg-white border border-zinc-200 shadow-2xl text-zinc-900"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-100">
@@ -412,7 +630,7 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
               筆圧カーブ・描画追従設定
             </h2>
             <p className="text-[11px] text-zinc-500 mt-0.5">
-              全ツール共通の筆圧感度カーブを調整できます
+              全ツール共通の筆圧感度カーブとペンタブ低遅延設定を調整できます
             </p>
           </div>
           <button
@@ -470,13 +688,19 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
 
           {/* Interactive SVG Pressure Curve Graph */}
           <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3">
-            <div className="flex items-center justify-between text-[11px] text-zinc-500 mb-1.5">
-              <span>筆圧カーブ（横: 入力 / 縦: 出力）</span>
-              <span className="font-mono tabular-nums text-zinc-700">
+            <div className="flex items-center justify-between text-[11px] text-zinc-500 mb-1.5 gap-2">
+              <span className="whitespace-nowrap">
+                筆圧カーブ（入力 / 出力）
+              </span>
+              <span className="font-mono tabular-nums text-zinc-700 truncate">
                 {activeHandleInfo
                   ? `制御点 ${Math.round(activeHandleInfo.x * 100)}% → ${Math.round(activeHandleInfo.y * 100)}%`
                   : liveSample
-                    ? `入力 ${Math.round(liveSample.input * 100)}% → 出力 ${Math.round(liveSample.output * 100)}%`
+                    ? `入力 ${Math.round(liveSample.input * 100)}% → 出力 ${Math.round(liveSample.output * 100)}%${
+                        liveSample.tiltDeg !== null
+                          ? ` · 傾き ${liveSample.tiltDeg}°`
+                          : ''
+                      }`
                     : '2点をドラッグで調整'}
               </span>
             </div>
@@ -679,18 +903,21 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
 
           {/* Live Test-Stroke Canvas Pad */}
           <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <span className="text-[11px] font-medium text-zinc-500">
+            <div className="flex items-center justify-between mb-1.5 gap-2">
+              <span className="text-[11px] font-medium text-zinc-500 truncate">
                 試し書きパッド
+                {isPencilMode
+                  ? ` · 鉛筆 ${PENCIL_HARDNESS_SPECS[activeBrush.pencilHardness].label}`
+                  : ''}
                 {liveSample && !liveSample.isStylus
-                  ? ' · マウス／タッチ（入り抜きを確認可能）'
+                  ? ' · マウス／タッチ'
                   : ''}
               </span>
               <button
                 type="button"
                 onClick={initTestCanvas}
                 disabled={!hasTestStrokes}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-900 disabled:opacity-40 transition-colors py-1 px-1.5 rounded-lg hover:bg-zinc-100"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-900 disabled:opacity-40 transition-colors py-1 px-1.5 rounded-lg hover:bg-zinc-100 shrink-0"
               >
                 <Trash2 className="w-3 h-3" />
                 <span>クリア</span>
@@ -698,9 +925,11 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
             </div>
             <div className="relative h-[108px] rounded-xl border border-zinc-200 bg-white overflow-hidden">
               {!hasTestStrokes && (
-                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none px-4 text-center">
                   <span className="text-xs text-zinc-400">
-                    ここに線を引いて筆圧と滑らかさを確認できます
+                    {isPencilMode
+                      ? '軽く塗って重ねると鉛筆の濃淡と紙目・傾きを確認できます'
+                      : 'ここに線を引いて筆圧と滑らかさを確認できます'}
                   </span>
                 </div>
               )}
@@ -715,38 +944,112 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
             </div>
           </div>
 
-          {/* Low-Latency Chase Preview Toggle */}
-          <div className="pt-2 border-t border-zinc-100 flex items-center justify-between gap-3">
+          {/* Pen Display Low-Latency Tuning Section */}
+          <div className="pt-3 border-t border-zinc-100 space-y-3.5">
             <div>
-              <div className="text-xs font-medium text-zinc-800">
-                高速追従プレビュー
+              <span className="block text-[11px] font-medium text-zinc-500 mb-1.5">
+                ペンタブレット追従レスポンス
+              </span>
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-zinc-100">
+                {RESPONSE_PRIORITY_OPTIONS.map((opt) => {
+                  const active = globalPressure.responsePriority === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        onChangeGlobalPressure({
+                          ...globalPressure,
+                          responsePriority: opt.id,
+                        })
+                      }
+                      className={`min-h-[38px] px-2.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
+                        active
+                          ? 'bg-zinc-900 text-white shadow-xs'
+                          : 'text-zinc-600 hover:text-zinc-900 hover:bg-white/60'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
               </div>
-              <p className="text-[11px] text-zinc-500 mt-0.5 leading-snug">
-                手ぶれ補正中でもペン先の予測位置まで先行表示し、遅延感を抑えます
-              </p>
+              {activeResponseMeta && (
+                <p className="mt-1.5 text-[11px] text-zinc-500 leading-snug">
+                  {activeResponseMeta.desc}
+                </p>
+              )}
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={globalPressure.lowLatencyPreview}
-              onClick={() =>
-                onChangeGlobalPressure({
-                  ...globalPressure,
-                  lowLatencyPreview: !globalPressure.lowLatencyPreview,
-                })
-              }
-              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-                globalPressure.lowLatencyPreview ? 'bg-zinc-900' : 'bg-zinc-200'
-              }`}
-            >
-              <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
-                  globalPressure.lowLatencyPreview
-                    ? 'translate-x-6'
-                    : 'translate-x-1'
+
+            {/* Low-Latency Chase Preview Toggle */}
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-zinc-800">
+                  高速追従プレビュー
+                </div>
+                <p className="text-[11px] text-zinc-500 mt-0.5 leading-snug">
+                  手ぶれ補正中でもペン先の予測位置まで先行表示し、遅延感を抑えます
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={globalPressure.lowLatencyPreview}
+                onClick={() =>
+                  onChangeGlobalPressure({
+                    ...globalPressure,
+                    lowLatencyPreview: !globalPressure.lowLatencyPreview,
+                  })
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                  globalPressure.lowLatencyPreview ? 'bg-zinc-900' : 'bg-zinc-200'
                 }`}
-              />
-            </button>
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                    globalPressure.lowLatencyPreview
+                      ? 'translate-x-6'
+                      : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Desynchronized Low-Latency Canvas Toggle */}
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-zinc-800">
+                  低遅延キャンバス直接描画
+                </div>
+                <p className="text-[11px] text-zinc-500 mt-0.5 leading-snug">
+                  OS のフレーム待機を抑えて液タブ遅延を最小化します（表示が乱れる環境では OFF）
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={globalPressure.desynchronizedCanvas}
+                onClick={() =>
+                  onChangeGlobalPressure({
+                    ...globalPressure,
+                    desynchronizedCanvas: !globalPressure.desynchronizedCanvas,
+                  })
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                  globalPressure.desynchronizedCanvas
+                    ? 'bg-zinc-900'
+                    : 'bg-zinc-200'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                    globalPressure.desynchronizedCanvas
+                      ? 'translate-x-6'
+                      : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
           </div>
         </div>
 

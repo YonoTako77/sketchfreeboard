@@ -25,6 +25,10 @@ export type ToolType =
 
 export type PenVariant = 'pencil' | 'ink';
 
+export type PencilHardness = '2H' | 'HB' | '2B' | '6B';
+
+export type StrokeResponsePriority = 'low-latency' | 'balanced';
+
 export type FillMode = 'bucket' | 'rect' | 'lasso' | 'all';
 
 export type SelectionShape = 'lasso' | 'rect' | 'ellipse';
@@ -50,6 +54,8 @@ export interface GlobalPressureSettings {
   cp1: PressureCurvePoint;
   cp2: PressureCurvePoint;
   lowLatencyPreview: boolean;
+  responsePriority: StrokeResponsePriority;
+  desynchronizedCanvas: boolean;
 }
 
 export interface ToolBrushProfile {
@@ -60,9 +66,12 @@ export interface ToolBrushProfile {
   pressureSizeEnabled: boolean;
   pressureMinSize: number; // 0.05..1
   pressureOpacityEnabled: boolean;
-  pressureMinOpacity: number; // 0.05..1
+  pressureMinOpacity: number; // 0.02..1
   taperEnabled: boolean;
   taperStrength: number; // 0..1
+  pencilHardness?: PencilHardness;
+  pencilGrain?: number; // 0..1 (world-locked paper tooth strength)
+  pencilTiltEnabled?: boolean;
 }
 
 export interface BrushSettings {
@@ -70,6 +79,9 @@ export interface BrushSettings {
   size: number; // px in world units
   opacity: number; // 0.05 to 1
   penVariant: PenVariant;
+  pencilHardness: PencilHardness;
+  pencilGrain: number; // 0 to 1
+  pencilTiltEnabled: boolean;
   oilMix: number; // 0 to 1 (per-bristle wet color pickup strength)
   oilLoad: number; // 0.1 to 1 (paint stretch / reservoir length)
   fillMode: FillMode;
@@ -81,7 +93,7 @@ export interface BrushSettings {
   pressureSizeEnabled: boolean;
   pressureMinSize: number; // 0.05 to 1
   pressureOpacityEnabled: boolean;
-  pressureMinOpacity: number; // 0.05 to 1
+  pressureMinOpacity: number; // 0.02 to 1
   taperEnabled: boolean;
   taperStrength: number; // 0 to 1
 }
@@ -414,14 +426,17 @@ export function createDefaultToolBrushProfiles(): ToolBrushProfileMap {
     'pen-pencil': {
       size: DEFAULT_TOOL_SIZES.pen,
       opacity: DEFAULT_TOOL_OPACITIES.pen,
-      smoothing: 22,
+      smoothing: 14,
       pressureEnabled: true,
       pressureSizeEnabled: true,
-      pressureMinSize: 0.2,
+      pressureMinSize: 0.25,
       pressureOpacityEnabled: true,
-      pressureMinOpacity: 0.25,
+      pressureMinOpacity: 0.06,
       taperEnabled: true,
-      taperStrength: 0.45,
+      taperStrength: 0.35,
+      pencilHardness: 'HB',
+      pencilGrain: 0.55,
+      pencilTiltEnabled: true,
     },
     'pen-ink': {
       size: DEFAULT_TOOL_SIZES.pen,
@@ -509,6 +524,15 @@ export function resolveToolBrushProfileMap(
     const src = raw[key];
     if (!src || typeof src !== 'object') continue;
     const def = defaults[key];
+    const rawHardness = src.pencilHardness;
+    const validHardness: PencilHardness | undefined =
+      rawHardness === '2H' ||
+      rawHardness === 'HB' ||
+      rawHardness === '2B' ||
+      rawHardness === '6B'
+        ? rawHardness
+        : def.pencilHardness;
+
     out[key] = {
       size: Math.round(clampNum(src.size, 1, 120, def.size)),
       opacity: clampNum(src.opacity, 0.05, 1, def.opacity),
@@ -528,7 +552,7 @@ export function resolveToolBrushProfileMap(
           : def.pressureOpacityEnabled,
       pressureMinOpacity: clampNum(
         src.pressureMinOpacity,
-        0.05,
+        0.02,
         1,
         def.pressureMinOpacity
       ),
@@ -537,6 +561,26 @@ export function resolveToolBrushProfileMap(
           ? src.taperEnabled
           : def.taperEnabled,
       taperStrength: clampNum(src.taperStrength, 0, 1, def.taperStrength),
+      ...(validHardness !== undefined ? {pencilHardness: validHardness} : {}),
+      ...(def.pencilGrain !== undefined || src.pencilGrain !== undefined
+        ? {
+            pencilGrain: clampNum(
+              src.pencilGrain,
+              0,
+              1,
+              def.pencilGrain ?? 0.55
+            ),
+          }
+        : {}),
+      ...(def.pencilTiltEnabled !== undefined ||
+      src.pencilTiltEnabled !== undefined
+        ? {
+            pencilTiltEnabled:
+              typeof src.pencilTiltEnabled === 'boolean'
+                ? src.pencilTiltEnabled
+                : (def.pencilTiltEnabled ?? true),
+          }
+        : {}),
     };
   }
   return out;
