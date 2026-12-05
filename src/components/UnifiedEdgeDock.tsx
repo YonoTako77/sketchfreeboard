@@ -728,7 +728,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
     return (
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className={`fixed z-[32] transition-opacity duration-150 ${collapsedPosClass[dockPosition]} ${fadeClass}`}
+        className={`fixed z-[34] transition-opacity duration-150 ${collapsedPosClass[dockPosition]} ${fadeClass}`}
       >
         <button
           type="button"
@@ -801,18 +801,41 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
     ? `スポイト (${shortcutHints.tools.eyedropper} でカーソル下を即取得)`
     : 'スポイト';
 
+  const hasVisiblePopover =
+    !isActivelyDrawing &&
+    activePopover !== null &&
+    !(activePopover === 'tool' && activeTool === 'hand');
+
   return (
     <>
+      {/* Transparent Outside-Click Dismiss Backdrop (prevents accidental canvas draw/fill on dismiss) */}
+      {hasVisiblePopover && (
+        <div
+          aria-hidden="true"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onSetActivePopover(null);
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onSetActivePopover(null);
+          }}
+          className="fixed inset-0 z-[31] bg-transparent"
+        />
+      )}
+
       {/* Single Contextual Popover (At Most 1 Open Adjacent to Active Edge) */}
-      {activePopover && !isActivelyDrawing && (
+      {hasVisiblePopover && (
         <div
           onPointerDown={(e) => e.stopPropagation()}
-          className={`fixed z-30 ${popoverAnchorClass[dockPosition]}`}
+          className={`fixed z-[32] ${popoverAnchorClass[dockPosition]}`}
         >
           {/* 1) Unified Brush / Color / Fill / Eraser / Eyedropper Settings */}
           {activePopover === 'tool' && activeTool !== 'hand' && (
-            <div className="w-[min(316px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] overflow-y-auto rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 p-4 text-zinc-900">
-              <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
+            <div className="w-[min(316px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] flex flex-col overflow-hidden rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 text-zinc-900">
+              <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-b border-zinc-100 bg-white/96">
                 <span className="text-xs font-semibold text-zinc-900 truncate">
                   {activeCustomBrush
                     ? isEraser
@@ -832,13 +855,13 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   type="button"
                   onClick={() => onSetActivePopover(null)}
                   aria-label="設定を閉じる"
-                  className="w-8 h-8 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 shrink-0"
+                  className="min-w-[40px] min-h-[40px] -mr-1.5 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="mt-3 space-y-3.5">
+              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3 pb-4 space-y-3.5">
                 {/* 8-Slot Creative Tool Grid (7 Standard Tools + 8th Custom Brush Slot) */}
                 {creativeIsActive && (
                   <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-zinc-100">
@@ -2239,8 +2262,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
           {/* 2b) Canvas Rulers (4 Types) & Hold-Key Straight-Line Settings */}
           {activePopover === 'ruler' && (
-            <div className="w-[min(320px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] overflow-y-auto rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 p-4 text-zinc-900">
-              <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
+            <div className="w-[min(320px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] flex flex-col overflow-hidden rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 text-zinc-900">
+              <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-b border-zinc-100 bg-white/96">
                 <div className="flex items-center gap-2 min-w-0">
                   <Ruler className="w-4 h-4 text-zinc-700 shrink-0" />
                   <span className="text-xs font-semibold text-zinc-900 truncate">
@@ -2251,13 +2274,13 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   type="button"
                   onClick={() => onSetActivePopover(null)}
                   aria-label="定規設定を閉じる"
-                  className="w-8 h-8 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 shrink-0"
+                  className="min-w-[40px] min-h-[40px] -mr-1.5 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="mt-3 space-y-3.5">
+              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3 pb-4 space-y-3.5">
                 {/* Master ON/OFF & Lock Row */}
                 <div className="flex items-center gap-2">
                   <button
@@ -2658,8 +2681,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
           {/* 3) Integrated Menu: Camera Zoom/Rotate + Boards + Export + Dock Edge + Shortcuts + PWA */}
           {activePopover === 'more' && (
-            <div className="w-[min(300px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] overflow-y-auto rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 p-4 text-zinc-900 space-y-3.5">
-              <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
+            <div className="w-[min(300px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] flex flex-col overflow-hidden rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 text-zinc-900">
+              <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-b border-zinc-100 bg-white/96">
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-zinc-900 truncate">
                     {appMode === 'sketchbook' && sketchbookPager
@@ -2676,11 +2699,13 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   type="button"
                   onClick={() => onSetActivePopover(null)}
                   aria-label="メニューを閉じる"
-                  className="w-8 h-8 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 shrink-0"
+                  className="min-w-[40px] min-h-[40px] -mr-1.5 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3 pb-4 space-y-3.5">
 
               {appMode === 'sketchbook' && sketchbookPager?.needsOsReconnect && (
                 <button
@@ -3053,6 +3078,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
                 <PWAInstallButton variant="menu" />
               </div>
+              </div>
             </div>
           )}
         </div>
@@ -3062,7 +3088,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
       <nav
         aria-label="統合ツールバー"
         onPointerDown={(e) => e.stopPropagation()}
-        className={`fixed z-[32] transition-opacity duration-150 ${dockAnchorClass[dockPosition]} ${fadeClass}`}
+        className={`fixed z-[34] transition-opacity duration-150 ${dockAnchorClass[dockPosition]} ${fadeClass}`}
       >
         <div
           className={`flex ${

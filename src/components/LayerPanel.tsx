@@ -461,8 +461,8 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   };
 
   return (
-    <div className="w-[288px] sm:w-[304px] max-h-[calc(100dvh-148px)] overflow-y-auto rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/8 p-4 text-zinc-900">
-      <div className="flex items-center justify-between gap-2 pb-3 border-b border-zinc-100">
+    <div className="w-[288px] sm:w-[304px] max-h-[calc(100dvh-112px)] flex flex-col overflow-hidden rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 text-zinc-900">
+      <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-3 border-b border-zinc-100 bg-white/96">
         <div className="min-w-0">
           <div className="flex items-baseline gap-2">
             <h2 className="text-sm font-semibold tracking-tight text-zinc-900">
@@ -501,7 +501,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
               type="button"
               onClick={onClose}
               aria-label="レイヤーパネルを閉じる"
-              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 transition-colors"
+              className="min-w-[40px] min-h-[40px] -mr-1.5 flex items-center justify-center rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 transition-colors shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -509,21 +509,22 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
         </div>
       </div>
 
-      {/* High-Resolution / High-Layer Memory Advisory */}
-      {memoryAdvisory && (
-        <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-2.5 py-2 text-[11px] leading-snug text-amber-900">
-          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
-          <span>{memoryAdvisory}</span>
-        </div>
-      )}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-2.5 pb-4">
+        {/* High-Resolution / High-Layer Memory Advisory */}
+        {memoryAdvisory && (
+          <div className="mb-2 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-2.5 py-2 text-[11px] leading-snug text-amber-900">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+            <span>{memoryAdvisory}</span>
+          </div>
+        )}
 
-      {/* Dynamic layers stack (top to bottom, scrollable for 5+ layers) */}
-      <div
-        ref={listContainerRef}
-        className={`mt-2 flex flex-col gap-1.5 py-1 max-h-[268px] overflow-y-auto pr-0.5 ${
-          dragUi ? 'select-none' : ''
-        }`}
-      >
+        {/* Dynamic layers stack (top to bottom, scrollable for 5+ layers) */}
+        <div
+          ref={listContainerRef}
+          className={`flex flex-col gap-1.5 py-1 max-h-[268px] overflow-y-auto overscroll-contain pr-0.5 ${
+            dragUi ? 'select-none' : ''
+          }`}
+        >
         {orderedLayers.map((layer, displayIdx) => {
           const isActive = layer.id === activeLayerId;
           const isEditing = editingId === layer.id;
@@ -1232,6 +1233,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
             </div>
           </div>
         )}
+      </div>
       </div>
 
       {/* Delete Layer Confirmation Dialog (Portal to body to avoid popover clipping) */}
