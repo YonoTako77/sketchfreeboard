@@ -132,6 +132,16 @@ export interface BoardGridSettings {
   spacing: number; // 16 to 160 world px
 }
 
+export type BoardResolutionScale = 1 | 1.5 | 2;
+
+export const BOARD_RESOLUTION_SCALE_OPTIONS: readonly BoardResolutionScale[] = [
+  1, 1.5, 2,
+] as const;
+
+export const BOARD_MIN_DPI = 72;
+export const BOARD_MAX_DPI = 600;
+export const BOARD_DPI_PRESETS = [72, 150, 300, 350, 600] as const;
+
 export interface BoardRecord {
   id: string;
   title: string;
@@ -142,6 +152,10 @@ export interface BoardRecord {
   grid?: BoardGridSettings;
   layers: LayerConfig[];
   thumbnailDataUrl?: string;
+  /** Internal pixel density multiplier for infinite canvas (1 = standard, 1.5 = hi-res, 2 = ultra hi-res) */
+  resolutionScale?: number;
+  /** Reference DPI used for export metadata and physical print size readout */
+  dpi?: number;
 }
 
 export interface TileRecord {
@@ -419,8 +433,42 @@ export function createDefaultLayers(): LayerConfig[] {
   ];
 }
 
-export function createDefaultCamera(): CameraState {
-  return {x: 0, y: 0, zoom: 1, rotation: 0};
+export function resolveBoardResolutionScale(
+  board?: Pick<BoardRecord, 'resolutionScale'> | null
+): BoardResolutionScale {
+  const raw = board?.resolutionScale;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 1;
+  if (raw >= 1.75) return 2;
+  if (raw >= 1.25) return 1.5;
+  return 1;
+}
+
+export function getDefaultDpiForBoardScale(scale: BoardResolutionScale): number {
+  if (scale >= 2) return 300;
+  if (scale >= 1.5) return 216;
+  return 144;
+}
+
+export function clampBoardDpi(dpi: number): number {
+  if (!Number.isFinite(dpi)) return 144;
+  return Math.max(BOARD_MIN_DPI, Math.min(BOARD_MAX_DPI, Math.round(dpi)));
+}
+
+export function resolveBoardDpi(
+  board?: Pick<BoardRecord, 'dpi' | 'resolutionScale'> | null
+): number {
+  if (board && typeof board.dpi === 'number' && Number.isFinite(board.dpi)) {
+    return clampBoardDpi(board.dpi);
+  }
+  return getDefaultDpiForBoardScale(resolveBoardResolutionScale(board));
+}
+
+export function createDefaultCamera(resolutionScale = 1): CameraState {
+  const safeScale =
+    Number.isFinite(resolutionScale) && resolutionScale > 0
+      ? resolutionScale
+      : 1;
+  return {x: 0, y: 0, zoom: 1 / safeScale, rotation: 0};
 }
 
 export const DEFAULT_CANVAS_BG = '#FFFFFF';
@@ -489,17 +537,30 @@ export function resolveBoardGridSettings(
   };
 }
 
-export function createNewBoard(title: string): BoardRecord {
+export function createNewBoard(
+  title: string,
+  options?: {
+    resolutionScale?: BoardResolutionScale;
+    dpi?: number;
+  }
+): BoardRecord {
   const now = Date.now();
+  const resolutionScale: BoardResolutionScale = options?.resolutionScale ?? 1;
+  const dpi =
+    options?.dpi !== undefined
+      ? clampBoardDpi(options.dpi)
+      : getDefaultDpiForBoardScale(resolutionScale);
   return {
     id: `board-${now}-${Math.random().toString(36).slice(2, 8)}`,
     title,
     createdAt: now,
     updatedAt: now,
-    camera: createDefaultCamera(),
+    camera: createDefaultCamera(resolutionScale),
     backgroundColor: DEFAULT_CANVAS_BG,
     grid: createDefaultGridSettings(),
     layers: createDefaultLayers(),
+    resolutionScale,
+    dpi,
   };
 }
 

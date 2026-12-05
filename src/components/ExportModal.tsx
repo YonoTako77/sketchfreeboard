@@ -1,14 +1,19 @@
 import React, {useEffect, useState} from 'react';
 import {Crop, Download, Monitor, X} from 'lucide-react';
 import {
+  BOARD_DPI_PRESETS,
   BoardGridSettings,
   CameraState,
   CropRectScreen,
   ExportFormat,
   ExportScope,
   LayerConfig,
+  clampBoardDpi,
 } from '../types/board';
+import {pixelsToMm} from '../types/sketchbook';
 import {InfiniteCanvasEngine} from '../engine/InfiniteCanvasEngine';
+
+const EXPORT_SCALE_OPTIONS = [1, 1.5, 2, 3] as const;
 
 interface ExportModalProps {
   isOpen: boolean;
@@ -24,6 +29,7 @@ interface ExportModalProps {
   engine: InfiniteCanvasEngine;
   isBoundedPage?: boolean;
   pageDpi?: number;
+  defaultExportScale?: number;
   onChangeScope: (scope: ExportScope) => void;
   onStartCropSelection: () => void;
   onClose: () => void;
@@ -44,6 +50,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   engine,
   isBoundedPage = false,
   pageDpi,
+  defaultExportScale = 2,
   onChangeScope,
   onStartCropSelection,
   onClose,
@@ -52,6 +59,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [format, setFormat] = useState<ExportFormat>('png');
   const [includeBackground, setIncludeBackground] = useState(true);
   const [includeGrid, setIncludeGrid] = useState(false);
+  const [exportScale, setExportScale] = useState<number>(defaultExportScale);
+  const [exportDpi, setExportDpi] = useState<number>(
+    clampBoardDpi(pageDpi ?? 144)
+  );
   const [preview, setPreview] = useState<{
     url: string;
     width: number;
@@ -61,12 +72,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   } | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
-  // Always default includeGrid to OFF each time the modal opens
+  const showCustomResolutionControls = !isBoundedPage || scope === 'selection';
+  const effectiveDpi = showCustomResolutionControls
+    ? exportDpi
+    : clampBoardDpi(pageDpi ?? 300);
+
+  // Sync defaults each time the modal opens
   useEffect(() => {
     if (isOpen) {
       setIncludeGrid(false);
+      setExportScale(defaultExportScale);
+      setExportDpi(clampBoardDpi(pageDpi ?? 144));
     }
-  }, [isOpen]);
+  }, [isOpen, defaultExportScale, pageDpi]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -95,6 +113,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             backgroundColor,
             grid,
             includeGrid: grid.visible && includeGrid,
+            exportScale,
+            maxDim: 6144,
+            dpi: exportDpi,
           });
 
     void exportPromise
@@ -124,6 +145,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     isOpen,
     isBoundedPage,
     pageDpi,
+    exportScale,
+    exportDpi,
     scope,
     cropRect,
     vw,
@@ -252,6 +275,63 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             )}
           </div>
 
+          {/* Output Scale & DPI Controls (ShiroBoard / Selection Crop) */}
+          {showCustomResolutionControls && (
+            <div className="space-y-2.5 pt-1 border-t border-zinc-100">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-zinc-500">
+                  書き出し解像度倍率
+                </span>
+                <div className="flex items-center gap-1 p-0.5 rounded-xl bg-zinc-100">
+                  {EXPORT_SCALE_OPTIONS.map((opt) => {
+                    const active = Math.abs(exportScale - opt) < 0.03;
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setExportScale(opt)}
+                        className={`min-h-[30px] px-2.5 rounded-lg font-mono text-[11px] font-semibold tabular-nums transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-zinc-900 text-white shadow-xs'
+                            : 'text-zinc-600 hover:text-zinc-900 hover:bg-white/80'
+                        }`}
+                      >
+                        {opt}x
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-zinc-500 whitespace-nowrap">
+                  PNG解像度 (DPI)
+                </span>
+                <div className="flex items-center gap-1 p-0.5 rounded-xl bg-zinc-100">
+                  {BOARD_DPI_PRESETS.map((d) => {
+                    const active = exportDpi === d;
+                    return (
+                      <button
+                        key={d}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setExportDpi(d)}
+                        className={`min-h-[30px] px-2 rounded-lg font-mono text-[11px] font-semibold tabular-nums transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-zinc-900 text-white shadow-xs'
+                            : 'text-zinc-600 hover:text-zinc-900 hover:bg-white/80'
+                        }`}
+                      >
+                        {d}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Output Info + Format Controls */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex items-center gap-1 p-1 rounded-xl bg-zinc-100">
@@ -310,18 +390,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
 
             {preview && (
-              <span className="text-[11px] font-mono tabular-nums text-zinc-500 ml-auto">
-                {preview.width} × {preview.height} px
-                {isBoundedPage && scope === 'viewport' && pageDpi
-                  ? ` · ${pageDpi} dpi`
-                  : ''}
-              </span>
+              <div className="w-full flex flex-wrap items-center justify-between gap-1 text-[11px] font-mono tabular-nums text-zinc-500 pt-1 border-t border-zinc-100">
+                <span className="font-semibold text-zinc-800">
+                  {preview.width} × {preview.height} px · {effectiveDpi} dpi
+                </span>
+                <span>
+                  印刷目安 {pixelsToMm(preview.width, effectiveDpi)} ×{' '}
+                  {pixelsToMm(preview.height, effectiveDpi)} mm
+                </span>
+              </div>
             )}
           </div>
 
           {preview?.wasDownscaled && (
             <p className="text-[11px] text-amber-700 leading-relaxed">
-              端末ブラウザの画像書き出し上限に合わせて安全な解像度へ自動調整しました。
+              上限サイズ（最大 6144px）またはブラウザの上限に合わせて安全な解像度へ自動調整しました。
             </p>
           )}
 

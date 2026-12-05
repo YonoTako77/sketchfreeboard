@@ -246,9 +246,16 @@ export async function duplicateBoard(
   sourceBoard: BoardRecord,
   newTitle: string
 ): Promise<BoardRecord> {
-  const cloned = createNewBoard(newTitle);
+  const cloned = createNewBoard(newTitle, {
+    resolutionScale:
+      sourceBoard.resolutionScale === 1.5 || sourceBoard.resolutionScale === 2
+        ? sourceBoard.resolutionScale
+        : 1,
+    dpi: sourceBoard.dpi,
+  });
   cloned.camera = {...sourceBoard.camera};
   cloned.backgroundColor = sourceBoard.backgroundColor ?? DEFAULT_CANVAS_BG;
+  cloned.grid = sourceBoard.grid ? {...sourceBoard.grid} : undefined;
   cloned.layers = sourceBoard.layers.map((l) => ({...l})) as BoardRecord['layers'];
   cloned.thumbnailDataUrl = sourceBoard.thumbnailDataUrl;
 

@@ -10,6 +10,7 @@ import {EyeOff, ImagePlus, Lock} from 'lucide-react';
 import {
   BoardGridSettings,
   BoardRecord,
+  BoardResolutionScale,
   BrushSettings,
   CameraState,
   CreativeToolType,
@@ -37,7 +38,9 @@ import {
   isLayerEditable,
   normalizeHistoryLimit,
   reindexLayers,
+  resolveBoardDpi,
   resolveBoardGridSettings,
+  resolveBoardResolutionScale,
   resolveRulerSettings,
   resolveSelectionTargetLayerIds,
   resolveToolBrushProfileMap,
@@ -130,7 +133,9 @@ import {
   getActiveSymmetryTransforms,
 } from './engine/rulerMath';
 import {BoardLibraryDrawer} from './components/BoardLibraryDrawer';
+import {BoardResolutionModal} from './components/BoardResolutionModal';
 import {BrushStudioModal} from './components/BrushStudioModal';
+import {resizeInfiniteBoardResolution} from './storage/boardResize';
 import {ClipboardPasteBar} from './components/ClipboardPasteBar';
 import {CropSelectionOverlay} from './components/CropSelectionOverlay';
 import {DataTransferModal} from './components/DataTransferModal';
@@ -557,6 +562,16 @@ export default function App({
     | null
   >(null);
   const [showBoardDrawer, setShowBoardDrawer] = useState(false);
+  const [boardResolutionTargetId, setBoardResolutionTargetId] = useState<
+    string | null
+  >(null);
+  const [isResizingInfiniteBoard, setIsResizingInfiniteBoard] = useState(false);
+  const [boardResizeProgressLabel, setBoardResizeProgressLabel] = useState<
+    string | null
+  >(null);
+  const [boardResizeErrorMessage, setBoardResizeErrorMessage] = useState<
+    string | null
+  >(null);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showShortcutModal, setShowShortcutModal] = useState(false);
   const [showPressureCurveModal, setShowPressureCurveModal] = useState(false);
@@ -702,6 +717,7 @@ export default function App({
     isSelectingCrop ||
     showExportModal ||
     showBoardDrawer ||
+    Boolean(boardResolutionTargetId) ||
     showPageOverview ||
     Boolean(resizeTargetBookId) ||
     showShortcutModal ||
@@ -709,7 +725,14 @@ export default function App({
     showDataTransferModal ||
     showBrushStudioModal;
 
+  const activeBoardDensityScale = useMemo(
+    () => (!isSketchbook ? resolveBoardResolutionScale(activeBoard) : 1),
+    [isSketchbook, activeBoard]
+  );
+
   // Live refs for 60fps pointer/RAF loops without stale closures
+  const activeBoardDensityScaleRef = useRef(activeBoardDensityScale);
+  activeBoardDensityScaleRef.current = activeBoardDensityScale;
   const cameraRef = useRef(camera);
   cameraRef.current = camera;
   const activeBoardRef = useRef(activeBoard);
@@ -802,6 +825,7 @@ export default function App({
     );
     const rawDiameter =
       brushSettingsRef.current.size *
+      activeBoardDensityScaleRef.current *
       cameraRef.current.zoom *
       getBrushCursorDiameterScale(tool);
     const diameter = clamp(rawDiameter, 6, maxDiameter);
@@ -820,6 +844,7 @@ export default function App({
   }, [
     syncBrushCursorElement,
     brushSettings.size,
+    activeBoardDensityScale,
     camera.zoom,
     activeTool,
     isOverlayBlocking,
@@ -1250,6 +1275,12 @@ export default function App({
     };
   }, [isSketchbook, openSketchbookPage, requestRender]);
 
+  // Keep engine world-density scale synced with the active ShiroBoard (1 for ShiroBook)
+  useEffect(() => {
+    engineRef.current?.setWorldDensityScale(activeBoardDensityScale);
+    requestRender();
+  }, [activeBoardDensityScale, requestRender]);
+
   // Viewport resize listener (keeps canvas backing store 1:1 with CSS box across mobile/tablet/desktop)
   useEffect(() => {
     const syncViewportSize = () => {
@@ -1569,37 +1600,166 @@ export default function App({
     [boards, clearActiveSelection, persistBoardMetadata, requestRender]
   );
 
-  const handleCreateBoard = useCallback(async () => {
-    clearActiveSelection();
-    setSelectionLayerScope('active');
-    const engine = engineRef.current;
-    if (engine && activeBoardRef.current) {
-      await engine.flushDirtyTiles();
-      persistBoardMetadata(
-        {...activeBoardRef.current, camera: cameraRef.current},
-        true
-      );
-    }
+  const handleCreateBoard = useCallback(
+    async (options?: {
+      resolutionScale?: BoardResolutionScale;
+      dpi?: number;
+    }) => {
+      clearActiveSelection();
+      setSelectionLayerScope('active');
+      const engine = engineRef.current;
+      if (engine && activeBoardRef.current) {
+        await engine.flushDirtyTiles();
+        persistBoardMetadata(
+          {...activeBoardRef.current, camera: cameraRef.current},
+          true
+        );
+      }
 
-    const nextNum = boards.length + 1;
-    const fresh = createNewBoard(`ボード ${nextNum}`);
-    const firstLayerId = fresh.layers[0]?.id ?? 'layer-1';
-    await saveBoard(fresh);
-    setBoards((prev) => [fresh, ...prev]);
-    setActiveBoard(fresh);
-    setCamera(fresh.camera);
-    setActiveLayerId(firstLayerId);
-    setSelectionCustomLayerIds(fresh.layers.map((l) => l.id));
-    await engine?.loadBoard(fresh.id);
-    requestRender();
-    showToast(`${fresh.title} を作成しました`);
-  }, [
-    boards.length,
-    clearActiveSelection,
-    persistBoardMetadata,
-    requestRender,
-    showToast,
-  ]);
+      const nextNum = boards.length + 1;
+      const fresh = createNewBoard(`ボード ${nextNum}`, options);
+      const scale = resolveBoardResolutionScale(fresh);
+      const dpi = resolveBoardDpi(fresh);
+      const firstLayerId = fresh.layers[0]?.id ?? 'layer-1';
+      await saveBoard(fresh);
+      setBoards((prev) => [fresh, ...prev]);
+      setActiveBoard(fresh);
+      setCamera(fresh.camera);
+      setActiveLayerId(firstLayerId);
+      setSelectionCustomLayerIds(fresh.layers.map((l) => l.id));
+      engine?.setWorldDensityScale(scale);
+      await engine?.loadBoard(fresh.id);
+      requestRender();
+      showToast(
+        scale > 1
+          ? `${fresh.title} を作成しました (${scale}x · ${dpi}dpi)`
+          : `${fresh.title} を作成しました`
+      );
+    },
+    [
+      boards.length,
+      clearActiveSelection,
+      persistBoardMetadata,
+      requestRender,
+      showToast,
+    ]
+  );
+
+  const handleOpenBoardResolutionModal = useCallback(
+    async (boardId: string) => {
+      if (isResizingInfiniteBoard) return;
+      if (activeBoardRef.current?.id === boardId) {
+        await engineRef.current?.flushDirtyTiles();
+        persistBoardMetadata(
+          {...activeBoardRef.current, camera: cameraRef.current},
+          true
+        );
+      }
+      setBoardResizeErrorMessage(null);
+      setBoardResizeProgressLabel(null);
+      setBoardResolutionTargetId(boardId);
+    },
+    [isResizingInfiniteBoard, persistBoardMetadata]
+  );
+
+  const handleConfirmBoardResolution = useCallback(
+    async (params: {
+      boardId: string;
+      newScale: BoardResolutionScale;
+      newDpi: number;
+    }) => {
+      if (isResizingInfiniteBoard) return;
+      const target = boards.find((b) => b.id === params.boardId);
+      if (!target) return;
+
+      const isActive = activeBoardRef.current?.id === target.id;
+      const oldScale = resolveBoardResolutionScale(target);
+      const willResample = Math.abs(params.newScale - oldScale) > 1e-4;
+
+      setIsResizingInfiniteBoard(true);
+      setBoardResizeErrorMessage(null);
+      setBoardResizeProgressLabel('変換を準備しています...');
+
+      try {
+        let boardSnapshot = target;
+        if (isActive && activeBoardRef.current) {
+          if (willResample) {
+            clearActiveSelection();
+          }
+          await engineRef.current?.flushDirtyTiles();
+          boardSnapshot = {
+            ...activeBoardRef.current,
+            camera: {...cameraRef.current},
+          };
+        }
+
+        const result = await resizeInfiniteBoardResolution(boardSnapshot, {
+          newScale: params.newScale,
+          newDpi: params.newDpi,
+          onProgress: ({label}) => setBoardResizeProgressLabel(label),
+        });
+
+        setBoards((prev) =>
+          prev.map((b) =>
+            b.id === result.updatedBoard.id ? result.updatedBoard : b
+          )
+        );
+
+        if (isActive) {
+          activeBoardRef.current = result.updatedBoard;
+          activeBoardDensityScaleRef.current = params.newScale;
+          setActiveBoard(result.updatedBoard);
+          engineRef.current?.setWorldDensityScale(params.newScale);
+
+          if (result.scaleChanged) {
+            cameraRef.current = result.updatedBoard.camera;
+            setCamera(result.updatedBoard.camera);
+
+            const r = result.ratio;
+            if (rulerSettingsRef.current.initializedOnCanvas && Number.isFinite(r) && r > 0) {
+              handleUpdateRulerSettings((prev) => ({
+                ...prev,
+                centerX: prev.centerX * r,
+                centerY: prev.centerY * r,
+                ellipseRx: prev.ellipseRx * r,
+                ellipseRy: prev.ellipseRy * r,
+              }));
+            }
+
+            await engineRef.current?.loadBoard(result.updatedBoard.id);
+            persistBoardMetadata(result.updatedBoard, true);
+          }
+          requestRender();
+        }
+
+        setBoardResolutionTargetId(null);
+        setBoardResizeProgressLabel(null);
+        showToast(
+          result.scaleChanged
+            ? `「${result.updatedBoard.title}」を ${params.newScale}x · ${params.newDpi}dpi に変換しました`
+            : `「${result.updatedBoard.title}」の書き出しDPIを ${params.newDpi}dpi に更新しました`
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : '描画解像度・DPIの変更中にエラーが発生しました';
+        setBoardResizeErrorMessage(msg);
+      } finally {
+        setIsResizingInfiniteBoard(false);
+        setBoardResizeProgressLabel(null);
+      }
+    },
+    [
+      boards,
+      clearActiveSelection,
+      handleUpdateRulerSettings,
+      isResizingInfiniteBoard,
+      persistBoardMetadata,
+      requestRender,
+      showToast,
+    ]
+  );
 
   const handleRenameBoard = useCallback(
     (boardId: string, title: string) => {
@@ -5018,7 +5178,7 @@ export default function App({
       );
       return;
     }
-    updateCamera(createDefaultCamera());
+    updateCamera(createDefaultCamera(activeBoardDensityScaleRef.current));
   }, [isSketchbook, updateCamera]);
 
   // Undo / Redo actions + Progressive Auto-Repeat (Keyboard & Dock Buttons)
@@ -5923,10 +6083,19 @@ export default function App({
     strokeGuideSessionRef.current = guideSession;
     const symmetryTransforms = getActiveSymmetryTransforms(currentRuler);
 
+    const densityScale = activeBoardDensityScaleRef.current;
+    const effectiveBrushSettings =
+      densityScale === 1
+        ? brushSettingsRef.current
+        : {
+            ...brushSettingsRef.current,
+            size: brushSettingsRef.current.size * densityScale,
+          };
+
     engine.beginStroke(
       activeLayerIdRef.current,
       tool,
-      brushSettingsRef.current,
+      effectiveBrushSettings,
       initialWorld,
       pressure,
       {
@@ -6031,7 +6200,7 @@ export default function App({
             activeGuide,
             worldPos,
             cam.zoom,
-            brushSettingsRef.current.size
+            brushSettingsRef.current.size * activeBoardDensityScaleRef.current
           );
           for (let k = 0; k < constrainedPts.length; k++) {
             engine.continueStroke(constrainedPts[k], pressure, {
@@ -6569,10 +6738,18 @@ export default function App({
         const symTransforms = getActiveSymmetryTransforms(
           rulerSettingsRef.current
         );
+        const densityScale = activeBoardDensityScaleRef.current;
+        const effectiveBrushSettings =
+          densityScale === 1
+            ? brushSettingsRef.current
+            : {
+                ...brushSettingsRef.current,
+                size: brushSettingsRef.current.size * densityScale,
+              };
         engineRef.current?.commitStraightLineStroke(
           draft.layerId,
           draft.tool,
-          brushSettingsRef.current,
+          effectiveBrushSettings,
           draft.startWorld,
           finalRes.end,
           {
@@ -7164,6 +7341,19 @@ export default function App({
                 }
               : undefined
           }
+          boardResolutionScale={
+            !isSketchbook ? activeBoardDensityScale : undefined
+          }
+          boardDpi={
+            !isSketchbook && activeBoard
+              ? resolveBoardDpi(activeBoard)
+              : undefined
+          }
+          onOpenBoardResolutionModal={
+            !isSketchbook && activeBoard
+              ? () => void handleOpenBoardResolutionModal(activeBoard.id)
+              : undefined
+          }
           onMergeLayerDown={handleMergeLayerDown}
           onSwitchAppMode={onSwitchAppMode}
           dockPosition={dockPosition}
@@ -7329,25 +7519,49 @@ export default function App({
           )}
         </>
       ) : (
-        <BoardLibraryDrawer
-          isOpen={showBoardDrawer}
-          boards={boards}
-          activeBoardId={activeBoard?.id ?? ''}
-          isExportingBackup={isExportingBackup}
-          exportingBoardId={exportingBoardId}
-          onClose={() => setShowBoardDrawer(false)}
-          onSelectBoard={(id) => void handleSelectBoard(id)}
-          onCreateBoard={() => void handleCreateBoard()}
-          onRenameBoard={handleRenameBoard}
-          onDuplicateBoard={(id) => void handleDuplicateBoard(id)}
-          onDeleteBoard={(id) => void handleDeleteBoard(id)}
-          onExportAllBackup={() => void handleExportAllBackup()}
-          onExportBoardBackup={(id) => void handleExportBoardBackup(id)}
-          onOpenDataTransfer={() => {
-            setPendingImportFile(null);
-            setShowDataTransferModal(true);
-          }}
-        />
+        <>
+          <BoardLibraryDrawer
+            isOpen={showBoardDrawer}
+            boards={boards}
+            activeBoardId={activeBoard?.id ?? ''}
+            isExportingBackup={isExportingBackup}
+            exportingBoardId={exportingBoardId}
+            onClose={() => setShowBoardDrawer(false)}
+            onSelectBoard={(id) => void handleSelectBoard(id)}
+            onCreateBoard={(opts) => void handleCreateBoard(opts)}
+            onRequestResizeBoard={(id) =>
+              void handleOpenBoardResolutionModal(id)
+            }
+            onRenameBoard={handleRenameBoard}
+            onDuplicateBoard={(id) => void handleDuplicateBoard(id)}
+            onDeleteBoard={(id) => void handleDeleteBoard(id)}
+            onExportAllBackup={() => void handleExportAllBackup()}
+            onExportBoardBackup={(id) => void handleExportBoardBackup(id)}
+            onOpenDataTransfer={() => {
+              setPendingImportFile(null);
+              setShowDataTransferModal(true);
+            }}
+          />
+
+          <BoardResolutionModal
+            isOpen={Boolean(boardResolutionTargetId)}
+            board={
+              boardResolutionTargetId
+                ? boards.find((b) => b.id === boardResolutionTargetId) ?? null
+                : null
+            }
+            isProcessing={isResizingInfiniteBoard}
+            progressLabel={boardResizeProgressLabel}
+            errorMessage={boardResizeErrorMessage}
+            onClose={() => {
+              if (!isResizingInfiniteBoard) {
+                setBoardResolutionTargetId(null);
+                setBoardResizeErrorMessage(null);
+              }
+            }}
+            onConfirm={(params) => void handleConfirmBoardResolution(params)}
+          />
+        </>
       )}
 
       {/* Device-to-Device Backup Export / Import Modal */}
@@ -7426,8 +7640,15 @@ export default function App({
           engine={engineRef.current}
           isBoundedPage={isSketchbook}
           pageDpi={
-            isSketchbook && activeBook ? resolveBookDpi(activeBook) : undefined
+            isSketchbook
+              ? activeBook
+                ? resolveBookDpi(activeBook)
+                : undefined
+              : activeBoard
+                ? resolveBoardDpi(activeBoard)
+                : undefined
           }
+          defaultExportScale={!isSketchbook ? activeBoardDensityScale : 2}
           onChangeScope={setExportScope}
           onStartCropSelection={handleStartCropSelection}
           onClose={() => setShowExportModal(false)}

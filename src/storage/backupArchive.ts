@@ -15,6 +15,8 @@ import {
   isSafeLayerId,
   normalizeHistoryLimit,
   normalizeLayersList,
+  resolveBoardDpi,
+  resolveBoardResolutionScale,
   resolveToolBrushProfileMap,
 } from '../types/board';
 import {resolveGlobalPressureSettings} from '../engine/strokeDynamics';
@@ -136,7 +138,7 @@ function sanitizeCamera(raw: unknown): CameraState {
   return {
     x: clampFinite(obj.x, -1_000_000, 1_000_000, def.x),
     y: clampFinite(obj.y, -1_000_000, 1_000_000, def.y),
-    zoom: clampFinite(obj.zoom, 0.1, 12, def.zoom),
+    zoom: clampFinite(obj.zoom, 0.05, 12, def.zoom),
     rotation: clampFinite(obj.rotation, -Math.PI * 4, Math.PI * 4, def.rotation),
   };
 }
@@ -194,6 +196,17 @@ function sanitizeBoard(raw: unknown, index: number): BoardRecord {
 
   if (isSafeThumbnailDataUrl(obj.thumbnailDataUrl)) {
     board.thumbnailDataUrl = obj.thumbnailDataUrl;
+  }
+  if (typeof obj.resolutionScale === 'number' && Number.isFinite(obj.resolutionScale)) {
+    board.resolutionScale = resolveBoardResolutionScale({
+      resolutionScale: obj.resolutionScale,
+    });
+  }
+  if (typeof obj.dpi === 'number' && Number.isFinite(obj.dpi)) {
+    board.dpi = resolveBoardDpi({
+      resolutionScale: board.resolutionScale,
+      dpi: obj.dpi,
+    });
   }
 
   return board;

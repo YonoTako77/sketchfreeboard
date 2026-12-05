@@ -324,6 +324,7 @@ export class InfiniteCanvasEngine {
   >();
   private persistTimer: number | null = null;
   private pageBounds: PageBounds | null = null;
+  private worldDensityScale = 1;
   private tileStorageBridge: CanvasTileStorageBridge | null = null;
   private onHistoryChange?: () => void;
   private onDirtyChange?: () => void;
@@ -360,6 +361,15 @@ export class InfiniteCanvasEngine {
 
   public getPageBounds(): PageBounds | null {
     return this.pageBounds;
+  }
+
+  public setWorldDensityScale(scale: number): void {
+    const next =
+      Number.isFinite(scale) && scale > 0 ? Math.max(0.5, Math.min(4, scale)) : 1;
+    if (this.worldDensityScale !== next) {
+      this.worldDensityScale = next;
+      this.strokeCompositeCache = null;
+    }
   }
 
   public setTileStorageBridge(bridge: CanvasTileStorageBridge | null): void {
@@ -3931,7 +3941,8 @@ export class InfiniteCanvasEngine {
     if (!grid || !grid.visible || grid.opacity <= 0) return;
 
     const safeScale = Math.max(0.05, screenScale);
-    const baseSpacing = clamp(Math.round(grid.spacing || 40), 16, 160);
+    const density = this.pageBounds ? 1 : this.worldDensityScale;
+    const baseSpacing = clamp(Math.round(grid.spacing || 40), 16, 160) * density;
     const minScreenGap = grid.type === 'dot' ? 10 : 8;
 
     let step = baseSpacing;
@@ -4529,7 +4540,8 @@ export class InfiniteCanvasEngine {
 
   /**
    * Exports either the entire current viewport OR a user-selected screen crop rect.
-   * Respects current zoom, pan, rotation, layer visibility, opacity, and optional ruling lines.
+   * Respects current zoom, pan, rotation, layer visibility, opacity, optional ruling lines,
+   * configurable exportScale (up to 6144px), and PNG pHYs DPI metadata.
    */
   public async exportImage(params: {
     cropRect: CropRectScreen | null;
@@ -4542,7 +4554,16 @@ export class InfiniteCanvasEngine {
     backgroundColor: string;
     grid?: BoardGridSettings;
     includeGrid?: boolean;
-  }): Promise<{blob: Blob; width: number; height: number; previewUrl: string}> {
+    exportScale?: number;
+    maxDim?: number;
+    dpi?: number;
+  }): Promise<{
+    blob: Blob;
+    width: number;
+    height: number;
+    previewUrl: string;
+    wasDownscaled?: boolean;
+  }> {
     const {
       cropRect,
       vw,
@@ -4560,31 +4581,16 @@ export class InfiniteCanvasEngine {
     const safeW = Math.max(8, Math.round(rect.width));
     const safeH = Math.max(8, Math.round(rect.height));
 
-    // Export at crisp 2x retina scale, capped to 2400px max dimension for mobile reliability
-    const maxDim = 2400;
-    const exportScale = Math.min(2, maxDim / Math.max(safeW, safeH));
-    const outW = Math.max(1, Math.round(safeW * exportScale));
-    const outH = Math.max(1, Math.round(safeH * exportScale));
-
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = outW;
-    outCanvas.height = outH;
-    const ctx = outCanvas.getContext('2d')!;
-
-    if (includeBackground || format === 'jpeg') {
-      ctx.fillStyle = backgroundColor || '#FFFFFF';
-      ctx.fillRect(0, 0, outW, outH);
-    }
-
-    ctx.save();
-    ctx.scale(exportScale, exportScale);
-    ctx.translate(-rect.x, -rect.y);
-
-    // Exact same camera transform as viewport
-    ctx.translate(vw / 2, vh / 2);
-    ctx.scale(camera.zoom, camera.zoom);
-    ctx.rotate(camera.rotation);
-    ctx.translate(-camera.x, -camera.y);
+    const requestedScale = clamp(params.exportScale ?? 2, 0.5, 4);
+    const maxDim = clamp(Math.round(params.maxDim ?? 6144), 512, 6144);
+    const clampedScale = Math.min(
+      requestedScale,
+      maxDim / Math.max(safeW, safeH)
+    );
+    const targetW = Math.max(1, Math.round(safeW * clampedScale));
+    const targetH = Math.max(1, Math.round(safeH * clampedScale));
+    const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+    const quality = format === 'jpeg' ? 0.92 : undefined;
 
     const worldCorners = getScreenRectWorldCorners(
       rect.x,
@@ -4596,36 +4602,112 @@ export class InfiniteCanvasEngine {
       camera
     );
     const bounds = getBoundsOfPoints(worldCorners);
-
-    if (includeGrid && grid?.visible) {
-      this.drawBoardGrid(ctx, bounds, camera.zoom, grid);
-    }
-
     const exportTileRange = getTileRangeForBounds(bounds, 1);
 
-    for (const layer of layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const tileMap = this.layerTiles.get(layer.id);
-      if (!tileMap || tileMap.size === 0) continue;
+    const renderToCanvas = async (
+      outW: number,
+      outH: number
+    ): Promise<{blob: Blob; canvas: HTMLCanvasElement} | null> => {
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = outW;
+      outCanvas.height = outH;
+      const ctx = outCanvas.getContext('2d');
+      if (!ctx) return null;
+
+      if (includeBackground || format === 'jpeg') {
+        ctx.fillStyle = backgroundColor || '#FFFFFF';
+        ctx.fillRect(0, 0, outW, outH);
+      }
+
+      const scaleX = outW / safeW;
+      const scaleY = outH / safeH;
 
       ctx.save();
-      ctx.globalAlpha = layer.opacity;
-      this.drawTileMapSeamless(ctx, tileMap, exportTileRange, {
-        maxStitchDim: 3072,
-      });
+      ctx.scale(scaleX, scaleY);
+      ctx.translate(-rect.x, -rect.y);
+
+      // Exact same camera transform as viewport
+      ctx.translate(vw / 2, vh / 2);
+      ctx.scale(camera.zoom, camera.zoom);
+      ctx.rotate(camera.rotation);
+      ctx.translate(-camera.x, -camera.y);
+
+      if (includeGrid && grid?.visible) {
+        this.drawBoardGrid(ctx, bounds, camera.zoom * scaleX, grid);
+      }
+
+      const stitchLimit = Math.min(6144, Math.max(3072, Math.max(outW, outH)));
+      for (const layer of layers) {
+        if (!layer.visible || layer.opacity <= 0) continue;
+        const tileMap = this.layerTiles.get(layer.id);
+        if (!tileMap || tileMap.size === 0) continue;
+
+        ctx.save();
+        ctx.globalAlpha = layer.opacity;
+        this.drawTileMapSeamless(ctx, tileMap, exportTileRange, {
+          maxStitchDim: stitchLimit,
+          desiredScreenScale: camera.zoom * scaleX,
+        });
+        ctx.restore();
+      }
+
       ctx.restore();
+
+      const blob = await canvasToBlob(outCanvas, mime, quality);
+      if (!blob || blob.size === 0) return null;
+      return {blob, canvas: outCanvas};
+    };
+
+    let outW = targetW;
+    let outH = targetH;
+    let wasDownscaled = clampedScale < requestedScale - 0.01;
+    let rendered = await renderToCanvas(outW, outH);
+
+    // Graceful mobile Safari fallback if backing-store area exceeds ~16MP
+    if (!rendered && outW * outH > 16_000_000) {
+      const safeFactor = Math.sqrt(15_500_000 / (outW * outH));
+      outW = Math.max(512, Math.floor(outW * safeFactor));
+      outH = Math.max(512, Math.floor(outH * safeFactor));
+      wasDownscaled = true;
+      rendered = await renderToCanvas(outW, outH);
     }
 
-    ctx.restore();
-
-    const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
-    const quality = format === 'jpeg' ? 0.92 : undefined;
-    const blob = await canvasToBlob(outCanvas, mime, quality);
-    if (!blob) {
+    if (!rendered) {
       throw new Error('画像の書き出しに失敗しました');
     }
-    const previewUrl = outCanvas.toDataURL(mime, quality);
-    return {blob, width: outW, height: outH, previewUrl};
+
+    let finalBlob = rendered.blob;
+    if (format === 'png' && params.dpi && params.dpi > 0) {
+      finalBlob = await injectPngDpi(finalBlob, params.dpi);
+    }
+
+    // Build a lightweight <=640px preview data URL
+    const maxPreviewEdge = 640;
+    const previewScale = Math.min(1, maxPreviewEdge / Math.max(outW, outH));
+    let previewUrl = '';
+    if (previewScale < 1) {
+      const previewCanvas = document.createElement('canvas');
+      previewCanvas.width = Math.max(16, Math.round(outW * previewScale));
+      previewCanvas.height = Math.max(16, Math.round(outH * previewScale));
+      const pCtx = previewCanvas.getContext('2d');
+      if (pCtx) {
+        pCtx.imageSmoothingEnabled = true;
+        pCtx.imageSmoothingQuality = 'high';
+        pCtx.drawImage(
+          rendered.canvas,
+          0,
+          0,
+          previewCanvas.width,
+          previewCanvas.height
+        );
+        previewUrl = previewCanvas.toDataURL(mime, quality);
+      }
+    }
+    if (!previewUrl) {
+      previewUrl = rendered.canvas.toDataURL(mime, quality);
+    }
+
+    return {blob: finalBlob, width: outW, height: outH, previewUrl, wasDownscaled};
   }
 
   public generateThumbnail(

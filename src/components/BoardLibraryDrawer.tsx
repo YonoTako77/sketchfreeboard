@@ -6,11 +6,19 @@ import {
   Loader2,
   Pencil,
   Plus,
+  Scaling,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import {BoardRecord} from '../types/board';
+import {
+  BOARD_RESOLUTION_SCALE_OPTIONS,
+  BoardRecord,
+  BoardResolutionScale,
+  getDefaultDpiForBoardScale,
+  resolveBoardDpi,
+  resolveBoardResolutionScale,
+} from '../types/board';
 
 interface BoardLibraryDrawerProps {
   isOpen: boolean;
@@ -20,10 +28,14 @@ interface BoardLibraryDrawerProps {
   exportingBoardId: string | null;
   onClose: () => void;
   onSelectBoard: (boardId: string) => void;
-  onCreateBoard: () => void;
+  onCreateBoard: (options: {
+    resolutionScale: BoardResolutionScale;
+    dpi: number;
+  }) => void;
+  onRequestResizeBoard: (boardId: string) => void;
   onRenameBoard: (boardId: string, title: string) => void;
-  onDuplicateBoard: (boardId: string) => void;
   onDeleteBoard: (boardId: string) => void;
+  onDuplicateBoard: (boardId: string) => void;
   onExportAllBackup: () => void;
   onExportBoardBackup: (boardId: string) => void;
   onOpenDataTransfer: () => void;
@@ -47,6 +59,7 @@ export const BoardLibraryDrawer: React.FC<BoardLibraryDrawerProps> = ({
   onClose,
   onSelectBoard,
   onCreateBoard,
+  onRequestResizeBoard,
   onRenameBoard,
   onDuplicateBoard,
   onDeleteBoard,
@@ -54,6 +67,7 @@ export const BoardLibraryDrawer: React.FC<BoardLibraryDrawerProps> = ({
   onExportBoardBackup,
   onOpenDataTransfer,
 }) => {
+  const [newBoardScale, setNewBoardScale] = useState<BoardResolutionScale>(1);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -102,16 +116,65 @@ export const BoardLibraryDrawer: React.FC<BoardLibraryDrawerProps> = ({
         </div>
 
         <div className="p-4 border-b border-zinc-100 space-y-2.5">
+          {/* New Board Resolution Density Picker */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-zinc-500">
+                新規ボードの描画解像度
+              </span>
+              <span className="font-mono text-[10px] tabular-nums text-zinc-400">
+                既定 {getDefaultDpiForBoardScale(newBoardScale)} dpi
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100">
+              {BOARD_RESOLUTION_SCALE_OPTIONS.map((opt) => {
+                const active = newBoardScale === opt;
+                const sub =
+                  opt === 1 ? '標準' : opt === 1.5 ? '高精細' : '超高精細';
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setNewBoardScale(opt)}
+                    className={`min-h-[38px] flex flex-col items-center justify-center rounded-lg transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-zinc-900 text-white shadow-xs'
+                        : 'text-zinc-600 hover:text-zinc-900 hover:bg-white/80'
+                    }`}
+                  >
+                    <span className="font-mono text-xs font-semibold tabular-nums leading-none">
+                      {opt}x
+                    </span>
+                    <span
+                      className={`text-[9px] mt-0.5 leading-none ${
+                        active ? 'text-zinc-300' : 'text-zinc-500'
+                      }`}
+                    >
+                      {sub}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <button
             type="button"
             onClick={() => {
-              onCreateBoard();
+              onCreateBoard({
+                resolutionScale: newBoardScale,
+                dpi: getDefaultDpiForBoardScale(newBoardScale),
+              });
               onClose();
             }}
             className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-xl bg-zinc-900 text-white text-sm font-medium hover:bg-zinc-800 active:scale-[0.99] transition"
           >
             <Plus className="w-4 h-4" />
-            <span>新しい無限ボードを作成</span>
+            <span>
+              新しい無限ボードを作成
+              {newBoardScale > 1 ? ` (${newBoardScale}x)` : ''}
+            </span>
           </button>
 
           <div className="grid grid-cols-2 gap-2">
@@ -218,9 +281,14 @@ export const BoardLibraryDrawer: React.FC<BoardLibraryDrawerProps> = ({
                         <div className="text-sm font-semibold text-zinc-900 truncate">
                           {board.title}
                         </div>
-                        <div className="text-[11px] text-zinc-500 mt-0.5 flex items-center gap-1.5">
+                        <div className="text-[11px] text-zinc-500 mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                           <span className="font-mono tabular-nums">
                             {formatUpdatedAt(board.updatedAt)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            {resolveBoardResolutionScale(board)}x ·{' '}
+                            {resolveBoardDpi(board)}dpi
                           </span>
                           {isActive && (
                             <>
@@ -237,6 +305,18 @@ export const BoardLibraryDrawer: React.FC<BoardLibraryDrawerProps> = ({
                         className="flex items-center gap-0.5 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onRequestResizeBoard(board.id);
+                          }}
+                          title="描画解像度・DPI を変更"
+                          aria-label={`${board.title}の描画解像度・DPIを変更`}
+                          className="w-8 h-8 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
+                        >
+                          <Scaling className="w-3.5 h-3.5" />
+                        </button>
                         <button
                           type="button"
                           disabled={

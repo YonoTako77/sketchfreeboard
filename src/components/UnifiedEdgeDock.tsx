@@ -117,6 +117,9 @@ interface UnifiedEdgeDockProps {
   memoryAdvisory?: string | null;
   storageLabel?: string;
   sketchbookPager?: SketchbookDockPager;
+  boardResolutionScale?: number;
+  boardDpi?: number;
+  onOpenBoardResolutionModal?: () => void;
   onMergeLayerDown?: (id: LayerId) => void;
   onSwitchAppMode?: (mode: AppMode) => void;
   dockPosition: DockPosition;
@@ -380,6 +383,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   memoryAdvisory,
   storageLabel,
   sketchbookPager,
+  boardResolutionScale = 1,
+  boardDpi,
+  onOpenBoardResolutionModal,
   onMergeLayerDown,
   onSwitchAppMode,
   dockPosition,
@@ -458,7 +464,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 }) => {
   const pointerTriggeredHistoryRef = useRef<'undo' | 'redo' | null>(null);
   const isVertical = dockPosition === 'left' || dockPosition === 'right';
-  const zoomPercent = Math.round(camera.zoom * 100);
+  const zoomPercent = Math.round(
+    camera.zoom * (appMode === 'board' ? boardResolutionScale : 1) * 100
+  );
   const rawDeg = Math.round(radToDeg(camera.rotation));
   const displayDeg = rawDeg === -0 ? 0 : rawDeg;
 
@@ -2438,7 +2446,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   <div className="text-[11px] font-mono tabular-nums text-zinc-500 truncate">
                     {appMode === 'sketchbook' && sketchbookPager
                       ? `P.${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages} · ${sketchbookPager.pageWidth}×${sketchbookPager.pageHeight} · ${sketchbookPager.dpi}dpi · ${zoomPercent}% · ${displayDeg}°`
-                      : `${zoomPercent}% · ${displayDeg}°`}
+                      : `${boardResolutionScale}x${boardDpi ? ` · ${boardDpi}dpi` : ''} · ${zoomPercent}% · ${displayDeg}°`}
                   </div>
                 </div>
                 <button
@@ -2616,6 +2624,25 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     </span>
                     <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
                       {sketchbookPager.dpi}dpi
+                    </span>
+                  </button>
+                )}
+
+                {appMode === 'board' && onOpenBoardResolutionModal && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetActivePopover(null);
+                      onOpenBoardResolutionModal();
+                    }}
+                    className="w-full min-h-[38px] px-3 flex items-center justify-between gap-2 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Scaling className="w-4 h-4 text-zinc-600 shrink-0" />
+                      <span className="truncate">描画解像度・DPI を変更</span>
+                    </span>
+                    <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
+                      {boardResolutionScale}x{boardDpi ? ` · ${boardDpi}dpi` : ''}
                     </span>
                   </button>
                 )}
