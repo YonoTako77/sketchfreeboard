@@ -85,6 +85,7 @@ import {
   CUSTOM_BRUSH_ENGINE_META,
   CustomBrushFolder,
   CustomBrushRecord,
+  mapEngineKindToToolType,
   usesCustomStampEngine,
 } from '../types/customBrush';
 
@@ -105,6 +106,8 @@ interface UnifiedEdgeDockProps {
   customBrushes: readonly CustomBrushRecord[];
   customBrushFolders: readonly CustomBrushFolder[];
   activeCustomBrushId: string | null;
+  lastCreativeCustomBrushId: string | null;
+  lastEraserCustomBrushId: string | null;
   activeDockFolderId: string;
   globalPressure: GlobalPressureSettings;
   selectionLayerScope: SelectionLayerScope;
@@ -128,7 +131,11 @@ interface UnifiedEdgeDockProps {
   onToggleCollapse: () => void;
   onToggleStylusOnly: () => void;
   onSetActivePopover: (popover: DockPopover) => void;
-  onSelectTool: (tool: ToolType, keepPopoverOpen?: boolean) => void;
+  onSelectTool: (
+    tool: ToolType,
+    keepPopoverOpen?: boolean,
+    options?: {preferRememberedCustom?: boolean}
+  ) => void;
   onSelectCustomBrush: (brushId: string) => void;
   onSelectDockFolder: (folderId: string) => void;
   onOpenBrushStudio: (mode?: 'editor' | 'organize' | 'import') => void;
@@ -144,6 +151,7 @@ interface UnifiedEdgeDockProps {
   onAddLayer: () => void;
   onDeleteLayer: (id: LayerId) => void;
   onMoveLayer: (id: LayerId, direction: 'up' | 'down') => void;
+  onReorderLayer: (sourceId: LayerId, targetIndex: number) => void;
   hasLayerPixels: (id: LayerId) => boolean;
   onToggleLayerVisibility: (id: LayerId) => void;
   onToggleLayerLock: (id: LayerId) => void;
@@ -354,6 +362,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   customBrushes,
   customBrushFolders,
   activeCustomBrushId,
+  lastCreativeCustomBrushId,
+  lastEraserCustomBrushId,
   activeDockFolderId,
   globalPressure,
   selectionLayerScope,
@@ -384,6 +394,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onAddLayer,
   onDeleteLayer,
   onMoveLayer,
+  onReorderLayer,
   hasLayerPixels,
   onToggleLayerVisibility,
   onToggleLayerLock,
@@ -438,6 +449,28 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   const isEyedropper = activeTool === 'eyedropper';
   const isEraser = activeTool === 'eraser';
   const isSelectTool = activeTool === 'select';
+
+  const rememberedCreativeCustomBrush = lastCreativeCustomBrushId
+    ? creativeCustomBrushes.find(
+        (b) =>
+          b.id === lastCreativeCustomBrushId &&
+          mapEngineKindToToolType(b.engineKind) === lastCreativeTool
+      ) ?? null
+    : null;
+  const displayedCreativeCustomBrush = creativeIsActive
+    ? activeCustomBrush && activeCustomBrush.engineKind !== 'eraser'
+      ? activeCustomBrush
+      : null
+    : rememberedCreativeCustomBrush;
+
+  const rememberedEraserCustomBrush = lastEraserCustomBrushId
+    ? eraserCustomBrushes.find((b) => b.id === lastEraserCustomBrushId) ?? null
+    : null;
+  const displayedEraserCustomBrush = isEraser
+    ? activeCustomBrush && activeCustomBrush.engineKind === 'eraser'
+      ? activeCustomBrush
+      : null
+    : rememberedEraserCustomBrush;
 
   const domainCustomBrushes = isEraser
     ? eraserCustomBrushes
@@ -608,7 +641,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
                 <span className="text-xs font-semibold text-zinc-900 truncate">
                   {activeCustomBrush
-                    ? `カスタム（${activeCustomBrush.name}）`
+                    ? isEraser
+                      ? `消しゴム（カスタム: ${activeCustomBrush.name}）`
+                      : `画材・カラー（カスタム: ${activeCustomBrush.name}）`
                     : isEraser
                       ? '消しゴムの設定'
                       : isEyedropper
@@ -704,6 +739,22 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                         </button>
                       </div>
                     </div>
+
+                    {isEraser && eraserCustomBrushes.length > 0 && (
+                      <button
+                        type="button"
+                        aria-pressed={!activeCustomBrushId}
+                        onClick={() => onSelectTool('eraser', true)}
+                        className={`w-full min-h-[38px] px-3 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                          !activeCustomBrushId
+                            ? 'border-zinc-900 bg-zinc-900 text-white shadow-xs'
+                            : 'border-zinc-200 bg-zinc-50/80 text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900'
+                        }`}
+                      >
+                        <Eraser className="w-3.5 h-3.5 shrink-0" />
+                        <span>標準消しゴム</span>
+                      </button>
+                    )}
 
                     {domainCustomBrushes.length > 0 && (
                       <>
@@ -1888,6 +1939,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               onAddLayer={onAddLayer}
               onDeleteLayer={onDeleteLayer}
               onMoveLayer={onMoveLayer}
+              onReorderLayer={onReorderLayer}
               hasLayerPixels={hasLayerPixels}
               onToggleVisibility={onToggleLayerVisibility}
               onToggleLock={onToggleLayerLock}
@@ -2644,18 +2696,28 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
           <div className={dividerClass} />
 
-          {/* 2. Consolidated Creative Brush + Active Color Indicator */}
+          {/* 2. Consolidated Creative Brush (Standard + Remembered Custom) + Active Color Indicator */}
           <button
             type="button"
             onClick={() => {
               if (creativeIsActive) {
                 togglePopover('tool');
               } else {
-                onSelectTool(lastCreativeTool);
+                onSelectTool(lastCreativeTool, false, {
+                  preferRememberedCustom: true,
+                });
               }
             }}
-            title={`画材・色設定（現在: ${activeCreativeMeta.label} / タップで切替）`}
-            aria-label={`画材とカラー設定（現在: ${activeCreativeMeta.label}）`}
+            title={
+              displayedCreativeCustomBrush
+                ? `画材・色設定（カスタム: ${displayedCreativeCustomBrush.name} / タップで切替）`
+                : `画材・色設定（現在: ${activeCreativeMeta.label} / タップで切替）`
+            }
+            aria-label={
+              displayedCreativeCustomBrush
+                ? `画材とカラー設定（カスタム: ${displayedCreativeCustomBrush.name}）`
+                : `画材とカラー設定（現在: ${activeCreativeMeta.label}）`
+            }
             aria-pressed={creativeIsActive}
             className={`relative ${
               isVertical
@@ -2671,15 +2733,18 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
           >
             <ActiveCreativeIcon className="w-[18px] h-[18px]" />
             <span className="text-[8.5px] leading-none mt-0.5 font-medium tracking-tighter max-w-full px-0.5 truncate">
-              {currentCreativeId === 'spray' &&
-              brushSettings.airbrushMode === 'blur'
-                ? 'ぼかし'
-                : activeCreativeMeta.label}
+              {displayedCreativeCustomBrush
+                ? displayedCreativeCustomBrush.name
+                : currentCreativeId === 'spray' &&
+                    brushSettings.airbrushMode === 'blur'
+                  ? 'ぼかし'
+                  : activeCreativeMeta.label}
             </span>
             {/* Live Color Swatch / Blur Mode Indicator */}
             <span
               className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full border border-white shadow-xs"
               style={
+                !displayedCreativeCustomBrush &&
                 currentCreativeId === 'spray' &&
                 brushSettings.airbrushMode === 'blur'
                   ? {
@@ -2722,22 +2787,30 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             </span>
           </button>
 
-          {/* 4. Eraser */}
+          {/* 4. Eraser (Standard + Remembered Custom Eraser) */}
           <button
             type="button"
             onClick={() => {
               if (isEraser) {
                 togglePopover('tool');
               } else {
-                onSelectTool('eraser');
+                onSelectTool('eraser', false, {preferRememberedCustom: true});
               }
             }}
             title={
-              shortcutHints.tools.eraser
-                ? `消しゴム (${shortcutHints.tools.eraser})`
+              displayedEraserCustomBrush
+                ? shortcutHints.tools.eraser
+                  ? `消しゴム（カスタム: ${displayedEraserCustomBrush.name}）(${shortcutHints.tools.eraser})`
+                  : `消しゴム（カスタム: ${displayedEraserCustomBrush.name}）`
+                : shortcutHints.tools.eraser
+                  ? `消しゴム (${shortcutHints.tools.eraser})`
+                  : '消しゴム'
+            }
+            aria-label={
+              displayedEraserCustomBrush
+                ? `消しゴム（カスタム: ${displayedEraserCustomBrush.name}）`
                 : '消しゴム'
             }
-            aria-label="消しゴム"
             aria-pressed={isEraser}
             className={`${
               isVertical
@@ -2752,8 +2825,10 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             }`}
           >
             <Eraser className="w-[17px] h-[17px]" />
-            <span className="hidden sm:block text-[9px] leading-none mt-1 font-medium whitespace-nowrap">
-              消しゴム
+            <span className="hidden sm:block text-[9px] leading-none mt-1 font-medium max-w-full px-0.5 truncate">
+              {displayedEraserCustomBrush
+                ? displayedEraserCustomBrush.name
+                : '消しゴム'}
             </span>
           </button>
 
