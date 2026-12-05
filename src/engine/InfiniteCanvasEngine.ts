@@ -3664,6 +3664,96 @@ export class InfiniteCanvasEngine {
     };
   }
 
+  /**
+   * Non-destructively swaps the active floating image bitmap after trimming,
+   * updating sourceBounds and baseRegion (rect or smooth ellipse polygon) while
+   * preserving current scale, rotation, flip, and pinning the retained subject in world space.
+   */
+  public replaceImageInsertSource(
+    nextSourceCanvas: HTMLCanvasElement,
+    nextWorldWidth: number,
+    nextWorldHeight: number,
+    prevCenterOffsetLocal: Point2D,
+    nextCenterOffsetLocal: Point2D,
+    shape: 'rect' | 'ellipse'
+  ): {
+    layerIds: LayerId[];
+    sourceBounds: WorldBounds;
+    originCenter: Point2D;
+    baseRegion: SelectionRegion;
+    transform: SelectionTransform;
+  } | null {
+    const ft = this.floatingTransform;
+    if (!ft || ft.mode !== 'image') return null;
+    const layerId = ft.layerIds[0];
+    const entry = layerId ? ft.entries.get(layerId) : undefined;
+    if (!layerId || !entry) return null;
+
+    const halfW = Math.max(2, nextWorldWidth * 0.5);
+    const halfH = Math.max(2, nextWorldHeight * 0.5);
+
+    const localDx =
+      (nextCenterOffsetLocal.x - prevCenterOffsetLocal.x) *
+      ft.transform.scaleX *
+      (ft.transform.flipX ? -1 : 1);
+    const localDy =
+      (nextCenterOffsetLocal.y - prevCenterOffsetLocal.y) *
+      ft.transform.scaleY *
+      (ft.transform.flipY ? -1 : 1);
+    const cos = Math.cos(ft.transform.rotation);
+    const sin = Math.sin(ft.transform.rotation);
+    const worldDx = localDx * cos - localDy * sin;
+    const worldDy = localDx * sin + localDy * cos;
+
+    ft.transform = {
+      ...ft.transform,
+      centerX: ft.transform.centerX + worldDx,
+      centerY: ft.transform.centerY + worldDy,
+    };
+
+    const sourceBounds: WorldBounds = {
+      minX: ft.originCenter.x - halfW,
+      minY: ft.originCenter.y - halfH,
+      maxX: ft.originCenter.x + halfW,
+      maxY: ft.originCenter.y + halfH,
+    };
+
+    const worldPoints: Point2D[] =
+      shape === 'ellipse'
+        ? Array.from({length: 48}, (_, i) => {
+            const theta = (i / 48) * Math.PI * 2;
+            return {
+              x: ft.originCenter.x + Math.cos(theta) * halfW,
+              y: ft.originCenter.y + Math.sin(theta) * halfH,
+            };
+          })
+        : [
+            {x: sourceBounds.minX, y: sourceBounds.minY},
+            {x: sourceBounds.maxX, y: sourceBounds.minY},
+            {x: sourceBounds.maxX, y: sourceBounds.maxY},
+            {x: sourceBounds.minX, y: sourceBounds.maxY},
+          ];
+
+    const baseRegion: SelectionRegion = {
+      shape: shape === 'ellipse' ? 'ellipse' : 'rect',
+      worldPoints,
+      bounds: {...sourceBounds},
+    };
+
+    entry.sourceCanvas = nextSourceCanvas;
+    entry.hasPixels = true;
+    ft.sourceBounds = sourceBounds;
+    ft.baseRegion = baseRegion;
+
+    return {
+      layerIds: [...ft.layerIds],
+      sourceBounds,
+      originCenter: {...ft.originCenter},
+      baseRegion,
+      transform: {...ft.transform},
+    };
+  }
+
   public updateSelectionTransform(nextTransform: SelectionTransform): void {
     if (!this.floatingTransform) return;
     this.floatingTransform.transform = {...nextTransform};

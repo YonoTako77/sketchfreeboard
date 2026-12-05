@@ -5,6 +5,7 @@ import {
   ClipboardCopy,
   ClipboardPaste,
   CopyPlus,
+  Crop,
   FlipHorizontal2,
   FlipVertical2,
   ImagePlus,
@@ -90,6 +91,8 @@ interface SelectionOverlayProps {
   onCancelTransform: () => void;
   onAbortImageQueue?: () => void;
   onCommitTransform: () => void;
+  isImageTrimmed?: boolean;
+  onOpenImageTrim?: () => void;
 }
 
 const SCOPE_OPTIONS: ReadonlyArray<{
@@ -141,6 +144,8 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   onCancelTransform,
   onAbortImageQueue,
   onCommitTransform,
+  isImageTrimmed = false,
+  onOpenImageTrim,
 }) => {
   const [isTargetMenuOpen, setIsTargetMenuOpen] = useState(false);
   const toolbarContainerRef = useRef<HTMLDivElement | null>(null);
@@ -649,6 +654,31 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
                     </div>
                     <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
                   </>
+                )}
+
+                {transformSession.mode === 'image' && onOpenImageTrim && (
+                  <button
+                    type="button"
+                    onClick={onOpenImageTrim}
+                    title={
+                      isImageTrimmed
+                        ? 'トリミングを再調整'
+                        : '画像をトリミング'
+                    }
+                    aria-label={
+                      isImageTrimmed
+                        ? 'トリミングを再調整'
+                        : '画像をトリミング'
+                    }
+                    className={`min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      isImageTrimmed
+                        ? 'bg-blue-50 text-blue-700 hover:bg-blue-100'
+                        : 'text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900'
+                    }`}
+                  >
+                    <Crop className="w-4 h-4 shrink-0" />
+                    <span className="hidden sm:inline">トリミング</span>
+                  </button>
                 )}
 
                 {transformSession.mode !== 'paste' &&

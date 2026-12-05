@@ -155,9 +155,16 @@ import {CropSelectionOverlay} from './components/CropSelectionOverlay';
 import {DataTransferModal} from './components/DataTransferModal';
 import {ExportModal} from './components/ExportModal';
 import {
+  DEFAULT_IMAGE_TRIM_SPEC,
+  ImageTrimSpec,
+  isImageTrimActive,
+  renderTrimmedImageCanvas,
+} from './engine/imageTrim';
+import {
   ActiveGradientDraft,
   GradientOverlay,
 } from './components/GradientOverlay';
+import {ImageTrimModal} from './components/ImageTrimModal';
 import {OfflineIndicator} from './components/PWAInstallButton';
 import {PressureCurveModal} from './components/PressureCurveModal';
 import {
@@ -731,6 +738,19 @@ export default function App({
   >(async () => {});
   const canvasDragDepthRef = useRef(0);
   const [isCanvasDragOver, setIsCanvasDragOver] = useState(false);
+  const [activeImageSource, setActiveImageSource] = useState<{
+    originalCanvas: HTMLCanvasElement;
+    originalWorldWidth: number;
+    originalWorldHeight: number;
+    trimSpec: ImageTrimSpec;
+  } | null>(null);
+  const activeImageSourceRef = useRef<{
+    originalCanvas: HTMLCanvasElement;
+    originalWorldWidth: number;
+    originalWorldHeight: number;
+    trimSpec: ImageTrimSpec;
+  } | null>(null);
+  const [showImageTrimModal, setShowImageTrimModal] = useState(false);
 
   const resolvedSelectionTargetLayerIds = useMemo(() => {
     if (!activeBoard) return [];
@@ -757,7 +777,8 @@ export default function App({
     showShortcutModal ||
     showPressureCurveModal ||
     showDataTransferModal ||
-    showBrushStudioModal;
+    showBrushStudioModal ||
+    showImageTrimModal;
 
   const activeBoardDensityScale = useMemo(
     () => (!isSketchbook ? resolveBoardResolutionScale(activeBoard) : 1),
@@ -803,6 +824,8 @@ export default function App({
   showShortcutModalRef.current = showShortcutModal;
   const showDataTransferModalRef = useRef(showDataTransferModal);
   showDataTransferModalRef.current = showDataTransferModal;
+  const showImageTrimModalRef = useRef(showImageTrimModal);
+  showImageTrimModalRef.current = showImageTrimModal;
   const showBrushStudioModalRef = useRef(showBrushStudioModal);
   showBrushStudioModalRef.current = showBrushStudioModal;
   const activeSelectionRef = useRef(activeSelection);
@@ -1635,6 +1658,9 @@ export default function App({
       transformSessionRef.current = null;
       setTransformSession(null);
       setActiveTransformHandle(null);
+      activeImageSourceRef.current = null;
+      setActiveImageSource(null);
+      setShowImageTrimModal(false);
       applySelectionState(committed);
       requestRender();
       if (!silent) {
@@ -1675,6 +1701,9 @@ export default function App({
     transformSessionRef.current = null;
     setTransformSession(null);
     setActiveTransformHandle(null);
+    activeImageSourceRef.current = null;
+    setActiveImageSource(null);
+    setShowImageTrimModal(false);
     applySelectionState(restored);
     requestRender();
     if (hasQueuedImages) {
@@ -3834,6 +3863,16 @@ export default function App({
         activeSelectionRef.current = started.baseRegion;
         setActiveSelection(started.baseRegion);
 
+        const nextImageSource = {
+          originalCanvas: decoded.canvas,
+          originalWorldWidth: worldWidth,
+          originalWorldHeight: worldHeight,
+          trimSpec: {...DEFAULT_IMAGE_TRIM_SPEC},
+        };
+        activeImageSourceRef.current = nextImageSource;
+        setActiveImageSource(nextImageSource);
+        setShowImageTrimModal(false);
+
         const session: ActiveTransformSession = {
           targetLayerIds: started.layerIds,
           sourceBounds: started.sourceBounds,
@@ -3864,6 +3903,78 @@ export default function App({
     [clearImageQueue, requestRender, showToast]
   );
   startNextQueuedImageRef.current = startNextQueuedImage;
+
+  const handleApplyImageTrim = useCallback(
+    (nextSpec: ImageTrimSpec) => {
+      const src = activeImageSourceRef.current;
+      const session = transformSessionRef.current;
+      const engine = engineRef.current;
+      if (!src || !session || session.mode !== 'image' || !engine) {
+        setShowImageTrimModal(false);
+        return;
+      }
+
+      const trimmedCanvas = renderTrimmedImageCanvas(
+        src.originalCanvas,
+        nextSpec
+      );
+      const prevSpec = src.trimSpec;
+      const prevCenterOffsetLocal: Point2D = {
+        x: (prevSpec.x + prevSpec.w * 0.5 - 0.5) * src.originalWorldWidth,
+        y: (prevSpec.y + prevSpec.h * 0.5 - 0.5) * src.originalWorldHeight,
+      };
+      const nextCenterOffsetLocal: Point2D = {
+        x: (nextSpec.x + nextSpec.w * 0.5 - 0.5) * src.originalWorldWidth,
+        y: (nextSpec.y + nextSpec.h * 0.5 - 0.5) * src.originalWorldHeight,
+      };
+      const nextWorldWidth = Math.max(4, src.originalWorldWidth * nextSpec.w);
+      const nextWorldHeight = Math.max(4, src.originalWorldHeight * nextSpec.h);
+
+      const updated = engine.replaceImageInsertSource(
+        trimmedCanvas,
+        nextWorldWidth,
+        nextWorldHeight,
+        prevCenterOffsetLocal,
+        nextCenterOffsetLocal,
+        nextSpec.shape
+      );
+      if (!updated) {
+        setShowImageTrimModal(false);
+        return;
+      }
+
+      const nextSource = {
+        ...src,
+        trimSpec: {...nextSpec},
+      };
+      activeImageSourceRef.current = nextSource;
+      setActiveImageSource(nextSource);
+
+      activeSelectionRef.current = updated.baseRegion;
+      setActiveSelection(updated.baseRegion);
+
+      const nextSession: ActiveTransformSession = {
+        ...session,
+        targetLayerIds: updated.layerIds,
+        sourceBounds: updated.sourceBounds,
+        originCenter: updated.originCenter,
+        transform: updated.transform,
+      };
+      transformSessionRef.current = nextSession;
+      setTransformSession(nextSession);
+
+      setShowImageTrimModal(false);
+      requestRender();
+      showToast(
+        isImageTrimActive(nextSpec)
+          ? nextSpec.shape === 'ellipse'
+            ? '円形・楕円トリミングを適用しました'
+            : 'トリミングを適用しました'
+          : 'トリミングを全体に戻しました'
+      );
+    },
+    [requestRender, showToast]
+  );
 
   const enqueueImageFiles = useCallback(
     (
@@ -5684,7 +5795,8 @@ export default function App({
       if (
         showShortcutModalRef.current ||
         showDataTransferModalRef.current ||
-        showBrushStudioModalRef.current
+        showBrushStudioModalRef.current ||
+        showImageTrimModalRef.current
       ) {
         return;
       }
@@ -7720,6 +7832,14 @@ export default function App({
             commitActiveTransform();
           }}
           onAbortImageQueue={handleAbortImageQueue}
+          isImageTrimmed={Boolean(
+            activeImageSource && isImageTrimActive(activeImageSource.trimSpec)
+          )}
+          onOpenImageTrim={() => {
+            if (activeImageSourceRef.current) {
+              setShowImageTrimModal(true);
+            }
+          }}
         />
       )}
 
@@ -8247,6 +8367,15 @@ export default function App({
         activeBrush={brushSettings}
         onChangeGlobalPressure={handleChangeGlobalPressure}
         onClose={() => setShowPressureCurveModal(false)}
+      />
+
+      {/* Non-Destructive Inserted Image Trim Modal */}
+      <ImageTrimModal
+        isOpen={showImageTrimModal && Boolean(activeImageSource)}
+        originalCanvas={activeImageSource?.originalCanvas ?? null}
+        initialSpec={activeImageSource?.trimSpec ?? DEFAULT_IMAGE_TRIM_SPEC}
+        onApply={handleApplyImageTrim}
+        onClose={() => setShowImageTrimModal(false)}
       />
 
       {/* Offline Status Indicator */}
