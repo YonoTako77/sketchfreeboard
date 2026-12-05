@@ -41,6 +41,7 @@ import {
   RotateCcw,
   RotateCw,
   Ruler,
+  Scaling,
   SquareDashed,
   Undo2,
   Unlock,
@@ -97,6 +98,7 @@ export interface SketchbookDockPager {
   bookTitle: string;
   pageWidth: number;
   pageHeight: number;
+  dpi: number;
   currentPageNumber: number;
   totalPages: number;
   isTransitioning: boolean;
@@ -105,6 +107,7 @@ export interface SketchbookDockPager {
   onPrevPage: () => void;
   onNextPage: () => void;
   onOpenOverview: () => void;
+  onOpenResizeModal: () => void;
   onReconnectOsFolder: () => void;
 }
 
@@ -2434,7 +2437,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </div>
                   <div className="text-[11px] font-mono tabular-nums text-zinc-500 truncate">
                     {appMode === 'sketchbook' && sketchbookPager
-                      ? `P.${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages} · ${sketchbookPager.pageWidth}×${sketchbookPager.pageHeight} · ${zoomPercent}% · ${displayDeg}°`
+                      ? `P.${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages} · ${sketchbookPager.pageWidth}×${sketchbookPager.pageHeight} · ${sketchbookPager.dpi}dpi · ${zoomPercent}% · ${displayDeg}°`
                       : `${zoomPercent}% · ${displayDeg}°`}
                   </div>
                 </div>
@@ -2597,6 +2600,25 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     </span>
                   )}
                 </button>
+
+                {appMode === 'sketchbook' && sketchbookPager && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetActivePopover(null);
+                      sketchbookPager.onOpenResizeModal();
+                    }}
+                    className="w-full min-h-[38px] px-3 flex items-center justify-between gap-2 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Scaling className="w-4 h-4 text-zinc-600 shrink-0" />
+                      <span className="truncate">用紙サイズ・解像度を変更</span>
+                    </span>
+                    <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
+                      {sketchbookPager.dpi}dpi
+                    </span>
+                  </button>
+                )}
 
                 {appMode === 'board' && (
                   <button

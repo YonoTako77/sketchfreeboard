@@ -149,11 +149,14 @@ import {ShortcutSettingsModal} from './components/ShortcutSettingsModal';
 import {UnifiedEdgeDock} from './components/UnifiedEdgeDock';
 import {PageOverviewModal} from './components/PageOverviewModal';
 import {SketchbookDrawer} from './components/SketchbookDrawer';
+import {SketchbookResizeModal} from './components/SketchbookResizeModal';
 import {
   AppMode,
   MAX_SKETCHBOOK_LAYERS,
+  ResizeAnchor,
   SketchbookPageRecord,
   SketchbookRecord,
+  SketchbookResizeMode,
   SketchbookSizePresetId,
   SketchbookStorageStatus,
   clampCameraToPageBounds,
@@ -163,6 +166,7 @@ import {
   createNewSketchbook,
   createNewSketchbookPage,
   generatePageId,
+  resolveBookDpi,
 } from './types/sketchbook';
 import {
   InitializedSketchbookStorage,
@@ -177,6 +181,7 @@ import {
   exportSketchbookArchive,
   importSketchbookArchive,
 } from './storage/sketchbookArchive';
+import {resizeSketchbookAllPages} from './storage/sketchbookResize';
 import {makeTileDbKey} from './storage/boardDb';
 import {
   KeyBinding,
@@ -426,6 +431,16 @@ export default function App({
     null
   );
   const [showPageOverview, setShowPageOverview] = useState(false);
+  const [resizeTargetBookId, setResizeTargetBookId] = useState<string | null>(
+    null
+  );
+  const [isResizingBook, setIsResizingBook] = useState(false);
+  const [resizeProgressLabel, setResizeProgressLabel] = useState<string | null>(
+    null
+  );
+  const [resizeErrorMessage, setResizeErrorMessage] = useState<string | null>(
+    null
+  );
   const [isPageTransitioning, setIsPageTransitioning] = useState(false);
   const [storageBusyMessage, setStorageBusyMessage] = useState<string | null>(
     null
@@ -688,6 +703,7 @@ export default function App({
     showExportModal ||
     showBoardDrawer ||
     showPageOverview ||
+    Boolean(resizeTargetBookId) ||
     showShortcutModal ||
     showPressureCurveModal ||
     showDataTransferModal ||
@@ -2501,6 +2517,8 @@ export default function App({
       pageWidth: number;
       pageHeight: number;
       sizePreset: SketchbookSizePresetId;
+      dpi?: number;
+      resolutionScale?: number;
     }) => {
       const adapter = storageAdapterRef.current;
       if (!adapter) return;
@@ -2514,9 +2532,112 @@ export default function App({
         updatedAt: Date.now(),
       });
       await openSketchbookPage(adapter, book, firstPage.id);
-      showToast(`「${book.title}」を作成しました`);
+      showToast(
+        `「${book.title}」を作成しました (${book.pageWidth}×${book.pageHeight} · ${resolveBookDpi(book)}dpi)`
+      );
     },
     [openSketchbookPage, showToast]
+  );
+
+  const handleOpenResizeSketchbook = useCallback(
+    async (bookId: string) => {
+      if (isResizingBook) return;
+      if (activeBookRef.current?.id === bookId) {
+        await engineRef.current?.flushDirtyTiles();
+        if (activeBoardRef.current) {
+          persistBoardMetadata(activeBoardRef.current, true);
+        }
+      }
+      setResizeErrorMessage(null);
+      setResizeProgressLabel(null);
+      setResizeTargetBookId(bookId);
+    },
+    [isResizingBook, persistBoardMetadata]
+  );
+
+  const handleConfirmResizeSketchbook = useCallback(
+    async (params: {
+      bookId: string;
+      newWidth: number;
+      newHeight: number;
+      newDpi: number;
+      newResolutionScale: number;
+      newSizePreset: SketchbookSizePresetId;
+      mode: SketchbookResizeMode;
+      anchor: ResizeAnchor;
+    }) => {
+      const adapter = storageAdapterRef.current;
+      if (!adapter || isResizingBook) return;
+      const targetBook = sketchbooksRef.current.find(
+        (b) => b.id === params.bookId
+      );
+      if (!targetBook) return;
+
+      setIsResizingBook(true);
+      setResizeErrorMessage(null);
+      setResizeProgressLabel('変換を準備しています...');
+
+      try {
+        if (activeBookRef.current?.id === targetBook.id) {
+          await engineRef.current?.flushDirtyTiles();
+          if (activeBoardRef.current) {
+            persistBoardMetadata(activeBoardRef.current, true);
+          }
+        }
+
+        const result = await resizeSketchbookAllPages(adapter, targetBook, {
+          newWidth: params.newWidth,
+          newHeight: params.newHeight,
+          newDpi: params.newDpi,
+          newResolutionScale: params.newResolutionScale,
+          newSizePreset: params.newSizePreset,
+          mode: params.mode,
+          anchor: params.anchor,
+          onProgress: ({label}) => setResizeProgressLabel(label),
+        });
+
+        setSketchbooks((prev) =>
+          prev.map((b) =>
+            b.id === result.updatedBook.id ? result.updatedBook : b
+          )
+        );
+
+        if (activeBookRef.current?.id === result.updatedBook.id) {
+          const curPageId =
+            activePageRef.current?.id ??
+            result.updatedBook.lastOpenedPageId ??
+            result.updatedBook.pageIds[0];
+          activeBookRef.current = result.updatedBook;
+          setActiveBook(result.updatedBook);
+          if (result.dimensionsChanged && curPageId) {
+            await openSketchbookPage(
+              adapter,
+              result.updatedBook,
+              curPageId,
+              {skipFlushPrevious: true}
+            );
+          }
+        }
+
+        setResizeTargetBookId(null);
+        setResizeProgressLabel(null);
+        showToast(
+          result.dimensionsChanged
+            ? `「${result.updatedBook.title}」を ${result.updatedBook.pageWidth}×${result.updatedBook.pageHeight} (${resolveBookDpi(result.updatedBook)}dpi) へ変更しました`
+            : `「${result.updatedBook.title}」の解像度を ${resolveBookDpi(result.updatedBook)}dpi に更新しました`
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'サイズ・解像度の変更中にエラーが発生しました';
+        setResizeErrorMessage(msg);
+      } finally {
+        setIsResizingBook(false);
+        setResizeProgressLabel(null);
+      }
+    },
+    [isResizingBook, openSketchbookPage, persistBoardMetadata, showToast]
   );
 
   const handleRenameSketchbook = useCallback(
@@ -7020,6 +7141,7 @@ export default function App({
                   bookTitle: activeBook.title,
                   pageWidth: activeBook.pageWidth,
                   pageHeight: activeBook.pageHeight,
+                  dpi: resolveBookDpi(activeBook),
                   currentPageNumber: Math.min(
                     Math.max(1, activeBook.pageIds.length),
                     Math.max(1, activeBook.pageIds.indexOf(activePage.id) + 1)
@@ -7036,6 +7158,8 @@ export default function App({
                     }
                     setShowPageOverview(true);
                   },
+                  onOpenResizeModal: () =>
+                    void handleOpenResizeSketchbook(activeBook.id),
                   onReconnectOsFolder: () => void handleReconnectOsFolder(),
                 }
               : undefined
@@ -7148,6 +7272,7 @@ export default function App({
             onClose={() => setShowBoardDrawer(false)}
             onSelectBook={(id) => void handleSelectSketchbook(id)}
             onCreateBook={(params) => void handleCreateSketchbook(params)}
+            onRequestResizeBook={(id) => void handleOpenResizeSketchbook(id)}
             onRenameBook={(id, title) => void handleRenameSketchbook(id, title)}
             onDeleteBook={(id) => void handleDeleteSketchbook(id)}
             onConnectOsFolder={() => void handleConnectOsFolder()}
@@ -7157,6 +7282,29 @@ export default function App({
             onImportBookArchive={(file) => void handleImportBookArchive(file)}
             onPrintBookPdf={() => void handlePrintBookPdf()}
             onSwitchToInfiniteBoard={() => onSwitchAppMode?.('board')}
+          />
+
+          <SketchbookResizeModal
+            isOpen={Boolean(resizeTargetBookId)}
+            book={
+              resizeTargetBookId
+                ? sketchbooks.find((b) => b.id === resizeTargetBookId) ?? null
+                : null
+            }
+            viewportWidth={viewport.vw}
+            viewportHeight={viewport.vh}
+            isProcessing={isResizingBook}
+            progressLabel={resizeProgressLabel}
+            errorMessage={resizeErrorMessage}
+            onClose={() => {
+              if (!isResizingBook) {
+                setResizeTargetBookId(null);
+                setResizeErrorMessage(null);
+              }
+            }}
+            onConfirmResize={(params) =>
+              void handleConfirmResizeSketchbook(params)
+            }
           />
 
           {activeBook && activePage && (
@@ -7277,6 +7425,9 @@ export default function App({
           layers={activeBoard.layers}
           engine={engineRef.current}
           isBoundedPage={isSketchbook}
+          pageDpi={
+            isSketchbook && activeBook ? resolveBookDpi(activeBook) : undefined
+          }
           onChangeScope={setExportScope}
           onStartCropSelection={handleStartCropSelection}
           onClose={() => setShowExportModal(false)}

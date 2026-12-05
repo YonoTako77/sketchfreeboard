@@ -1,6 +1,5 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
-  ArrowLeftRight,
   BookOpen,
   Check,
   Download,
@@ -11,20 +10,26 @@ import {
   Pencil,
   Plus,
   Printer,
+  Scaling,
   Trash2,
   Unplug,
   Upload,
   X,
 } from 'lucide-react';
 import {
-  MAX_PAGE_DIM,
-  MIN_PAGE_DIM,
+  DEFAULT_SCREEN_DPI,
   SketchbookRecord,
   SketchbookSizePresetId,
   SketchbookStorageStatus,
-  clampPageDimension,
-  getSketchbookSizePresets,
+  clampDpi,
+  computeScaledDevicePageSize,
+  resolveBookDpi,
 } from '../types/sketchbook';
+import {
+  CanvasSizeDraft,
+  CanvasSizeResolutionForm,
+  createInitialCanvasSizeDraft,
+} from './CanvasSizeResolutionForm';
 
 interface SketchbookDrawerProps {
   isOpen: boolean;
@@ -41,7 +46,10 @@ interface SketchbookDrawerProps {
     pageWidth: number;
     pageHeight: number;
     sizePreset: SketchbookSizePresetId;
+    dpi: number;
+    resolutionScale: number;
   }) => void;
+  onRequestResizeBook: (bookId: string) => void;
   onRenameBook: (bookId: string, title: string) => void;
   onDeleteBook: (bookId: string) => void;
   onConnectOsFolder: () => void;
@@ -64,6 +72,7 @@ export const SketchbookDrawer: React.FC<SketchbookDrawerProps> = ({
   onClose,
   onSelectBook,
   onCreateBook,
+  onRequestResizeBook,
   onRenameBook,
   onDeleteBook,
   onConnectOsFolder,
@@ -74,25 +83,41 @@ export const SketchbookDrawer: React.FC<SketchbookDrawerProps> = ({
   onPrintBookPdf,
   onSwitchToInfiniteBoard,
 }) => {
-  const presets = useMemo(
-    () => getSketchbookSizePresets(viewportWidth, viewportHeight),
-    // Refresh device dimensions whenever drawer opens or viewport changes
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [isOpen, viewportWidth, viewportHeight]
-  );
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newTitle, setNewTitle] = useState('');
-  const [selectedPreset, setSelectedPreset] =
-    useState<SketchbookSizePresetId>('device');
-  const [customWidth, setCustomWidth] = useState(presets[0]?.width ?? 1920);
-  const [customHeight, setCustomHeight] = useState(presets[0]?.height ?? 1080);
+  const [sizeDraft, setSizeDraft] = useState<CanvasSizeDraft>(() =>
+    createInitialCanvasSizeDraft({viewportWidth, viewportHeight})
+  );
 
+  // Keep live device dimensions synchronized with viewport changes while preserving multiplier
   useEffect(() => {
-    if (selectedPreset === 'device' && presets[0]) {
-      setCustomWidth(presets[0].width);
-      setCustomHeight(presets[0].height);
-    }
-  }, [presets, selectedPreset]);
+    if (!isOpen) return;
+    setSizeDraft((prev) => {
+      if (prev.sizePreset !== 'device') return prev;
+      const scaled = computeScaledDevicePageSize(
+        viewportWidth,
+        viewportHeight,
+        prev.resolutionScale
+      );
+      if (
+        prev.width === scaled.width &&
+        prev.height === scaled.height &&
+        prev.baseWidth === scaled.baseWidth &&
+        prev.baseHeight === scaled.baseHeight
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        width: scaled.width,
+        height: scaled.height,
+        dpi: clampDpi(Math.round(DEFAULT_SCREEN_DPI * scaled.effectiveScale)),
+        wasClamped: scaled.wasClamped,
+        baseWidth: scaled.baseWidth,
+        baseHeight: scaled.baseHeight,
+      };
+    });
+  }, [isOpen, viewportWidth, viewportHeight]);
 
   const [editingBookId, setEditingBookId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
@@ -104,31 +129,16 @@ export const SketchbookDrawer: React.FC<SketchbookDrawerProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSelectPreset = (presetId: SketchbookSizePresetId) => {
-    setSelectedPreset(presetId);
-    const found = presets.find((p) => p.id === presetId);
-    if (found) {
-      setCustomWidth(found.width);
-      setCustomHeight(found.height);
-    }
-  };
-
-  const handleSwapOrientation = () => {
-    setSelectedPreset('custom');
-    setCustomWidth(customHeight);
-    setCustomHeight(customWidth);
-  };
-
   const handleSubmitCreate = (e: React.FormEvent) => {
     e.preventDefault();
-    const w = clampPageDimension(customWidth);
-    const h = clampPageDimension(customHeight);
     const fallbackTitle = `スケッチブック ${books.length + 1}`;
     onCreateBook({
       title: newTitle.trim() || fallbackTitle,
-      pageWidth: w,
-      pageHeight: h,
-      sizePreset: selectedPreset,
+      pageWidth: sizeDraft.width,
+      pageHeight: sizeDraft.height,
+      sizePreset: sizeDraft.sizePreset,
+      dpi: sizeDraft.dpi,
+      resolutionScale: sizeDraft.resolutionScale,
     });
     setNewTitle('');
     setShowCreateForm(false);
@@ -334,90 +344,19 @@ export const SketchbookDrawer: React.FC<SketchbookDrawerProps> = ({
                   />
                 </div>
 
-                <div>
-                  <span className="block text-[11px] font-medium text-zinc-500 mb-1.5">
-                    用紙サイズ（全ページ共通）
-                  </span>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {presets.map((preset) => {
-                      const active = selectedPreset === preset.id;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          onClick={() => handleSelectPreset(preset.id)}
-                          className={`min-h-[46px] px-2.5 py-1.5 rounded-lg border text-left transition-colors ${
-                            active
-                              ? 'border-zinc-900 bg-zinc-900 text-white'
-                              : 'border-zinc-200 bg-zinc-50/70 text-zinc-800 hover:bg-zinc-100'
-                          }`}
-                        >
-                          <div className="text-xs font-semibold leading-tight">
-                            {preset.label}
-                          </div>
-                          <div
-                            className={`font-mono text-[10px] tabular-nums mt-0.5 ${
-                              active ? 'text-zinc-300' : 'text-zinc-500'
-                            }`}
-                          >
-                            {preset.width}×{preset.height}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Custom Pixel Dimensions + Swap */}
-                <div className="flex items-end gap-1.5">
-                  <div className="flex-1">
-                    <label className="block text-[10px] font-medium text-zinc-500 mb-1">
-                      幅 (px)
-                    </label>
-                    <input
-                      type="number"
-                      min={MIN_PAGE_DIM}
-                      max={MAX_PAGE_DIM}
-                      value={customWidth}
-                      onChange={(e) => {
-                        setSelectedPreset('custom');
-                        setCustomWidth(Number(e.target.value) || MIN_PAGE_DIM);
-                      }}
-                      className="w-full min-h-[36px] rounded-lg border border-zinc-200 px-2 font-mono text-xs tabular-nums focus:outline-none focus:ring-2 focus:ring-zinc-900"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleSwapOrientation}
-                    title="縦横を入れ替え"
-                    aria-label="縦横を入れ替え"
-                    className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border border-zinc-200 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900"
-                  >
-                    <ArrowLeftRight className="w-3.5 h-3.5" />
-                  </button>
-                  <div className="flex-1">
-                    <label className="block text-[10px] font-medium text-zinc-500 mb-1">
-                      高さ (px)
-                    </label>
-                    <input
-                      type="number"
-                      min={MIN_PAGE_DIM}
-                      max={MAX_PAGE_DIM}
-                      value={customHeight}
-                      onChange={(e) => {
-                        setSelectedPreset('custom');
-                        setCustomHeight(Number(e.target.value) || MIN_PAGE_DIM);
-                      }}
-                      className="w-full min-h-[36px] rounded-lg border border-zinc-200 px-2 font-mono text-xs tabular-nums focus:outline-none focus:ring-2 focus:ring-zinc-900"
-                    />
-                  </div>
-                </div>
+                <CanvasSizeResolutionForm
+                  draft={sizeDraft}
+                  viewportWidth={viewportWidth}
+                  viewportHeight={viewportHeight}
+                  compact
+                  onChange={setSizeDraft}
+                />
 
                 <button
                   type="submit"
-                  className="w-full min-h-[40px] rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 transition-colors"
+                  className="w-full min-h-[44px] rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 transition-colors"
                 >
-                  このサイズで作成
+                  このサイズ・解像度で作成
                 </button>
               </form>
             )}
@@ -500,26 +439,44 @@ export const SketchbookDrawer: React.FC<SketchbookDrawerProps> = ({
                               {book.title}
                             </div>
                             <div
-                              className={`flex items-center gap-2 mt-1 font-mono text-[11px] tabular-nums ${
+                              className={`flex flex-wrap items-center gap-x-1.5 gap-y-0.5 mt-1 font-mono text-[10px] tabular-nums ${
                                 isActive ? 'text-zinc-300' : 'text-zinc-500'
                               }`}
                             >
-                              <span>{book.pageIds.length} ページ</span>
-                              <span>·</span>
+                              <span>{book.pageIds.length}P</span>
+                              <span aria-hidden="true">·</span>
                               <span>
                                 {book.pageWidth}×{book.pageHeight}
                               </span>
+                              <span aria-hidden="true">·</span>
+                              <span>{resolveBookDpi(book)}dpi</span>
                             </div>
                           </>
                         )}
                       </div>
 
-                      {/* Edit / Delete Icons */}
+                      {/* Resize / Edit / Delete Icons */}
                       {!isEditing && (
                         <div
                           className="flex items-center gap-0.5 shrink-0"
                           onClick={(e) => e.stopPropagation()}
                         >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onRequestResizeBook(book.id);
+                            }}
+                            title="サイズ・解像度を変更"
+                            aria-label={`${book.title}のサイズ・解像度を変更`}
+                            className={`w-8 h-8 flex items-center justify-center rounded-lg transition-colors ${
+                              isActive
+                                ? 'text-zinc-300 hover:text-white hover:bg-white/10'
+                                : 'text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100'
+                            }`}
+                          >
+                            <Scaling className="w-3.5 h-3.5" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => {

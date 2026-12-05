@@ -17,8 +17,15 @@ export interface PageBounds {
 
 export const MAX_SKETCHBOOK_LAYERS = 50;
 export const MIN_PAGE_DIM = 512;
-export const MAX_PAGE_DIM = 4096;
+export const MAX_PAGE_DIM = 6144;
+export const MIN_DPI = 72;
+export const MAX_DPI = 600;
+export const DEFAULT_PRINT_DPI = 300;
+export const DEFAULT_SCREEN_DPI = 144;
+export const DPI_PRESETS = [72, 150, 300, 350, 600] as const;
+export const RESOLUTION_SCALE_OPTIONS = [1, 1.5, 2, 3] as const;
 export const HIGH_RES_PIXEL_THRESHOLD = 6_000_000;
+export const HEAVY_RES_PIXEL_THRESHOLD = 16_000_000;
 export const HIGH_RES_LAYER_ADVISORY = 30;
 export const HIGH_RES_TILE_ADVISORY_TOUCH = 350;
 export const HIGH_RES_TILE_ADVISORY_DESKTOP = 800;
@@ -29,47 +36,212 @@ export type SketchbookSizePresetId =
   | 'a4-light'
   | 'b5'
   | 'b5-light'
+  | 'postcard'
   | 'wide16x9'
   | 'qhd16x9'
   | 'square'
   | 'custom';
 
+export type SketchbookPresetKind = 'screen' | 'physical';
+
+export type SketchbookResizeMode = 'resample' | 'crop-pad';
+
+export type ResizeAnchor =
+  | 'tl'
+  | 'tc'
+  | 'tr'
+  | 'ml'
+  | 'mc'
+  | 'mr'
+  | 'bl'
+  | 'bc'
+  | 'br';
+
 export interface SketchbookSizePreset {
   id: SketchbookSizePresetId;
   label: string;
+  subLabel: string;
   desc: string;
+  kind: SketchbookPresetKind;
   width: number;
   height: number;
+  widthMm?: number;
+  heightMm?: number;
+  defaultDpi: number;
 }
 
-export function computeDevicePageSize(
+export interface ClampedDimensionsResult {
+  width: number;
+  height: number;
+  wasClamped: boolean;
+  appliedFactor: number;
+}
+
+export interface CanvasLoadEstimate {
+  pixels: number;
+  megapixels: number;
+  tileCols: number;
+  tileRows: number;
+  tilesPerFullLayer: number;
+  estMbPerFullLayer: number;
+  level: 'light' | 'medium' | 'heavy';
+  recommendedMaxLayersTouch: number;
+}
+
+export function clampDpi(dpi: number): number {
+  if (!Number.isFinite(dpi)) return DEFAULT_PRINT_DPI;
+  return Math.max(MIN_DPI, Math.min(MAX_DPI, Math.round(dpi)));
+}
+
+export function clampResolutionScale(scale: number): number {
+  if (!Number.isFinite(scale) || scale <= 0) return 1;
+  return Math.max(0.5, Math.min(4, Math.round(scale * 100) / 100));
+}
+
+export function mmToPixels(mm: number, dpi: number): number {
+  const safeMm = Math.max(10, Number.isFinite(mm) ? mm : 100);
+  const safeDpi = clampDpi(dpi);
+  return Math.round((safeMm / 25.4) * safeDpi);
+}
+
+export function pixelsToMm(px: number, dpi: number): number {
+  const safePx = Math.max(1, Number.isFinite(px) ? px : MIN_PAGE_DIM);
+  const safeDpi = clampDpi(dpi);
+  return Math.round(((safePx / safeDpi) * 25.4) * 10) / 10;
+}
+
+/**
+ * Scales dimensions proportionally when exceeding maxDim so aspect ratio is never distorted.
+ */
+export function fitDimensionsWithinLimits(
+  rawWidth: number,
+  rawHeight: number,
+  minDim = MIN_PAGE_DIM,
+  maxDim = MAX_PAGE_DIM
+): ClampedDimensionsResult {
+  const safeW = Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : 1920;
+  const safeH = Number.isFinite(rawHeight) && rawHeight > 0 ? rawHeight : 1080;
+  const longEdge = Math.max(safeW, safeH);
+  const shortEdge = Math.min(safeW, safeH);
+
+  let appliedFactor = 1;
+  let wasClamped = false;
+
+  if (longEdge > maxDim) {
+    appliedFactor = maxDim / longEdge;
+    wasClamped = true;
+  } else if (shortEdge < minDim) {
+    const upFactor = minDim / shortEdge;
+    if (longEdge * upFactor <= maxDim) {
+      appliedFactor = upFactor;
+    }
+    wasClamped = true;
+  }
+
+  const width = Math.max(
+    minDim,
+    Math.min(maxDim, Math.round(safeW * appliedFactor))
+  );
+  const height = Math.max(
+    minDim,
+    Math.min(maxDim, Math.round(safeH * appliedFactor))
+  );
+
+  return {
+    width,
+    height,
+    wasClamped,
+    appliedFactor,
+  };
+}
+
+export function computeScaledDevicePageSize(
   viewportWidth?: number,
-  viewportHeight?: number
-): PageBounds {
+  viewportHeight?: number,
+  resolutionScale = 1
+): ClampedDimensionsResult & {effectiveScale: number; baseWidth: number; baseHeight: number} {
   const fallbackW =
     typeof window !== 'undefined' ? window.innerWidth || 1280 : 1920;
   const fallbackH =
     typeof window !== 'undefined' ? window.innerHeight || 800 : 1080;
-  const vw = Math.max(320, viewportWidth && viewportWidth > 0 ? viewportWidth : fallbackW);
-  const vh = Math.max(320, viewportHeight && viewportHeight > 0 ? viewportHeight : fallbackH);
+  const vw = Math.max(
+    320,
+    viewportWidth && viewportWidth > 0 ? viewportWidth : fallbackW
+  );
+  const vh = Math.max(
+    320,
+    viewportHeight && viewportHeight > 0 ? viewportHeight : fallbackH
+  );
   const dpr =
     typeof window !== 'undefined'
       ? Math.min(2, Math.max(1.25, window.devicePixelRatio || 1.5))
       : 1;
-  let rawW = vw * dpr;
-  let rawH = vh * dpr;
-  const maxLongEdge = 2560;
-  const longEdge = Math.max(rawW, rawH);
-  if (longEdge > maxLongEdge) {
-    const scale = maxLongEdge / longEdge;
-    rawW *= scale;
-    rawH *= scale;
+  let baseW = vw * dpr;
+  let baseH = vh * dpr;
+  const maxBaseLongEdge = 2560;
+  const baseLongEdge = Math.max(baseW, baseH);
+  if (baseLongEdge > maxBaseLongEdge) {
+    const scale = maxBaseLongEdge / baseLongEdge;
+    baseW *= scale;
+    baseH *= scale;
   }
-  const round1 = (n: number) =>
-    Math.max(MIN_PAGE_DIM, Math.min(MAX_PAGE_DIM, Math.round(n)));
+  const roundedBaseW = Math.max(MIN_PAGE_DIM, Math.round(baseW));
+  const roundedBaseH = Math.max(MIN_PAGE_DIM, Math.round(baseH));
+
+  const safeMult = clampResolutionScale(resolutionScale);
+  const fitted = fitDimensionsWithinLimits(
+    roundedBaseW * safeMult,
+    roundedBaseH * safeMult,
+    MIN_PAGE_DIM,
+    MAX_PAGE_DIM
+  );
+  const effectiveScale =
+    Math.round((fitted.width / Math.max(1, roundedBaseW)) * 100) / 100;
+
   return {
-    width: round1(rawW),
-    height: round1(rawH),
+    ...fitted,
+    effectiveScale,
+    baseWidth: roundedBaseW,
+    baseHeight: roundedBaseH,
+  };
+}
+
+export function computeDevicePageSize(
+  viewportWidth?: number,
+  viewportHeight?: number,
+  resolutionScale = 1
+): PageBounds {
+  const res = computeScaledDevicePageSize(
+    viewportWidth,
+    viewportHeight,
+    resolutionScale
+  );
+  return {
+    width: res.width,
+    height: res.height,
+  };
+}
+
+export function computePhysicalPageSize(
+  widthMm: number,
+  heightMm: number,
+  dpi: number
+): ClampedDimensionsResult & {effectiveDpi: number} {
+  const safeDpi = clampDpi(dpi);
+  const rawW = (widthMm / 25.4) * safeDpi;
+  const rawH = (heightMm / 25.4) * safeDpi;
+  const fitted = fitDimensionsWithinLimits(
+    rawW,
+    rawH,
+    MIN_PAGE_DIM,
+    MAX_PAGE_DIM
+  );
+  const effectiveDpi = clampDpi(
+    Math.round((fitted.width / Math.max(1, widthMm)) * 25.4)
+  );
+  return {
+    ...fitted,
+    effectiveDpi,
   };
 }
 
@@ -77,65 +249,127 @@ export function getSketchbookSizePresets(
   viewportWidth?: number,
   viewportHeight?: number
 ): SketchbookSizePreset[] {
-  const dev = computeDevicePageSize(viewportWidth, viewportHeight);
+  const dev = computeDevicePageSize(viewportWidth, viewportHeight, 1);
   return [
     {
       id: 'device',
       label: '端末サイズ',
+      subLabel: '全面フィット',
       desc: `現在の画面に全面フィット (${dev.width}×${dev.height})`,
+      kind: 'screen',
       width: dev.width,
       height: dev.height,
-    },
-    {
-      id: 'a4-light',
-      label: 'A4 軽快',
-      desc: '日常スケッチ向け A4 比率 (1754×2480)',
-      width: 1754,
-      height: 2480,
+      defaultDpi: DEFAULT_SCREEN_DPI,
     },
     {
       id: 'a4',
-      label: 'A4 高精細',
-      desc: '300dpi 相当の印刷品質 (2480×3508)',
-      width: 2480,
-      height: 3508,
-    },
-    {
-      id: 'b5-light',
-      label: 'B5 ノート',
-      desc: 'コミック・ノート向け軽快サイズ (1516×2144)',
-      width: 1516,
-      height: 2144,
+      label: 'A4',
+      subLabel: '210×297 mm',
+      desc: '印刷・イラスト標準サイズ (210×297mm)',
+      kind: 'physical',
+      width: mmToPixels(210, DEFAULT_PRINT_DPI),
+      height: mmToPixels(297, DEFAULT_PRINT_DPI),
+      widthMm: 210,
+      heightMm: 297,
+      defaultDpi: DEFAULT_PRINT_DPI,
     },
     {
       id: 'b5',
-      label: 'B5 高精細',
-      desc: '300dpi 相当 B5 サイズ (2150×3035)',
-      width: 2150,
-      height: 3035,
+      label: 'B5',
+      subLabel: '182×257 mm',
+      desc: 'ノート・コミック標準サイズ (182×257mm)',
+      kind: 'physical',
+      width: mmToPixels(182, DEFAULT_PRINT_DPI),
+      height: mmToPixels(257, DEFAULT_PRINT_DPI),
+      widthMm: 182,
+      heightMm: 257,
+      defaultDpi: DEFAULT_PRINT_DPI,
+    },
+    {
+      id: 'postcard',
+      label: 'はがき',
+      subLabel: '100×148 mm',
+      desc: 'ポストカード・小型イラスト向け (100×148mm)',
+      kind: 'physical',
+      width: mmToPixels(100, DEFAULT_PRINT_DPI),
+      height: mmToPixels(148, DEFAULT_PRINT_DPI),
+      widthMm: 100,
+      heightMm: 148,
+      defaultDpi: DEFAULT_PRINT_DPI,
     },
     {
       id: 'wide16x9',
-      label: '16:9 HD',
-      desc: '画面共有・絵コンテ向け (1920×1080)',
+      label: '16:9 ワイド',
+      subLabel: '1920×1080 基準',
+      desc: '画面共有・背景・絵コンテ向け (16:9)',
+      kind: 'screen',
       width: 1920,
       height: 1080,
-    },
-    {
-      id: 'qhd16x9',
-      label: '16:9 高精細',
-      desc: 'WQHD 横長キャンバス (2560×1440)',
-      width: 2560,
-      height: 1440,
+      defaultDpi: DEFAULT_SCREEN_DPI,
     },
     {
       id: 'square',
       label: '正方形',
-      desc: 'SNS・アイコン・クロッキー向け (2048×2048)',
+      subLabel: '2048×2048 基準',
+      desc: 'SNS・アイコン・クロッキー向け (1:1)',
+      kind: 'screen',
       width: 2048,
       height: 2048,
+      defaultDpi: DEFAULT_SCREEN_DPI,
     },
   ];
+}
+
+export function computeCanvasLoadEstimate(
+  width: number,
+  height: number
+): CanvasLoadEstimate {
+  const safeW = Math.max(1, Math.round(width));
+  const safeH = Math.max(1, Math.round(height));
+  const pixels = safeW * safeH;
+  const megapixels = Math.round(pixels / 100_000) / 10;
+  const tileCols = Math.ceil(safeW / 512);
+  const tileRows = Math.ceil(safeH / 512);
+  const tilesPerFullLayer = tileCols * tileRows;
+  // Each 512x512 RGBA tile occupies 1 MB of uncompressed canvas backing memory
+  const estMbPerFullLayer = tilesPerFullLayer;
+  const level: CanvasLoadEstimate['level'] =
+    pixels >= HEAVY_RES_PIXEL_THRESHOLD
+      ? 'heavy'
+      : pixels >= HIGH_RES_PIXEL_THRESHOLD
+        ? 'medium'
+        : 'light';
+  const recommendedMaxLayersTouch =
+    level === 'heavy' ? 20 : level === 'medium' ? 30 : MAX_SKETCHBOOK_LAYERS;
+
+  return {
+    pixels,
+    megapixels,
+    tileCols,
+    tileRows,
+    tilesPerFullLayer,
+    estMbPerFullLayer,
+    level,
+    recommendedMaxLayersTouch,
+  };
+}
+
+export function resolveBookDpi(
+  book?: Pick<SketchbookRecord, 'dpi' | 'sizePreset'> | null
+): number {
+  if (book && typeof book.dpi === 'number' && Number.isFinite(book.dpi)) {
+    return clampDpi(book.dpi);
+  }
+  if (
+    book &&
+    (book.sizePreset === 'device' ||
+      book.sizePreset === 'wide16x9' ||
+      book.sizePreset === 'qhd16x9' ||
+      book.sizePreset === 'square')
+  ) {
+    return DEFAULT_SCREEN_DPI;
+  }
+  return DEFAULT_PRINT_DPI;
 }
 
 export interface SketchbookPageRecord {
@@ -155,6 +389,8 @@ export interface SketchbookRecord {
   pageWidth: number;
   pageHeight: number;
   sizePreset: SketchbookSizePresetId;
+  dpi?: number;
+  resolutionScale?: number;
   defaultBackgroundColor: string;
   defaultGrid: BoardGridSettings;
   pageIds: string[];
@@ -219,6 +455,8 @@ export function createNewSketchbook(params: {
   pageWidth: number;
   pageHeight: number;
   sizePreset: SketchbookSizePresetId;
+  dpi?: number;
+  resolutionScale?: number;
   defaultBackgroundColor?: string;
   defaultGrid?: BoardGridSettings;
 }): {book: SketchbookRecord; firstPage: SketchbookPageRecord} {
@@ -233,12 +471,31 @@ export function createNewSketchbook(params: {
     defaultGrid,
   });
 
+  const fitted = fitDimensionsWithinLimits(
+    params.pageWidth,
+    params.pageHeight,
+    MIN_PAGE_DIM,
+    MAX_PAGE_DIM
+  );
+
   const book: SketchbookRecord = {
     id: bookId,
     title: params.title.trim() || 'スケッチブック 1',
-    pageWidth: clampPageDimension(params.pageWidth),
-    pageHeight: clampPageDimension(params.pageHeight),
+    pageWidth: fitted.width,
+    pageHeight: fitted.height,
     sizePreset: params.sizePreset,
+    dpi:
+      params.dpi !== undefined
+        ? clampDpi(params.dpi)
+        : params.sizePreset === 'device' ||
+            params.sizePreset === 'wide16x9' ||
+            params.sizePreset === 'square'
+          ? DEFAULT_SCREEN_DPI
+          : DEFAULT_PRINT_DPI,
+    resolutionScale:
+      params.resolutionScale !== undefined
+        ? clampResolutionScale(params.resolutionScale)
+        : 1,
     defaultBackgroundColor,
     defaultGrid,
     pageIds: [firstPage.id],
@@ -265,12 +522,15 @@ export function normalizeSketchbookPage(
       typeof raw.bookId === 'string' && raw.bookId
         ? raw.bookId
         : fallbackBookId,
-    layers: normalizedLayers.length > 0 ? normalizedLayers : createDefaultLayers(),
+    layers:
+      normalizedLayers.length > 0 ? normalizedLayers : createDefaultLayers(),
     backgroundColor:
       typeof raw.backgroundColor === 'string' && raw.backgroundColor.trim()
         ? raw.backgroundColor
         : DEFAULT_CANVAS_BG,
-    grid: raw.grid ? {...createDefaultGridSettings(), ...raw.grid} : createDefaultGridSettings(),
+    grid: raw.grid
+      ? {...createDefaultGridSettings(), ...raw.grid}
+      : createDefaultGridSettings(),
     thumbnailDataUrl:
       typeof raw.thumbnailDataUrl === 'string'
         ? raw.thumbnailDataUrl
@@ -306,7 +566,7 @@ export function computeFitPageCamera(
     fitZoom = Math.min(availW / safePageW, availH / safePageH);
   }
 
-  const clampedZoom = Math.max(0.12, Math.min(4, fitZoom));
+  const clampedZoom = Math.max(0.05, Math.min(4, fitZoom));
   return {
     x: safePageW * 0.5,
     y: safePageH * 0.5,
@@ -338,8 +598,14 @@ export function clampCameraToPageBounds(
   vh: number
 ): CameraState {
   // Allow comfortable margin around the paper so users can comfortably draw at edges even when rotated
-  const marginX = Math.max(bounds.width * 0.35, (vw * 0.35) / Math.max(0.15, camera.zoom));
-  const marginY = Math.max(bounds.height * 0.35, (vh * 0.35) / Math.max(0.15, camera.zoom));
+  const marginX = Math.max(
+    bounds.width * 0.35,
+    (vw * 0.35) / Math.max(0.06, camera.zoom)
+  );
+  const marginY = Math.max(
+    bounds.height * 0.35,
+    (vh * 0.35) / Math.max(0.06, camera.zoom)
+  );
   const minX = -marginX;
   const maxX = bounds.width + marginX;
   const minY = -marginY;
@@ -361,6 +627,7 @@ export function computeSketchbookMemoryAdvisory(params: {
   const {pageWidth, pageHeight, layerCount, activeTileCount, isTouchDevice} =
     params;
   const pixels = pageWidth * pageHeight;
+  const isHeavyRes = pixels >= HEAVY_RES_PIXEL_THRESHOLD;
   const isHighRes = pixels >= HIGH_RES_PIXEL_THRESHOLD;
   const tileThreshold = isTouchDevice
     ? HIGH_RES_TILE_ADVISORY_TOUCH
@@ -369,6 +636,9 @@ export function computeSketchbookMemoryAdvisory(params: {
   if (activeTileCount >= tileThreshold) {
     const estMb = Math.round(activeTileCount);
     return `描画メモリ目安が約 ${estMb}MB に達しています。動作を軽く保つには不要な層の結合をご検討ください。`;
+  }
+  if (isHeavyRes && layerCount >= (isTouchDevice ? 20 : 25)) {
+    return `超高解像度用紙（${pageWidth}×${pageHeight}）で ${layerCount} 層使用中です。タブレットでは不要な層の結合を推奨します。`;
   }
   if (isHighRes && layerCount >= HIGH_RES_LAYER_ADVISORY) {
     return `高解像度用紙（${pageWidth}×${pageHeight}）で ${layerCount} 層使用中です。端末によっては動作が重くなる場合があります。`;

@@ -14,6 +14,7 @@ import {
   normalizeHistoryLimit,
 } from '../types/board';
 import {PageBounds} from '../types/sketchbook';
+import {injectPngDpi} from './pngDpi';
 import {
   loadBoardTiles,
   makeTileDbKey,
@@ -4729,7 +4730,9 @@ export class InfiniteCanvasEngine {
   }
 
   /**
-   * Exports the full fixed page rect [0..pageWidth, 0..pageHeight] cleanly at native resolution.
+   * Exports the full fixed page rect [0..pageWidth, 0..pageHeight] cleanly at native resolution
+   * (up to 6144px), embedding PNG pHYs DPI metadata when provided and falling back gracefully
+   * if a mobile browser rejects very large backing-store canvas allocations.
    */
   public async exportFullPageImage(params: {
     layers: LayerConfig[];
@@ -4738,55 +4741,143 @@ export class InfiniteCanvasEngine {
     backgroundColor: string;
     grid?: BoardGridSettings;
     includeGrid?: boolean;
-  }): Promise<{blob: Blob; width: number; height: number; previewUrl: string}> {
+    dpi?: number;
+  }): Promise<{
+    blob: Blob;
+    width: number;
+    height: number;
+    previewUrl: string;
+    wasDownscaled?: boolean;
+  }> {
     const page = this.pageBounds;
     if (!page) {
       throw new Error('固定ページモードではありません');
     }
-    const outW = Math.max(1, page.width);
-    const outH = Math.max(1, page.height);
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = outW;
-    outCanvas.height = outH;
-    const ctx = outCanvas.getContext('2d')!;
-
-    if (params.includeBackground || params.format === 'jpeg') {
-      ctx.fillStyle = params.backgroundColor || '#FFFFFF';
-      ctx.fillRect(0, 0, outW, outH);
-    }
-
-    const pageBoundsWorld: WorldBounds = {
-      minX: 0,
-      minY: 0,
-      maxX: outW,
-      maxY: outH,
-    };
-
-    if (params.includeGrid && params.grid?.visible) {
-      this.drawBoardGrid(ctx, pageBoundsWorld, 1, params.grid);
-    }
-
-    const tileRange = getTileRangeForBounds(pageBoundsWorld, 0);
-    for (const layer of params.layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const tileMap = this.layerTiles.get(layer.id);
-      if (!tileMap || tileMap.size === 0) continue;
-      ctx.save();
-      ctx.globalAlpha = layer.opacity;
-      this.drawTileMapSeamless(ctx, tileMap, tileRange, {
-        maxStitchDim: 4096,
-      });
-      ctx.restore();
-    }
-
+    const nativeW = Math.max(1, page.width);
+    const nativeH = Math.max(1, page.height);
     const mime = params.format === 'jpeg' ? 'image/jpeg' : 'image/png';
     const quality = params.format === 'jpeg' ? 0.92 : undefined;
-    const blob = await canvasToBlob(outCanvas, mime, quality);
-    if (!blob) {
+
+    const renderToCanvas = async (
+      targetW: number,
+      targetH: number
+    ): Promise<{blob: Blob; canvas: HTMLCanvasElement} | null> => {
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = targetW;
+      outCanvas.height = targetH;
+      const ctx = outCanvas.getContext('2d');
+      if (!ctx) return null;
+
+      if (params.includeBackground || params.format === 'jpeg') {
+        ctx.fillStyle = params.backgroundColor || '#FFFFFF';
+        ctx.fillRect(0, 0, targetW, targetH);
+      }
+
+      const scaleX = targetW / nativeW;
+      const scaleY = targetH / nativeH;
+      const isNativeOneToOne = targetW === nativeW && targetH === nativeH;
+
+      ctx.save();
+      if (!isNativeOneToOne) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.scale(scaleX, scaleY);
+      }
+
+      const pageBoundsWorld: WorldBounds = {
+        minX: 0,
+        minY: 0,
+        maxX: nativeW,
+        maxY: nativeH,
+      };
+
+      if (params.includeGrid && params.grid?.visible) {
+        this.drawBoardGrid(ctx, pageBoundsWorld, scaleX, params.grid);
+      }
+
+      const tileRange = getTileRangeForBounds(pageBoundsWorld, 0);
+      for (const layer of params.layers) {
+        if (!layer.visible || layer.opacity <= 0) continue;
+        const tileMap = this.layerTiles.get(layer.id);
+        if (!tileMap || tileMap.size === 0) continue;
+        ctx.save();
+        ctx.globalAlpha = layer.opacity;
+        if (isNativeOneToOne) {
+          // Exact integer 1:1 coordinates eliminate subpixel seams and avoid extra full-page stitch RAM
+          for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+            for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+              const tile = tileMap.get(`${tx}:${ty}`);
+              if (!tile) continue;
+              ctx.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+            }
+          }
+        } else {
+          this.drawTileMapSeamless(ctx, tileMap, tileRange, {
+            maxStitchDim: 4096,
+          });
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+
+      const blob = await canvasToBlob(outCanvas, mime, quality);
+      if (!blob || blob.size === 0) return null;
+      return {blob, canvas: outCanvas};
+    };
+
+    let outW = nativeW;
+    let outH = nativeH;
+    let wasDownscaled = false;
+    let rendered = await renderToCanvas(nativeW, nativeH);
+
+    // Graceful mobile Safari fallback if backing-store area exceeds ~16MP
+    if (!rendered && nativeW * nativeH > 16_000_000) {
+      const safeFactor = Math.sqrt(15_500_000 / (nativeW * nativeH));
+      outW = Math.max(512, Math.floor(nativeW * safeFactor));
+      outH = Math.max(512, Math.floor(nativeH * safeFactor));
+      wasDownscaled = true;
+      rendered = await renderToCanvas(outW, outH);
+    }
+
+    if (!rendered) {
       throw new Error('ページ画像の書き出しに失敗しました');
     }
-    const previewUrl = outCanvas.toDataURL(mime, quality);
-    return {blob, width: outW, height: outH, previewUrl};
+
+    let finalBlob = rendered.blob;
+    if (params.format === 'png' && params.dpi && params.dpi > 0) {
+      const effectiveDpi = wasDownscaled
+        ? Math.max(72, Math.round(params.dpi * (outW / nativeW)))
+        : params.dpi;
+      finalBlob = await injectPngDpi(finalBlob, effectiveDpi);
+    }
+
+    // Build a lightweight <=640px preview data URL to avoid holding multi-MB base64 strings in state
+    const maxPreviewEdge = 640;
+    const previewScale = Math.min(1, maxPreviewEdge / Math.max(outW, outH));
+    let previewUrl = '';
+    if (previewScale < 1) {
+      const previewCanvas = document.createElement('canvas');
+      previewCanvas.width = Math.max(16, Math.round(outW * previewScale));
+      previewCanvas.height = Math.max(16, Math.round(outH * previewScale));
+      const pCtx = previewCanvas.getContext('2d');
+      if (pCtx) {
+        pCtx.imageSmoothingEnabled = true;
+        pCtx.imageSmoothingQuality = 'high';
+        pCtx.drawImage(
+          rendered.canvas,
+          0,
+          0,
+          previewCanvas.width,
+          previewCanvas.height
+        );
+        previewUrl = previewCanvas.toDataURL(mime, quality);
+      }
+    }
+    if (!previewUrl) {
+      previewUrl = rendered.canvas.toDataURL(mime, quality);
+    }
+
+    return {blob: finalBlob, width: outW, height: outH, previewUrl, wasDownscaled};
   }
 
   /**

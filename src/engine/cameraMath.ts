@@ -1,7 +1,7 @@
 import {CameraState} from '../types/board';
 
 export const TILE_SIZE = 512;
-export const MIN_ZOOM = 0.12;
+export const MIN_ZOOM = 0.05;
 export const MAX_ZOOM = 12;
 
 export interface Point2D {

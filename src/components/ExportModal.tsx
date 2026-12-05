@@ -23,6 +23,7 @@ interface ExportModalProps {
   layers: LayerConfig[];
   engine: InfiniteCanvasEngine;
   isBoundedPage?: boolean;
+  pageDpi?: number;
   onChangeScope: (scope: ExportScope) => void;
   onStartCropSelection: () => void;
   onClose: () => void;
@@ -42,6 +43,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   layers,
   engine,
   isBoundedPage = false,
+  pageDpi,
   onChangeScope,
   onStartCropSelection,
   onClose,
@@ -55,6 +57,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     width: number;
     height: number;
     blob: Blob;
+    wasDownscaled?: boolean;
   } | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
@@ -79,6 +82,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             backgroundColor,
             grid,
             includeGrid: grid.visible && includeGrid,
+            dpi: pageDpi,
           })
         : engine.exportImage({
             cropRect: scope === 'selection' ? cropRect : null,
@@ -101,6 +105,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             width: res.width,
             height: res.height,
             blob: res.blob,
+            wasDownscaled:
+              'wasDownscaled' in res ? Boolean(res.wasDownscaled) : false,
           });
           setIsGenerating(false);
         }
@@ -117,6 +123,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   }, [
     isOpen,
     isBoundedPage,
+    pageDpi,
     scope,
     cropRect,
     vw,
@@ -305,9 +312,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             {preview && (
               <span className="text-[11px] font-mono tabular-nums text-zinc-500 ml-auto">
                 {preview.width} × {preview.height} px
+                {isBoundedPage && scope === 'viewport' && pageDpi
+                  ? ` · ${pageDpi} dpi`
+                  : ''}
               </span>
             )}
           </div>
+
+          {preview?.wasDownscaled && (
+            <p className="text-[11px] text-amber-700 leading-relaxed">
+              端末ブラウザの画像書き出し上限に合わせて安全な解像度へ自動調整しました。
+            </p>
+          )}
 
           {/* Primary Save Action */}
           <button
