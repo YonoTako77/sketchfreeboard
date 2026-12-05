@@ -1,4 +1,4 @@
-import React, {useRef} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   BookOpen,
   Brush,
@@ -90,7 +90,6 @@ import {
   CUSTOM_BRUSH_ENGINE_META,
   CustomBrushFolder,
   CustomBrushRecord,
-  mapEngineKindToToolType,
   usesCustomStampEngine,
 } from '../types/customBrush';
 import {
@@ -148,6 +147,8 @@ interface UnifiedEdgeDockProps {
   activeCustomBrushId: string | null;
   lastCreativeCustomBrushId: string | null;
   lastEraserCustomBrushId: string | null;
+  lastCreativeWasCustom: boolean;
+  lastEraserWasCustom: boolean;
   activeDockFolderId: string;
   globalPressure: GlobalPressureSettings;
   selectionLayerScope: SelectionLayerScope;
@@ -177,6 +178,8 @@ interface UnifiedEdgeDockProps {
     options?: {preferRememberedCustom?: boolean}
   ) => void;
   onSelectCustomBrush: (brushId: string) => void;
+  onSelectCustomCreativeSlot: () => void;
+  onSelectCustomEraserTab: () => void;
   onSelectDockFolder: (folderId: string) => void;
   onOpenBrushStudio: (mode?: 'editor' | 'organize' | 'import') => void;
   onUpdateBrushSettings: (partial: Partial<BrushSettings>) => void;
@@ -278,6 +281,24 @@ const GradientToolIcon: React.FC<{className?: string}> = ({className}) => (
     <path d="M9.5 19L19 9.5" strokeOpacity="0.2" />
     <circle cx="8" cy="16" r="1.5" fill="currentColor" stroke="none" />
     <circle cx="16" cy="8" r="1.5" fill="none" stroke="currentColor" strokeWidth="1.7" />
+  </svg>
+);
+
+const CustomBrushToolIcon: React.FC<{className?: string}> = ({className}) => (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.9"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <path d="M18.5 3.5a2.1 2.1 0 0 1 2 3.5L12 15.5l-3.5-3.5L17 3.5a2.1 2.1 0 0 1 1.5 0Z" />
+    <path d="M8.5 12c-2.2 0-3.7 1.4-4 3.6-.2 1.3-.8 2.2-1.5 2.9 1.6.5 4.2.5 5.8-.7 1.2-.9 1.7-2.2 1.7-3.3" />
+    <line x1="15.5" y1="18.5" x2="21" y2="18.5" />
+    <line x1="18.25" y1="15.75" x2="18.25" y2="21.25" />
   </svg>
 );
 
@@ -443,6 +464,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   activeCustomBrushId,
   lastCreativeCustomBrushId,
   lastEraserCustomBrushId,
+  lastCreativeWasCustom,
+  lastEraserWasCustom,
   activeDockFolderId,
   globalPressure,
   selectionLayerScope,
@@ -461,6 +484,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onSetActivePopover,
   onSelectTool,
   onSelectCustomBrush,
+  onSelectCustomCreativeSlot,
+  onSelectCustomEraserTab,
   onSelectDockFolder,
   onOpenBrushStudio,
   onUpdateBrushSettings,
@@ -534,27 +559,70 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   const isEraser = activeTool === 'eraser';
   const isSelectTool = activeTool === 'select';
 
-  const rememberedCreativeCustomBrush = lastCreativeCustomBrushId
-    ? creativeCustomBrushes.find(
-        (b) =>
-          b.id === lastCreativeCustomBrushId &&
-          mapEngineKindToToolType(b.engineKind) === lastCreativeTool
-      ) ?? null
-    : null;
+  // Local empty-state view flags when the user opens the Custom slot/tab with 0 registered brushes
+  const [customCreativeEmptyView, setCustomCreativeEmptyView] = useState(false);
+  const [customEraserEmptyView, setCustomEraserEmptyView] = useState(false);
+
+  useEffect(() => {
+    if (
+      activePopover !== 'tool' ||
+      !creativeIsActive ||
+      activeCustomBrushId !== null ||
+      creativeCustomBrushes.length > 0
+    ) {
+      setCustomCreativeEmptyView(false);
+    }
+  }, [
+    activeCustomBrushId,
+    activePopover,
+    creativeCustomBrushes.length,
+    creativeIsActive,
+  ]);
+
+  useEffect(() => {
+    if (
+      activePopover !== 'tool' ||
+      !isEraser ||
+      activeCustomBrushId !== null ||
+      eraserCustomBrushes.length > 0
+    ) {
+      setCustomEraserEmptyView(false);
+    }
+  }, [activeCustomBrushId, activePopover, eraserCustomBrushes.length, isEraser]);
+
+  const rememberedCreativeCustomBrush =
+    lastCreativeWasCustom && lastCreativeCustomBrushId
+      ? creativeCustomBrushes.find((b) => b.id === lastCreativeCustomBrushId) ??
+        null
+      : null;
   const displayedCreativeCustomBrush = creativeIsActive
     ? activeCustomBrush && activeCustomBrush.engineKind !== 'eraser'
       ? activeCustomBrush
       : null
     : rememberedCreativeCustomBrush;
 
-  const rememberedEraserCustomBrush = lastEraserCustomBrushId
-    ? eraserCustomBrushes.find((b) => b.id === lastEraserCustomBrushId) ?? null
-    : null;
+  const rememberedEraserCustomBrush =
+    lastEraserWasCustom && lastEraserCustomBrushId
+      ? eraserCustomBrushes.find((b) => b.id === lastEraserCustomBrushId) ??
+        null
+      : null;
   const displayedEraserCustomBrush = isEraser
     ? activeCustomBrush && activeCustomBrush.engineKind === 'eraser'
       ? activeCustomBrush
       : null
     : rememberedEraserCustomBrush;
+
+  const isCustomCreativeActive =
+    creativeIsActive &&
+    ((activeCustomBrush !== null && activeCustomBrush.engineKind !== 'eraser') ||
+      customCreativeEmptyView);
+  const isCustomEraserActive =
+    isEraser &&
+    ((activeCustomBrush !== null && activeCustomBrush.engineKind === 'eraser') ||
+      customEraserEmptyView);
+  const isCustomEmptyView =
+    (isCustomCreativeActive && creativeCustomBrushes.length === 0) ||
+    (isCustomEraserActive && eraserCustomBrushes.length === 0);
 
   const domainCustomBrushes = isEraser
     ? eraserCustomBrushes
@@ -589,20 +657,24 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   const isAirbrushBlur =
     activeTool === 'spray' &&
     !activeCustomUsesStamp &&
+    !isCustomEmptyView &&
     brushSettings.airbrushMode === 'blur';
-  const isGradientTool = activeTool === 'gradient';
+  const isGradientTool = activeTool === 'gradient' && !isCustomCreativeActive;
   const showBrushSize =
+    !isCustomEmptyView &&
     activeTool !== 'fill' &&
     !isGradientTool &&
     activeTool !== 'hand' &&
     !isEyedropper &&
     !isSelectTool;
   const showOpacity =
+    !isCustomEmptyView &&
     activeTool !== 'hand' &&
     !isGradientTool &&
     !isEyedropper &&
     !isSelectTool;
   const showColor =
+    !isCustomEmptyView &&
     activeTool !== 'eraser' &&
     activeTool !== 'hand' &&
     !isEyedropper &&
@@ -746,11 +818,15 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     ? isEraser
                       ? `消しゴム（カスタム: ${activeCustomBrush.name}）`
                       : `画材・カラー（カスタム: ${activeCustomBrush.name}）`
-                    : isEraser
-                      ? '消しゴムの設定'
-                      : isEyedropper
-                        ? 'スポイトの設定'
-                        : `画材・カラー（${activeCreativeMeta.label}）`}
+                    : isCustomCreativeActive
+                      ? 'カスタムブラシ'
+                      : isCustomEraserActive
+                        ? 'カスタム消しゴム'
+                        : isEraser
+                          ? '消しゴムの設定'
+                          : isEyedropper
+                            ? 'スポイトの設定'
+                            : `画材・カラー（${activeCreativeMeta.label}）`}
                 </span>
                 <button
                   type="button"
@@ -763,19 +839,22 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               </div>
 
               <div className="mt-3 space-y-3.5">
-                {/* 7 Creative, Fill, Gradient & Selection Tools inside unified Tool popover */}
+                {/* 8-Slot Creative Tool Grid (7 Standard Tools + 8th Custom Brush Slot) */}
                 {creativeIsActive && (
                   <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-zinc-100">
                     {CREATIVE_TOOLS.map((tool) => {
                       const Icon = tool.icon;
                       const active =
-                        !activeCustomBrushId && activeTool === tool.id;
+                        !isCustomCreativeActive && activeTool === tool.id;
                       const hint = shortcutHints.tools[tool.id];
                       return (
                         <button
                           key={tool.id}
                           type="button"
-                          onClick={() => onSelectTool(tool.id, true)}
+                          onClick={() => {
+                            setCustomCreativeEmptyView(false);
+                            onSelectTool(tool.id, true);
+                          }}
                           title={hint ? `${tool.label} (${hint})` : tool.label}
                           aria-pressed={active}
                           className={`min-h-[44px] flex flex-col items-center justify-center rounded-lg transition-colors ${
@@ -791,75 +870,157 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                         </button>
                       );
                     })}
+
+                    {/* 8th Slot: Dedicated Custom Brush Button */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (creativeCustomBrushes.length > 0) {
+                          setCustomCreativeEmptyView(false);
+                          onSelectCustomCreativeSlot();
+                        } else {
+                          onSelectCustomCreativeSlot();
+                          setCustomCreativeEmptyView(true);
+                        }
+                      }}
+                      title={
+                        creativeCustomBrushes.length > 0
+                          ? `カスタムブラシ (${creativeCustomBrushes.length}件 · 前回のブラシを自動選択)`
+                          : 'カスタムブラシ（作成・ファイル読込）'
+                      }
+                      aria-pressed={isCustomCreativeActive}
+                      className={`min-h-[44px] flex flex-col items-center justify-center rounded-lg transition-colors ${
+                        isCustomCreativeActive
+                          ? 'bg-zinc-900 text-white shadow-xs'
+                          : 'text-zinc-600 hover:text-zinc-900 hover:bg-white/80'
+                      }`}
+                    >
+                      <CustomBrushToolIcon className="w-4 h-4" />
+                      <span className="text-[10px] leading-none mt-1 font-medium whitespace-nowrap">
+                        カスタム
+                      </span>
+                    </button>
                   </div>
                 )}
 
-                {/* Custom Brush Switcher + Studio Trigger (shown in Brush & Eraser popovers) */}
-                {((creativeIsActive && !isGradientTool) || isEraser) && (
-                  <div className="pt-2.5 border-t border-zinc-100 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-zinc-500">
-                        {isEraser ? 'カスタム消しゴム' : 'カスタムブラシ'}
-                        {(isEraser
-                          ? eraserCustomBrushes.length
-                          : creativeCustomBrushes.length) > 0 && (
-                          <span className="ml-1 font-mono tabular-nums text-zinc-400">
-                            (
+                {/* Eraser Popover: Clean 2-Segment Standard / Custom Switcher */}
+                {isEraser && (
+                  <div
+                    role="group"
+                    aria-label="消しゴムの切替"
+                    className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-zinc-100"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={!isCustomEraserActive}
+                      onClick={() => {
+                        setCustomEraserEmptyView(false);
+                        onSelectTool('eraser', true);
+                      }}
+                      className={`min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                        !isCustomEraserActive
+                          ? 'bg-zinc-900 text-white shadow-xs'
+                          : 'text-zinc-600 hover:text-zinc-900 hover:bg-white/80'
+                      }`}
+                    >
+                      <Eraser className="w-3.5 h-3.5 shrink-0" />
+                      <span>標準</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={isCustomEraserActive}
+                      onClick={() => {
+                        if (eraserCustomBrushes.length > 0) {
+                          setCustomEraserEmptyView(false);
+                          onSelectCustomEraserTab();
+                        } else {
+                          setCustomEraserEmptyView(true);
+                        }
+                      }}
+                      className={`min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                        isCustomEraserActive
+                          ? 'bg-zinc-900 text-white shadow-xs'
+                          : 'text-zinc-600 hover:text-zinc-900 hover:bg-white/80'
+                      }`}
+                    >
+                      <CustomBrushToolIcon className="w-3.5 h-3.5 shrink-0" />
+                      <span>カスタム</span>
+                      {eraserCustomBrushes.length > 0 && (
+                        <span className="font-mono tabular-nums text-[11px] opacity-75">
+                          ({eraserCustomBrushes.length})
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                )}
+
+                {/* Dedicated Custom Brush / Custom Eraser Panel (Only rendered inside Custom view) */}
+                {(isCustomCreativeActive || isCustomEraserActive) && (
+                  <div className="pt-2.5 border-t border-zinc-100 space-y-2.5">
+                    {domainCustomBrushes.length === 0 ? (
+                      <div className="rounded-xl bg-zinc-50 border border-zinc-200/80 p-3.5 space-y-3 text-center">
+                        <div className="space-y-1">
+                          <p className="text-xs font-semibold text-zinc-900">
                             {isEraser
-                              ? eraserCustomBrushes.length
-                              : creativeCustomBrushes.length}
-                            )
-                          </span>
-                        )}
-                      </span>
-                      <div className="flex items-center gap-1">
-                        {!isEraser && creativeCustomBrushes.length === 0 && (
+                              ? 'カスタム消しゴムはまだありません'
+                              : 'カスタムブラシはまだありません'}
+                          </p>
+                          <p className="text-[11px] text-zinc-500 leading-relaxed">
+                            {isEraser
+                              ? '好みの質感やスタンプ形状の消しゴムを作成・読込できます。'
+                              : '自作のブラシ設定や外部ブラシファイル（.abr / .sut / .brush）を追加して使えます。'}
+                          </p>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onOpenBrushStudio('editor')}
+                            className="min-h-[40px] px-3 rounded-xl bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 transition-colors flex items-center justify-center gap-1 whitespace-nowrap"
+                          >
+                            <Plus className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {isEraser ? '消しゴムを作成' : 'ブラシを作成'}
+                            </span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => onOpenBrushStudio('import')}
-                            className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors whitespace-nowrap"
+                            className="min-h-[40px] px-3 rounded-xl bg-white border border-zinc-200 text-zinc-700 text-xs font-medium hover:bg-zinc-100 hover:text-zinc-900 transition-colors flex items-center justify-center whitespace-nowrap"
                           >
                             ファイル読込
                           </button>
-                        )}
-                        {domainCustomBrushes.length >= 2 && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenBrushStudio('organize')}
-                            className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors whitespace-nowrap"
-                          >
-                            一括整理
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onOpenBrushStudio('editor')}
-                          className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-zinc-700 hover:text-zinc-900 hover:bg-zinc-100 transition-colors flex items-center gap-1 whitespace-nowrap"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>追加・管理</span>
-                        </button>
+                        </div>
                       </div>
-                    </div>
-
-                    {isEraser && eraserCustomBrushes.length > 0 && (
-                      <button
-                        type="button"
-                        aria-pressed={!activeCustomBrushId}
-                        onClick={() => onSelectTool('eraser', true)}
-                        className={`w-full min-h-[38px] px-3 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                          !activeCustomBrushId
-                            ? 'border-zinc-900 bg-zinc-900 text-white shadow-xs'
-                            : 'border-zinc-200 bg-zinc-50/80 text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900'
-                        }`}
-                      >
-                        <Eraser className="w-3.5 h-3.5 shrink-0" />
-                        <span>標準消しゴム</span>
-                      </button>
-                    )}
-
-                    {domainCustomBrushes.length > 0 && (
+                    ) : (
                       <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-zinc-500 whitespace-nowrap">
+                            {isEraser ? 'カスタム消しゴム' : 'カスタムブラシ'}
+                            <span className="ml-1 font-mono tabular-nums text-zinc-400">
+                              ({domainCustomBrushes.length})
+                            </span>
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {domainCustomBrushes.length >= 2 && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenBrushStudio('organize')}
+                                className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors whitespace-nowrap"
+                              >
+                                一括整理
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onOpenBrushStudio('editor')}
+                              className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-zinc-700 hover:text-zinc-900 hover:bg-zinc-100 transition-colors flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>追加・管理</span>
+                            </button>
+                          </div>
+                        </div>
+
                         {/* Horizontal Folder Tabs (only rendered when folders contain brushes in this domain) */}
                         {dockRelevantFolders.length > 0 && (
                           <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
@@ -867,7 +1028,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                               type="button"
                               aria-pressed={effectiveDockFolderId === 'all'}
                               onClick={() => onSelectDockFolder('all')}
-                              className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                              className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 ${
                                 effectiveDockFolderId === 'all'
                                   ? 'bg-zinc-900 text-white'
                                   : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-900'
@@ -891,7 +1052,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                                   type="button"
                                   aria-pressed={isTabActive}
                                   onClick={() => onSelectDockFolder(folder.id)}
-                                  className={`min-h-[34px] max-w-[136px] px-2.5 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                                  className={`min-h-[36px] max-w-[136px] px-2.5 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 ${
                                     isTabActive
                                       ? 'bg-zinc-900 text-white'
                                       : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-900'
@@ -914,7 +1075,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                                 onClick={() =>
                                   onSelectDockFolder('uncategorized')
                                 }
-                                className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                                className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 ${
                                   effectiveDockFolderId === 'uncategorized'
                                     ? 'bg-zinc-900 text-white'
                                     : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-900'
@@ -929,7 +1090,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                           </div>
                         )}
 
-                        <div className="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                        <div className="grid grid-cols-2 gap-1.5 max-h-40 overflow-y-auto pr-0.5">
                           {filteredDomainCustomBrushes.map((cb) => {
                             const isSelected = activeCustomBrushId === cb.id;
                             return (
@@ -938,7 +1099,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                                 type="button"
                                 aria-pressed={isSelected}
                                 onClick={() => onSelectCustomBrush(cb.id)}
-                                className={`min-h-[46px] p-1.5 rounded-xl border text-left transition-colors flex flex-col justify-between ${
+                                className={`min-h-[48px] p-1.5 rounded-xl border text-left transition-colors flex flex-col justify-between ${
                                   isSelected
                                     ? 'border-zinc-900 bg-zinc-900 text-white'
                                     : 'border-zinc-200 bg-zinc-50/70 text-zinc-800 hover:bg-zinc-100/80'
@@ -964,41 +1125,43 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                             );
                           })}
                         </div>
-                      </>
-                    )}
 
-                    {activeCustomBrush && (
-                      <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-zinc-500">
-                        <span className="truncate">
-                          {CUSTOM_BRUSH_ENGINE_META.find(
-                            (m) => m.id === activeCustomBrush.engineKind
-                          )?.label ?? activeCustomBrush.engineKind}
-                          {activeCustomUsesStamp && (
-                            <>
-                              {' · '}
-                              <span className="font-mono tabular-nums">
-                                間隔{' '}
-                                {Math.round(
-                                  activeCustomBrush.stamp.spacing * 100
-                                )}
-                                %
-                              </span>
-                            </>
-                          )}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => onOpenBrushStudio('editor')}
-                          className="text-[11px] font-medium text-blue-600 hover:underline whitespace-nowrap shrink-0"
-                        >
-                          詳細調整
-                        </button>
-                      </div>
+                        {activeCustomBrush && (
+                          <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-zinc-500">
+                            <span className="truncate">
+                              {CUSTOM_BRUSH_ENGINE_META.find(
+                                (m) => m.id === activeCustomBrush.engineKind
+                              )?.label ?? activeCustomBrush.engineKind}
+                              {activeCustomUsesStamp && (
+                                <>
+                                  {' · '}
+                                  <span className="font-mono tabular-nums">
+                                    間隔{' '}
+                                    {Math.round(
+                                      activeCustomBrush.stamp.spacing * 100
+                                    )}
+                                    %
+                                  </span>
+                                </>
+                              )}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onOpenBrushStudio('editor')}
+                              className="text-[11px] font-medium text-blue-600 hover:underline whitespace-nowrap shrink-0"
+                            >
+                              詳細調整
+                            </button>
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 )}
 
-                {activeTool === 'pen' && !activeCustomUsesStamp && (
+                {activeTool === 'pen' &&
+                  !activeCustomUsesStamp &&
+                  !isCustomEmptyView && (
                   <div>
                     <span className="block text-[11px] font-medium text-zinc-500 mb-1.5">
                       ペン種別
@@ -1141,7 +1304,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </div>
                 )}
 
-                {activeTool === 'spray' && !activeCustomUsesStamp && (
+                {activeTool === 'spray' &&
+                  !activeCustomUsesStamp &&
+                  !isCustomEmptyView && (
                   <div className="space-y-3">
                     <div>
                       <span className="block text-[11px] font-medium text-zinc-500 mb-1.5">
@@ -1279,7 +1444,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </div>
                 )}
 
-                {activeTool === 'fill' && (
+                {activeTool === 'fill' && !isCustomCreativeActive && (
                   <div className="space-y-2.5">
                     <span className="block text-[11px] font-medium text-zinc-500">
                       塗りつぶしモード
@@ -1367,7 +1532,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   />
                 )}
 
-                {isSelectTool && (
+                {isSelectTool && !isCustomCreativeActive && (
                   <div className="space-y-3">
                     <div className="space-y-2">
                       <span className="block text-[11px] font-medium text-zinc-500">
@@ -1630,7 +1795,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </div>
                 )}
 
-                {activeTool === 'oil' && (
+                {activeTool === 'oil' && !isCustomEmptyView && (
                   <div className="space-y-3 pt-1 border-t border-zinc-100">
                     <div>
                       <div className="flex items-center justify-between text-xs mb-1.5">
@@ -2960,7 +3125,11 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 : 'text-zinc-700 hover:text-zinc-900 hover:bg-zinc-100'
             }`}
           >
-            <ActiveCreativeIcon className="w-[18px] h-[18px]" />
+            {displayedCreativeCustomBrush ? (
+              <CustomBrushToolIcon className="w-[18px] h-[18px]" />
+            ) : (
+              <ActiveCreativeIcon className="w-[18px] h-[18px]" />
+            )}
             <span className="text-[8.5px] leading-none mt-0.5 font-medium tracking-tighter max-w-full px-0.5 truncate">
               {displayedCreativeCustomBrush
                 ? displayedCreativeCustomBrush.name

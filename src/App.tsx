@@ -611,6 +611,8 @@ export default function App({
   const [lastEraserCustomBrushId, setLastEraserCustomBrushId] = useState<
     string | null
   >(null);
+  const [lastCreativeWasCustom, setLastCreativeWasCustom] = useState(false);
+  const [lastEraserWasCustom, setLastEraserWasCustom] = useState(false);
   const [activeDockFolderId, setActiveDockFolderId] = useState<string>(() => {
     try {
       return (
@@ -783,6 +785,10 @@ export default function App({
   lastCreativeCustomBrushIdRef.current = lastCreativeCustomBrushId;
   const lastEraserCustomBrushIdRef = useRef(lastEraserCustomBrushId);
   lastEraserCustomBrushIdRef.current = lastEraserCustomBrushId;
+  const lastCreativeWasCustomRef = useRef(lastCreativeWasCustom);
+  lastCreativeWasCustomRef.current = lastCreativeWasCustom;
+  const lastEraserWasCustomRef = useRef(lastEraserWasCustom);
+  lastEraserWasCustomRef.current = lastEraserWasCustom;
   const globalPressureRef = useRef(globalPressure);
   globalPressureRef.current = globalPressure;
   const viewportRef = useRef(viewport);
@@ -2234,6 +2240,8 @@ export default function App({
         ) {
           lastCreativeCustomBrushIdRef.current = null;
           setLastCreativeCustomBrushId(null);
+          lastCreativeWasCustomRef.current = false;
+          setLastCreativeWasCustom(false);
         }
         if (
           lastEraserCustomBrushIdRef.current &&
@@ -2245,6 +2253,8 @@ export default function App({
         ) {
           lastEraserCustomBrushIdRef.current = null;
           setLastEraserCustomBrushId(null);
+          lastEraserWasCustomRef.current = false;
+          setLastEraserWasCustom(false);
         }
         for (const b of refreshedBrushes) {
           void brushAssetCacheRef.current.ensureLoaded(b);
@@ -4422,11 +4432,14 @@ export default function App({
       options?: {preferRememberedCustom?: boolean}
     ) => {
       const preferRememberedCustom = options?.preferRememberedCustom ?? false;
-      const isDrawingTool =
+      const isCreativeDomainTool =
         tool === 'pen' ||
         tool === 'watercolor' ||
         tool === 'oil' ||
-        tool === 'spray';
+        tool === 'spray' ||
+        tool === 'fill' ||
+        tool === 'gradient' ||
+        tool === 'select';
 
       if (tool !== 'select' && transformSessionRef.current) {
         clearImageQueue();
@@ -4434,13 +4447,20 @@ export default function App({
       }
 
       if (preferRememberedCustom) {
-        if (tool === 'eraser' && lastEraserCustomBrushIdRef.current) {
+        if (
+          tool === 'eraser' &&
+          lastEraserWasCustomRef.current &&
+          lastEraserCustomBrushIdRef.current
+        ) {
           const rememberedEraser = customBrushesRef.current.find(
             (b) =>
               b.id === lastEraserCustomBrushIdRef.current &&
               b.engineKind === 'eraser'
           );
           if (rememberedEraser) {
+            if (activeGradientDraftRef.current) {
+              commitActiveGradientDraft(true);
+            }
             activeCustomBrushIdRef.current = rememberedEraser.id;
             setActiveCustomBrushId(rememberedEraser.id);
             setActiveTool('eraser');
@@ -4459,61 +4479,67 @@ export default function App({
           }
           lastEraserCustomBrushIdRef.current = null;
           setLastEraserCustomBrushId(null);
-        } else if (isDrawingTool && lastCreativeCustomBrushIdRef.current) {
+          lastEraserWasCustomRef.current = false;
+          setLastEraserWasCustom(false);
+        } else if (
+          isCreativeDomainTool &&
+          lastCreativeWasCustomRef.current &&
+          lastCreativeCustomBrushIdRef.current
+        ) {
           const rememberedCreative = customBrushesRef.current.find(
             (b) =>
               b.id === lastCreativeCustomBrushIdRef.current &&
               b.engineKind !== 'eraser'
           );
           if (rememberedCreative) {
+            if (activeGradientDraftRef.current) {
+              commitActiveGradientDraft(true);
+            }
             const mappedTool = mapEngineKindToToolType(
               rememberedCreative.engineKind
             );
-            if (mappedTool === tool) {
-              activeCustomBrushIdRef.current = rememberedCreative.id;
-              setActiveCustomBrushId(rememberedCreative.id);
-              setActiveTool(mappedTool);
-              if (
-                mappedTool === 'pen' ||
-                mappedTool === 'watercolor' ||
-                mappedTool === 'oil' ||
-                mappedTool === 'spray'
-              ) {
-                lastColorToolRef.current = mappedTool;
-                setLastCreativeTool(mappedTool);
-              }
-              setBrushSettings((prev) => {
-                const next = applyCustomBrushToSettings(
-                  prev,
-                  rememberedCreative
-                );
-                brushSettingsRef.current = next;
-                return next;
-              });
-              void brushAssetCacheRef.current.ensureLoaded(rememberedCreative);
-              if (keepPopoverOpen) {
-                setActivePopover('tool');
-              } else {
-                setActivePopover((prev) => (prev !== null ? 'tool' : null));
-              }
-              return;
+            activeCustomBrushIdRef.current = rememberedCreative.id;
+            setActiveCustomBrushId(rememberedCreative.id);
+            setActiveTool(mappedTool);
+            if (
+              mappedTool === 'pen' ||
+              mappedTool === 'watercolor' ||
+              mappedTool === 'oil' ||
+              mappedTool === 'spray'
+            ) {
+              lastColorToolRef.current = mappedTool;
+              setLastCreativeTool(mappedTool);
             }
-            // Different drawing family shortcut (e.g. W while remembered custom is Pen) -> switch to standard target tool
-            lastCreativeCustomBrushIdRef.current = null;
-            setLastCreativeCustomBrushId(null);
-          } else {
-            lastCreativeCustomBrushIdRef.current = null;
-            setLastCreativeCustomBrushId(null);
+            setBrushSettings((prev) => {
+              const next = applyCustomBrushToSettings(
+                prev,
+                rememberedCreative
+              );
+              brushSettingsRef.current = next;
+              return next;
+            });
+            void brushAssetCacheRef.current.ensureLoaded(rememberedCreative);
+            if (keepPopoverOpen) {
+              setActivePopover('tool');
+            } else {
+              setActivePopover((prev) => (prev !== null ? 'tool' : null));
+            }
+            return;
           }
-        }
-      } else {
-        // Explicit standard tool selection (e.g. from Tool Popover) clears that domain's custom recall slot
-        if (isDrawingTool) {
           lastCreativeCustomBrushIdRef.current = null;
           setLastCreativeCustomBrushId(null);
+          lastCreativeWasCustomRef.current = false;
+          setLastCreativeWasCustom(false);
+        }
+      } else {
+        // Explicit standard tool selection marks dock-return mode as standard
+        // while keeping lastCreativeCustomBrushId / lastEraserCustomBrushId intact for the Custom slot
+        if (isCreativeDomainTool) {
+          lastCreativeWasCustomRef.current = false;
+          setLastCreativeWasCustom(false);
         } else if (tool === 'eraser') {
-          lastEraserCustomBrushIdRef.current = null;
-          setLastEraserCustomBrushId(null);
+          lastEraserWasCustomRef.current = false;
+          setLastEraserWasCustom(false);
         }
       }
 
@@ -4523,15 +4549,7 @@ export default function App({
         commitActiveGradientDraft(true);
       }
       setActiveTool(tool);
-      if (
-        tool === 'pen' ||
-        tool === 'watercolor' ||
-        tool === 'oil' ||
-        tool === 'spray' ||
-        tool === 'fill' ||
-        tool === 'gradient' ||
-        tool === 'select'
-      ) {
+      if (isCreativeDomainTool) {
         if (tool !== 'select') {
           lastColorToolRef.current = tool;
         }
@@ -4614,6 +4632,8 @@ export default function App({
       if (mappedTool === 'eraser') {
         lastEraserCustomBrushIdRef.current = brush.id;
         setLastEraserCustomBrushId(brush.id);
+        lastEraserWasCustomRef.current = true;
+        setLastEraserWasCustom(true);
       } else if (
         mappedTool === 'pen' ||
         mappedTool === 'watercolor' ||
@@ -4622,6 +4642,8 @@ export default function App({
       ) {
         lastCreativeCustomBrushIdRef.current = brush.id;
         setLastCreativeCustomBrushId(brush.id);
+        lastCreativeWasCustomRef.current = true;
+        setLastCreativeWasCustom(true);
         lastColorToolRef.current = mappedTool;
         setLastCreativeTool(mappedTool);
       }
@@ -4633,8 +4655,46 @@ export default function App({
       });
       void brushAssetCacheRef.current.ensureLoaded(brush);
     },
-    [clearImageQueue, commitActiveTransform]
+    [clearImageQueue, commitActiveGradientDraft, commitActiveTransform]
   );
+
+  const handleSelectCustomCreativeSlot = useCallback(() => {
+    const creativeList = customBrushesRef.current.filter(
+      (b) => b.engineKind !== 'eraser'
+    );
+    if (creativeList.length === 0) {
+      if (transformSessionRef.current) {
+        clearImageQueue();
+        commitActiveTransform();
+      }
+      if (activeGradientDraftRef.current) {
+        commitActiveGradientDraft(true);
+      }
+      return;
+    }
+    const remembered = lastCreativeCustomBrushIdRef.current
+      ? creativeList.find((b) => b.id === lastCreativeCustomBrushIdRef.current)
+      : null;
+    const target = remembered ?? creativeList[0];
+    handleSelectCustomBrush(target.id);
+  }, [
+    clearImageQueue,
+    commitActiveGradientDraft,
+    commitActiveTransform,
+    handleSelectCustomBrush,
+  ]);
+
+  const handleSelectCustomEraserTab = useCallback(() => {
+    const eraserList = customBrushesRef.current.filter(
+      (b) => b.engineKind === 'eraser'
+    );
+    if (eraserList.length === 0) return;
+    const remembered = lastEraserCustomBrushIdRef.current
+      ? eraserList.find((b) => b.id === lastEraserCustomBrushIdRef.current)
+      : null;
+    const target = remembered ?? eraserList[0];
+    handleSelectCustomBrush(target.id);
+  }, [handleSelectCustomBrush]);
 
   const handleSaveCustomBrush = useCallback(
     async (brush: CustomBrushRecord, assets?: CustomBrushRuntimeAssets) => {
@@ -4667,6 +4727,8 @@ export default function App({
       ) {
         lastCreativeCustomBrushIdRef.current = null;
         setLastCreativeCustomBrushId(null);
+        lastCreativeWasCustomRef.current = false;
+        setLastCreativeWasCustom(false);
         lastEraserCustomBrushIdRef.current = brush.id;
         setLastEraserCustomBrushId(brush.id);
       } else if (
@@ -4675,17 +4737,24 @@ export default function App({
       ) {
         lastEraserCustomBrushIdRef.current = null;
         setLastEraserCustomBrushId(null);
+        lastEraserWasCustomRef.current = false;
+        setLastEraserWasCustom(false);
         lastCreativeCustomBrushIdRef.current = brush.id;
         setLastCreativeCustomBrushId(brush.id);
       }
       if (activeCustomBrushIdRef.current === brush.id) {
         setActiveTool(mappedTool);
-        if (
+        if (mappedTool === 'eraser') {
+          lastEraserWasCustomRef.current = true;
+          setLastEraserWasCustom(true);
+        } else if (
           mappedTool === 'pen' ||
           mappedTool === 'watercolor' ||
           mappedTool === 'oil' ||
           mappedTool === 'spray'
         ) {
+          lastCreativeWasCustomRef.current = true;
+          setLastCreativeWasCustom(true);
           lastColorToolRef.current = mappedTool;
           setLastCreativeTool(mappedTool);
         }
@@ -4743,10 +4812,14 @@ export default function App({
       if (lastCreativeCustomBrushIdRef.current === brushId) {
         lastCreativeCustomBrushIdRef.current = null;
         setLastCreativeCustomBrushId(null);
+        lastCreativeWasCustomRef.current = false;
+        setLastCreativeWasCustom(false);
       }
       if (lastEraserCustomBrushIdRef.current === brushId) {
         lastEraserCustomBrushIdRef.current = null;
         setLastEraserCustomBrushId(null);
+        lastEraserWasCustomRef.current = false;
+        setLastEraserWasCustom(false);
       }
     },
     []
@@ -4840,6 +4913,8 @@ export default function App({
         ) {
           lastCreativeCustomBrushIdRef.current = null;
           setLastCreativeCustomBrushId(null);
+          lastCreativeWasCustomRef.current = false;
+          setLastCreativeWasCustom(false);
         }
         if (
           lastEraserCustomBrushIdRef.current &&
@@ -4847,6 +4922,8 @@ export default function App({
         ) {
           lastEraserCustomBrushIdRef.current = null;
           setLastEraserCustomBrushId(null);
+          lastEraserWasCustomRef.current = false;
+          setLastEraserWasCustom(false);
         }
         if (!silent) {
           showToast('フォルダと中のブラシを削除しました');
@@ -4957,6 +5034,8 @@ export default function App({
       ) {
         lastCreativeCustomBrushIdRef.current = null;
         setLastCreativeCustomBrushId(null);
+        lastCreativeWasCustomRef.current = false;
+        setLastCreativeWasCustom(false);
       }
       if (
         lastEraserCustomBrushIdRef.current &&
@@ -4964,6 +5043,8 @@ export default function App({
       ) {
         lastEraserCustomBrushIdRef.current = null;
         setLastEraserCustomBrushId(null);
+        lastEraserWasCustomRef.current = false;
+        setLastEraserWasCustom(false);
       }
       showToast(`${removeSet.size} 本のカスタムブラシを削除しました`);
     },
@@ -5011,10 +5092,12 @@ export default function App({
             ) ?? null
           : null;
         const shouldRestoreCustom =
-          rememberedCreative !== null &&
-          mapEngineKindToToolType(rememberedCreative.engineKind) === returnTool;
+          lastCreativeWasCustomRef.current && rememberedCreative !== null;
 
         if (shouldRestoreCustom && rememberedCreative) {
+          const mappedTool = mapEngineKindToToolType(
+            rememberedCreative.engineKind
+          );
           activeCustomBrushIdRef.current = rememberedCreative.id;
           setActiveCustomBrushId(rememberedCreative.id);
           setBrushSettings((prev) => {
@@ -5025,9 +5108,11 @@ export default function App({
             brushSettingsRef.current = next;
             return next;
           });
-          setActiveTool(returnTool);
+          setActiveTool(mappedTool);
           void brushAssetCacheRef.current.ensureLoaded(rememberedCreative);
         } else {
+          activeCustomBrushIdRef.current = null;
+          setActiveCustomBrushId(null);
           const returnKey = getBrushProfileKey(
             returnTool,
             brushSettingsRef.current.penVariant
@@ -5878,16 +5963,16 @@ export default function App({
       // 8) Drawing & Selection tools
       if (matchesKeyBinding(e, map.toolPen)) {
         e.preventDefault();
-        handleSelectTool('pen', false, {preferRememberedCustom: true});
+        handleSelectTool('pen');
       } else if (matchesKeyBinding(e, map.toolWatercolor)) {
         e.preventDefault();
-        handleSelectTool('watercolor', false, {preferRememberedCustom: true});
+        handleSelectTool('watercolor');
       } else if (matchesKeyBinding(e, map.toolOil)) {
         e.preventDefault();
-        handleSelectTool('oil', false, {preferRememberedCustom: true});
+        handleSelectTool('oil');
       } else if (matchesKeyBinding(e, map.toolSpray)) {
         e.preventDefault();
-        handleSelectTool('spray', false, {preferRememberedCustom: true});
+        handleSelectTool('spray');
       } else if (matchesKeyBinding(e, map.toolFill)) {
         e.preventDefault();
         handleSelectTool('fill');
@@ -7799,6 +7884,8 @@ export default function App({
           activeCustomBrushId={activeCustomBrushId}
           lastCreativeCustomBrushId={lastCreativeCustomBrushId}
           lastEraserCustomBrushId={lastEraserCustomBrushId}
+          lastCreativeWasCustom={lastCreativeWasCustom}
+          lastEraserWasCustom={lastEraserWasCustom}
           activeDockFolderId={activeDockFolderId}
           globalPressure={globalPressure}
           selectionLayerScope={selectionLayerScope}
@@ -7820,6 +7907,8 @@ export default function App({
           onSetActivePopover={setActivePopover}
           onSelectTool={handleSelectTool}
           onSelectCustomBrush={handleSelectCustomBrush}
+          onSelectCustomCreativeSlot={handleSelectCustomCreativeSlot}
+          onSelectCustomEraserTab={handleSelectCustomEraserTab}
           onSelectDockFolder={handleSelectDockFolder}
           onOpenBrushStudio={(mode = 'editor') => {
             setBrushStudioInitialMode(mode);
