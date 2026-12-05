@@ -22,6 +22,7 @@ interface ExportModalProps {
   camera: CameraState;
   layers: LayerConfig[];
   engine: InfiniteCanvasEngine;
+  isBoundedPage?: boolean;
   onChangeScope: (scope: ExportScope) => void;
   onStartCropSelection: () => void;
   onClose: () => void;
@@ -40,6 +41,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   camera,
   layers,
   engine,
+  isBoundedPage = false,
   onChangeScope,
   onStartCropSelection,
   onClose,
@@ -68,19 +70,30 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     let cancelled = false;
     setIsGenerating(true);
 
-    void engine
-      .exportImage({
-        cropRect: scope === 'selection' ? cropRect : null,
-        vw,
-        vh,
-        camera,
-        layers,
-        format,
-        includeBackground: format === 'jpeg' ? true : includeBackground,
-        backgroundColor,
-        grid,
-        includeGrid: grid.visible && includeGrid,
-      })
+    const exportPromise =
+      isBoundedPage && scope === 'viewport'
+        ? engine.exportFullPageImage({
+            layers,
+            format,
+            includeBackground: format === 'jpeg' ? true : includeBackground,
+            backgroundColor,
+            grid,
+            includeGrid: grid.visible && includeGrid,
+          })
+        : engine.exportImage({
+            cropRect: scope === 'selection' ? cropRect : null,
+            vw,
+            vh,
+            camera,
+            layers,
+            format,
+            includeBackground: format === 'jpeg' ? true : includeBackground,
+            backgroundColor,
+            grid,
+            includeGrid: grid.visible && includeGrid,
+          });
+
+    void exportPromise
       .then((res) => {
         if (!cancelled) {
           setPreview({
@@ -103,6 +116,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     };
   }, [
     isOpen,
+    isBoundedPage,
     scope,
     cropRect,
     vw,
@@ -124,7 +138,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     const ext = format === 'jpeg' ? 'jpg' : 'png';
     const safeName =
       boardTitle.replace(/[\\/:*?"<>|]/g, '_').trim() || 'shiroboard';
-    const suffix = scope === 'selection' ? '_selection' : '_view';
+    const suffix =
+      scope === 'selection'
+        ? '_selection'
+        : isBoundedPage
+          ? '_page'
+          : '_view';
     const url = URL.createObjectURL(preview.blob);
     const a = document.createElement('a');
     a.href = url;
@@ -134,7 +153,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     document.body.removeChild(a);
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     onExportComplete(
-      `${scope === 'selection' ? '選択範囲' : '表示範囲'}を${ext.toUpperCase()}で保存しました`
+      `${scope === 'selection' ? '選択範囲' : isBoundedPage ? 'ページ全体' : '表示範囲'}を${ext.toUpperCase()}で保存しました`
     );
     onClose();
   };
@@ -178,7 +197,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               }`}
             >
               <Monitor className="w-4 h-4 shrink-0" />
-              <span>端末の表示範囲</span>
+              <span>{isBoundedPage ? '用紙全体（原寸）' : '端末の表示範囲'}</span>
             </button>
 
             <button

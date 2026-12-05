@@ -1,5 +1,6 @@
 import React, {useRef} from 'react';
 import {
+  BookOpen,
   Brush,
   Check,
   ChevronDown,
@@ -17,6 +18,7 @@ import {
   FlipHorizontal2,
   FolderOpen,
   Hand,
+  Infinity as InfinityIcon,
   Keyboard,
   Lasso,
   Layers,
@@ -88,8 +90,15 @@ import {
   mapEngineKindToToolType,
   usesCustomStampEngine,
 } from '../types/customBrush';
+import {AppMode} from '../types/sketchbook';
 
 interface UnifiedEdgeDockProps {
+  appMode?: AppMode;
+  maxLayers?: number;
+  memoryAdvisory?: string | null;
+  storageLabel?: string;
+  onMergeLayerDown?: (id: LayerId) => void;
+  onSwitchAppMode?: (mode: AppMode) => void;
   dockPosition: DockPosition;
   isCollapsed: boolean;
   isActivelyDrawing: boolean;
@@ -346,6 +355,12 @@ function isCreativeTool(tool: ToolType): tool is CreativeToolType {
 }
 
 export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
+  appMode = 'board',
+  maxLayers,
+  memoryAdvisory,
+  storageLabel,
+  onMergeLayerDown,
+  onSwitchAppMode,
   dockPosition,
   isCollapsed,
   isActivelyDrawing,
@@ -1950,6 +1965,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               onDropImagesOnLayer={onDropImagesOnLayer}
               onChangeBackgroundColor={onChangeBackgroundColor}
               onUpdateGrid={onUpdateBoardGrid}
+              maxLayers={maxLayers}
+              memoryAdvisory={memoryAdvisory}
+              onMergeLayerDown={onMergeLayerDown}
               onClose={() => onSetActivePopover(null)}
             />
           )}
@@ -2468,11 +2486,15 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   className="w-full min-h-[34px] flex items-center justify-center gap-1.5 rounded-xl bg-zinc-100 text-[11px] font-medium text-zinc-700 hover:bg-zinc-200/80 transition-colors"
                 >
                   <Compass className="w-3.5 h-3.5" />
-                  <span>原点・拡大・角度をリセット</span>
+                  <span>
+                    {appMode === 'sketchbook'
+                      ? '用紙を画面にフィット'
+                      : '原点・拡大・角度をリセット'}
+                  </span>
                 </button>
               </div>
 
-              {/* Boards & Image Export */}
+              {/* Boards / Sketchbooks & Image Export */}
               <div className="space-y-1.5 pt-2.5 border-t border-zinc-100">
                 <button
                   type="button"
@@ -2484,7 +2506,11 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 >
                   <span className="flex items-center gap-2">
                     <Download className="w-4 h-4 shrink-0" />
-                    <span>画像を保存（表示／選択範囲）</span>
+                    <span>
+                      {appMode === 'sketchbook'
+                        ? 'このページを画像保存'
+                        : '画像を保存（表示／選択範囲）'}
+                    </span>
                   </span>
                   <span className="font-mono text-[10px] text-zinc-300">
                     {shortcutHints.exportImage}
@@ -2497,23 +2523,65 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     onSetActivePopover(null);
                     onOpenBoardDrawer();
                   }}
-                  className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                  className="w-full min-h-[38px] px-3 flex items-center justify-between gap-2 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
                 >
-                  <FolderOpen className="w-4 h-4 text-zinc-600 shrink-0" />
-                  <span>ボード一覧・切替</span>
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    {appMode === 'sketchbook' ? (
+                      <BookOpen className="w-4 h-4 text-zinc-600 shrink-0" />
+                    ) : (
+                      <FolderOpen className="w-4 h-4 text-zinc-600 shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {appMode === 'sketchbook'
+                        ? '冊子一覧・OS保存先設定'
+                        : 'ボード一覧・切替'}
+                    </span>
+                  </span>
+                  {appMode === 'sketchbook' && storageLabel && (
+                    <span className="text-[10px] font-mono text-zinc-400 truncate max-w-[90px]">
+                      {storageLabel.replace('OSフォルダ直結: ', '')}
+                    </span>
+                  )}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSetActivePopover(null);
-                    onOpenDataTransfer();
-                  }}
-                  className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
-                >
-                  <FileArchive className="w-4 h-4 text-zinc-600 shrink-0" />
-                  <span>データ移行・バックアップ</span>
-                </button>
+                {appMode === 'board' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetActivePopover(null);
+                      onOpenDataTransfer();
+                    }}
+                    className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                  >
+                    <FileArchive className="w-4 h-4 text-zinc-600 shrink-0" />
+                    <span>データ移行・バックアップ</span>
+                  </button>
+                )}
+
+                {onSwitchAppMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetActivePopover(null);
+                      onSwitchAppMode(
+                        appMode === 'sketchbook' ? 'board' : 'sketchbook'
+                      );
+                    }}
+                    className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                  >
+                    {appMode === 'sketchbook' ? (
+                      <>
+                        <InfinityIcon className="w-4 h-4 text-zinc-600 shrink-0" />
+                        <span>無限ボード版（ShiroBoard）へ切替</span>
+                      </>
+                    ) : (
+                      <>
+                        <BookOpen className="w-4 h-4 text-zinc-600 shrink-0" />
+                        <span>スケッチブック版（ShiroBook）を開く</span>
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
 
               {/* Touch Device Stylus-Only Mode Switch (synced with dock button) */}

@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   AlignJustify,
   ArrowDown,
+  ArrowDownToLine,
   ArrowUp,
   Check,
   Eye,
@@ -90,6 +91,9 @@ interface LayerPanelProps {
   onDropImagesOnLayer: (id: LayerId, files: FileList) => void;
   onChangeBackgroundColor: (color: string) => void;
   onUpdateGrid: (partial: Partial<BoardGridSettings>) => void;
+  maxLayers?: number;
+  memoryAdvisory?: string | null;
+  onMergeLayerDown?: (id: LayerId) => void;
   onClose?: () => void;
 }
 
@@ -113,6 +117,9 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   onDropImagesOnLayer,
   onChangeBackgroundColor,
   onUpdateGrid,
+  maxLayers,
+  memoryAdvisory,
+  onMergeLayerDown,
   onClose,
 }) => {
   const [editingId, setEditingId] = useState<LayerId | null>(null);
@@ -123,6 +130,8 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   const [dragOverLayerId, setDragOverLayerId] = useState<LayerId | null>(null);
   const [dragUi, setDragUi] = useState<DragUiState | null>(null);
 
+  const effectiveMaxLayers = maxLayers ?? MAX_LAYERS;
+
   // Display top-to-bottom: Top layer (N) -> ... -> Bottom layer (1)
   const orderedLayers = [...layers].reverse();
   const activeLayer =
@@ -130,10 +139,16 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   const activeLayerIdx = layers.findIndex((l) => l.id === activeLayer.id);
   const activeLayerEditable = isLayerEditable(activeLayer);
   const isActiveLocked = Boolean(activeLayer.locked);
-  const canAddLayer = layers.length < MAX_LAYERS;
+  const canAddLayer = layers.length < effectiveMaxLayers;
   const canMoveUp =
     !isActiveLocked && activeLayerIdx >= 0 && activeLayerIdx < layers.length - 1;
   const canMoveDown = !isActiveLocked && activeLayerIdx > 0;
+  const lowerLayer = activeLayerIdx > 0 ? layers[activeLayerIdx - 1] : null;
+  const canMergeDown =
+    Boolean(onMergeLayerDown) &&
+    !isActiveLocked &&
+    lowerLayer !== null &&
+    !lowerLayer.locked;
   const canDeleteActive =
     layers.length > MIN_LAYERS && !isActiveLocked;
   const deleteTargetLayer = deleteConfirmLayerId
@@ -454,7 +469,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
               レイヤー
             </h2>
             <span className="text-[11px] font-mono tabular-nums text-zinc-500">
-              {layers.length} / {MAX_LAYERS}
+              {layers.length} / {effectiveMaxLayers}
             </span>
           </div>
           <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
@@ -469,7 +484,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
             title={
               canAddLayer
                 ? '新しいレイヤーを上に追加'
-                : `レイヤーは最大 ${MAX_LAYERS} 枚までです`
+                : `レイヤーは最大 ${effectiveMaxLayers} 枚までです`
             }
             aria-label="新しいレイヤーを追加"
             className={`min-h-[36px] px-2.5 flex items-center justify-center gap-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
@@ -493,6 +508,14 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* High-Resolution / High-Layer Memory Advisory */}
+      {memoryAdvisory && (
+        <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-2.5 py-2 text-[11px] leading-snug text-amber-900">
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+          <span>{memoryAdvisory}</span>
+        </div>
+      )}
 
       {/* Dynamic layers stack (top to bottom, scrollable for 5+ layers) */}
       <div
@@ -826,9 +849,11 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
         })}
       </div>
 
-      {/* Selected Layer Order & Delete Controls */}
+      {/* Selected Layer Order, Merge & Delete Controls */}
       <div className="mt-2 pt-2.5 border-t border-zinc-100">
-        <div className="grid grid-cols-3 gap-1.5">
+        <div
+          className={`grid ${onMergeLayerDown ? 'grid-cols-4' : 'grid-cols-3'} gap-1.5`}
+        >
           <button
             type="button"
             disabled={!canMoveUp}
@@ -841,7 +866,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                   : '最上位のレイヤーです'
             }
             aria-label="選択レイヤーを1つ上に移動"
-            className={`min-h-[38px] px-2 flex items-center justify-center gap-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`min-h-[38px] px-1.5 flex items-center justify-center gap-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
               canMoveUp
                 ? 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 active:scale-[0.98]'
                 : 'border-zinc-100 bg-zinc-50 text-zinc-300 cursor-not-allowed'
@@ -863,7 +888,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                   : '最下位のレイヤーです'
             }
             aria-label="選択レイヤーを1つ下に移動"
-            className={`min-h-[38px] px-2 flex items-center justify-center gap-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`min-h-[38px] px-1.5 flex items-center justify-center gap-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
               canMoveDown
                 ? 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 active:scale-[0.98]'
                 : 'border-zinc-100 bg-zinc-50 text-zinc-300 cursor-not-allowed'
@@ -872,6 +897,32 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
             <ArrowDown className="w-3.5 h-3.5 shrink-0" />
             <span>下へ</span>
           </button>
+
+          {onMergeLayerDown && (
+            <button
+              type="button"
+              disabled={!canMergeDown}
+              onClick={() => onMergeLayerDown(activeLayer.id)}
+              title={
+                isActiveLocked
+                  ? 'ロック中のため結合できません'
+                  : !lowerLayer
+                    ? '結合先の下レイヤーがありません'
+                    : lowerLayer.locked
+                      ? '下のレイヤーがロック中のため結合できません'
+                      : `${activeLayer.name}を下のレイヤー（${lowerLayer.name}）と結合`
+              }
+              aria-label="下のレイヤーと結合"
+              className={`min-h-[38px] px-1.5 flex items-center justify-center gap-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+                canMergeDown
+                  ? 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 active:scale-[0.98]'
+                  : 'border-zinc-100 bg-zinc-50 text-zinc-300 cursor-not-allowed'
+              }`}
+            >
+              <ArrowDownToLine className="w-3.5 h-3.5 shrink-0" />
+              <span>結合</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -885,7 +936,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                   : `${activeLayer.name}を削除`
             }
             aria-label="選択レイヤーを削除"
-            className={`min-h-[38px] px-2 flex items-center justify-center gap-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`min-h-[38px] px-1.5 flex items-center justify-center gap-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
               canDeleteActive
                 ? 'border-zinc-200 bg-white text-zinc-700 hover:text-red-600 hover:border-red-200 hover:bg-red-50/50 active:scale-[0.98]'
                 : 'border-zinc-100 bg-zinc-50 text-zinc-300 cursor-not-allowed'

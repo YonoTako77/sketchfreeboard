@@ -147,6 +147,38 @@ import {
 } from './components/SelectionOverlay';
 import {ShortcutSettingsModal} from './components/ShortcutSettingsModal';
 import {UnifiedEdgeDock} from './components/UnifiedEdgeDock';
+import {PageFlipHud} from './components/PageFlipHud';
+import {PageOverviewModal} from './components/PageOverviewModal';
+import {SketchbookDrawer} from './components/SketchbookDrawer';
+import {
+  AppMode,
+  MAX_SKETCHBOOK_LAYERS,
+  SketchbookPageRecord,
+  SketchbookRecord,
+  SketchbookSizePresetId,
+  SketchbookStorageStatus,
+  clampCameraToPageBounds,
+  computeDevicePageSize,
+  computeFitPageCamera,
+  computeSketchbookMemoryAdvisory,
+  createNewSketchbook,
+  createNewSketchbookPage,
+  generatePageId,
+} from './types/sketchbook';
+import {
+  InitializedSketchbookStorage,
+  SketchbookStorageAdapter,
+  disconnectOsDirectory,
+  initializeSketchbookStorage,
+  pickAndConnectOsDirectory,
+  reconnectSavedOsDirectory,
+  supportsOsDirectoryPicker,
+} from './storage/sketchbookStorage';
+import {
+  exportSketchbookArchive,
+  importSketchbookArchive,
+} from './storage/sketchbookArchive';
+import {makeTileDbKey} from './storage/boardDb';
 import {
   KeyBinding,
   ShortcutActionId,
@@ -342,7 +374,37 @@ interface QueuedImageItem {
   dropWorld?: Point2D;
 }
 
-export default function App() {
+interface AppProps {
+  appMode?: AppMode;
+  onSwitchAppMode?: (mode: AppMode) => void;
+}
+
+function pageRecordToBoardView(
+  book: SketchbookRecord,
+  page: SketchbookPageRecord,
+  camera: CameraState
+): BoardRecord {
+  const pageIdx = Math.max(0, book.pageIds.indexOf(page.id));
+  return {
+    id: page.id,
+    title: `${book.title} P.${pageIdx + 1}`,
+    createdAt: page.createdAt,
+    updatedAt: page.updatedAt,
+    camera,
+    layers: page.layers,
+    backgroundColor: page.backgroundColor,
+    grid: page.grid,
+    thumbnailDataUrl: page.thumbnailDataUrl,
+  };
+}
+
+export default function App({
+  appMode = 'board',
+  onSwitchAppMode,
+}: AppProps) {
+  const isSketchbook = appMode === 'sketchbook';
+  const effectiveMaxLayers = isSketchbook ? MAX_SKETCHBOOK_LAYERS : MAX_LAYERS;
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<InfiniteCanvasEngine | null>(null);
 
@@ -352,11 +414,51 @@ export default function App() {
     vh: typeof window !== 'undefined' ? window.innerHeight : 800,
   }));
 
-  // Multi-board state
+  // Multi-board state (in sketchbook mode, activeBoard mirrors the currently open page)
   const [boards, setBoards] = useState<BoardRecord[]>([]);
   const [activeBoard, setActiveBoard] = useState<BoardRecord | null>(null);
   const [activeLayerId, setActiveLayerId] = useState<LayerId>('layer-1');
   const [camera, setCamera] = useState<CameraState>(createDefaultCamera);
+
+  // Sketchbook mode state (inert in ShiroBoard infinite canvas mode)
+  const [sketchbooks, setSketchbooks] = useState<SketchbookRecord[]>([]);
+  const [activeBook, setActiveBook] = useState<SketchbookRecord | null>(null);
+  const [activePage, setActivePage] = useState<SketchbookPageRecord | null>(
+    null
+  );
+  const [showPageOverview, setShowPageOverview] = useState(false);
+  const [isPageTransitioning, setIsPageTransitioning] = useState(false);
+  const [storageBusyMessage, setStorageBusyMessage] = useState<string | null>(
+    null
+  );
+  const [memoryAdvisory, setMemoryAdvisory] = useState<string | null>(null);
+  const [storageStatus, setStorageStatus] = useState<SketchbookStorageStatus>(
+    () => ({
+      kind: 'opfs',
+      label: '保存先を初期化中...',
+      directoryName: null,
+      supportsOsFolderPicker: supportsOsDirectoryPicker(),
+      needsPermissionReconnect: false,
+      savedDirectoryName: null,
+      isPersistentStorageGranted: null,
+    })
+  );
+  const storageAdapterRef = useRef<SketchbookStorageAdapter | null>(null);
+  const savedOsHandleRef =
+    useRef<InitializedSketchbookStorage['savedHandle']>(null);
+  const sketchbooksRef = useRef<SketchbookRecord[]>([]);
+  sketchbooksRef.current = sketchbooks;
+  const activeBookRef = useRef<SketchbookRecord | null>(null);
+  activeBookRef.current = activeBook;
+  const activePageRef = useRef<SketchbookPageRecord | null>(null);
+  activePageRef.current = activePage;
+  const isPageTransitioningRef = useRef(false);
+  isPageTransitioningRef.current = isPageTransitioning;
+  const threeFingerSwipeRef = useRef<{
+    startX: number;
+    startY: number;
+    triggered: boolean;
+  } | null>(null);
 
   // Tool & Brush state (remember per-tool smoothing, pressure, taper, size & opacity)
   const [activeTool, setActiveTool] = useState<ToolType>('pen');
@@ -586,6 +688,7 @@ export default function App() {
     isSelectingCrop ||
     showExportModal ||
     showBoardDrawer ||
+    showPageOverview ||
     showShortcutModal ||
     showPressureCurveModal ||
     showDataTransferModal ||
@@ -829,6 +932,63 @@ export default function App() {
   const persistBoardMetadata = useCallback(
     (board: BoardRecord, updateThumb = false) => {
       const engine = engineRef.current;
+      if (isSketchbook) {
+        const adapter = storageAdapterRef.current;
+        const book = activeBookRef.current;
+        const curPage = activePageRef.current;
+        if (!adapter || !book || !curPage || curPage.id !== board.id) return;
+
+        const now = Date.now();
+        let nextThumb = curPage.thumbnailDataUrl;
+        if (updateThumb && engine) {
+          nextThumb = engine.generatePageThumbnail(
+            board.layers,
+            board.backgroundColor,
+            resolveBoardGridSettings(board.grid)
+          );
+        }
+        const nextPage: SketchbookPageRecord = {
+          ...curPage,
+          layers: board.layers,
+          backgroundColor: board.backgroundColor,
+          grid: board.grid,
+          thumbnailDataUrl: nextThumb,
+          updatedAt: now,
+        };
+        activePageRef.current = nextPage;
+        setActivePage(nextPage);
+        void adapter.savePage(nextPage);
+
+        if (updateThumb && book.pageIds[0] === nextPage.id && nextThumb) {
+          const nextBook: SketchbookRecord = {
+            ...book,
+            coverThumbnailUrl: nextThumb,
+            updatedAt: now,
+          };
+          activeBookRef.current = nextBook;
+          setActiveBook(nextBook);
+          setSketchbooks((prev) =>
+            prev
+              .map((b) => (b.id === nextBook.id ? nextBook : b))
+              .sort((a, b) => b.updatedAt - a.updatedAt)
+          );
+          void adapter.saveBook(nextBook);
+        }
+
+        if (engine) {
+          setMemoryAdvisory(
+            computeSketchbookMemoryAdvisory({
+              pageWidth: book.pageWidth,
+              pageHeight: book.pageHeight,
+              layerCount: board.layers.length,
+              activeTileCount: engine.getTotalActiveTileCount(),
+              isTouchDevice,
+            })
+          );
+        }
+        return;
+      }
+
       let nextBoard = {...board, updatedAt: Date.now()};
       if (updateThumb && engine) {
         nextBoard = {
@@ -852,7 +1012,7 @@ export default function App() {
       });
       void saveBoard(nextBoard);
     },
-    []
+    [isSketchbook, isTouchDevice]
   );
 
   const scheduleBoardSave = useCallback(
@@ -872,6 +1032,100 @@ export default function App() {
       }, 650);
     },
     [persistBoardMetadata]
+  );
+
+  const openSketchbookPage = useCallback(
+    async (
+      adapter: SketchbookStorageAdapter,
+      book: SketchbookRecord,
+      targetPageId: string,
+      options?: {skipFlushPrevious?: boolean}
+    ) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      isPageTransitioningRef.current = true;
+      setIsPageTransitioning(true);
+      try {
+        if (!options?.skipFlushPrevious) {
+          finalizeCanvasInteractionsRef.current?.(true);
+          if (activeBoardRef.current && activePageRef.current) {
+            persistBoardMetadata(activeBoardRef.current, true);
+          }
+          await engine.flushDirtyTiles();
+        }
+
+        engine.setPageBounds({width: book.pageWidth, height: book.pageHeight});
+        engine.setTileStorageBridge({
+          loadTiles: (pid) => adapter.loadPageTiles(book.id, pid),
+          saveTilesBatch: (toSave, toDelete) =>
+            adapter.savePageTilesBatch(book.id, targetPageId, toSave, toDelete),
+        });
+
+        let page = await adapter.loadPage(book.id, targetPageId);
+        if (!page) {
+          page = {
+            ...createNewSketchbookPage(book),
+            id: targetPageId,
+          };
+          await adapter.savePage(page);
+        }
+
+        const fitCamera = computeFitPageCamera(
+          book.pageWidth,
+          book.pageHeight,
+          viewportRef.current.vw,
+          viewportRef.current.vh
+        );
+
+        let updatedBook = book;
+        if (book.lastOpenedPageId !== page.id) {
+          updatedBook = {
+            ...book,
+            lastOpenedPageId: page.id,
+            updatedAt: Date.now(),
+          };
+          await adapter.saveBook(updatedBook);
+        }
+
+        const boardView = pageRecordToBoardView(updatedBook, page, fitCamera);
+        activeBookRef.current = updatedBook;
+        activePageRef.current = page;
+        activeBoardRef.current = boardView;
+        cameraRef.current = fitCamera;
+
+        setActiveBook(updatedBook);
+        setActivePage(page);
+        setActiveBoard(boardView);
+        setSketchbooks((prev) => {
+          const exists = prev.some((b) => b.id === updatedBook.id);
+          const list = exists
+            ? prev.map((b) => (b.id === updatedBook.id ? updatedBook : b))
+            : [updatedBook, ...prev];
+          return [...list].sort((a, b) => b.updatedAt - a.updatedAt);
+        });
+        setCamera(fitCamera);
+        const firstLayerId = page.layers[0]?.id ?? 'layer-1';
+        activeLayerIdRef.current = firstLayerId;
+        setActiveLayerId(firstLayerId);
+        setSelectionCustomLayerIds(page.layers.map((l) => l.id));
+
+        await engine.loadBoard(page.id);
+        setMemoryAdvisory(
+          computeSketchbookMemoryAdvisory({
+            pageWidth: updatedBook.pageWidth,
+            pageHeight: updatedBook.pageHeight,
+            layerCount: page.layers.length,
+            activeTileCount: engine.getTotalActiveTileCount(),
+            isTouchDevice,
+          })
+        );
+        requestRender();
+      } finally {
+        isPageTransitioningRef.current = false;
+        setIsPageTransitioning(false);
+      }
+    },
+    [isTouchDevice, persistBoardMetadata, requestRender]
   );
 
   // Initialize Engine once
@@ -898,10 +1152,53 @@ export default function App() {
     });
   }
 
-  // Initial load from IndexedDB
+  // Initial load (ShiroBoard IndexedDB vs ShiroBook OS Folder / OPFS)
   useEffect(() => {
     let mounted = true;
     void (async () => {
+      if (isSketchbook) {
+        const init = await initializeSketchbookStorage();
+        if (!mounted) return;
+        storageAdapterRef.current = init.adapter;
+        savedOsHandleRef.current = init.savedHandle;
+        setStorageStatus(init.status);
+
+        let booksList = await init.adapter.listBooks();
+        if (booksList.length === 0) {
+          const deviceSize = computeDevicePageSize();
+          const {book, firstPage} = createNewSketchbook({
+            title: 'スケッチブック 1',
+            pageWidth: deviceSize.width,
+            pageHeight: deviceSize.height,
+            sizePreset: 'device',
+          });
+          await init.adapter.saveBook(book);
+          await init.adapter.savePage(firstPage);
+          booksList = [book];
+        }
+        if (!mounted) return;
+        setSketchbooks(booksList);
+
+        const meta = await init.adapter.loadWorkspaceMeta();
+        const targetBook =
+          (meta?.activeBookId
+            ? booksList.find((b) => b.id === meta.activeBookId)
+            : null) ?? booksList[0];
+        const targetPageId = targetBook.pageIds.includes(
+          targetBook.lastOpenedPageId
+        )
+          ? targetBook.lastOpenedPageId
+          : targetBook.pageIds[0];
+
+        await openSketchbookPage(init.adapter, targetBook, targetPageId, {
+          skipFlushPrevious: true,
+        });
+        return;
+      }
+
+      engineRef.current?.setPageBounds(null);
+      engineRef.current?.setTileStorageBridge(null);
+
       let savedBoards = await listBoards();
       if (savedBoards.length === 0) {
         const first = createNewBoard('ボード 1');
@@ -925,7 +1222,7 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, [requestRender]);
+  }, [isSketchbook, openSketchbookPage, requestRender]);
 
   // Viewport resize listener (keeps canvas backing store 1:1 with CSS box across mobile/tablet/desktop)
   useEffect(() => {
@@ -1674,8 +1971,8 @@ export default function App() {
   const handleAddLayer = useCallback(() => {
     const board = activeBoardRef.current;
     if (!board) return;
-    if (board.layers.length >= MAX_LAYERS) {
-      showToast(`レイヤーは最大 ${MAX_LAYERS} 枚まで追加できます`);
+    if (board.layers.length >= effectiveMaxLayers) {
+      showToast(`レイヤーは最大 ${effectiveMaxLayers} 枚まで追加できます`);
       return;
     }
     if (transformSessionRef.current) {
@@ -1709,9 +2006,44 @@ export default function App() {
     setSelectionCustomLayerIds((prev) =>
       prev.includes(newLayer.id) ? prev : [...prev, newLayer.id]
     );
+    if (isSketchbook && activeBookRef.current && engineRef.current) {
+      setMemoryAdvisory(
+        computeSketchbookMemoryAdvisory({
+          pageWidth: activeBookRef.current.pageWidth,
+          pageHeight: activeBookRef.current.pageHeight,
+          layerCount: nextLayers.length,
+          activeTileCount: engineRef.current.getTotalActiveTileCount(),
+          isTouchDevice,
+        })
+      );
+    }
     requestRender();
     showToast(`${newLayer.name} を追加しました`);
-  }, [commitActiveTransform, requestRender, scheduleBoardSave, showToast]);
+  }, [
+    commitActiveTransform,
+    effectiveMaxLayers,
+    isSketchbook,
+    isTouchDevice,
+    requestRender,
+    scheduleBoardSave,
+    showToast,
+  ]);
+
+  const deleteSketchbookLayerTiles = useCallback(
+    async (pageId: string, layerId: LayerId) => {
+      const adapter = storageAdapterRef.current;
+      const book = activeBookRef.current;
+      if (!adapter || !book) return;
+      const existingTiles = await adapter.loadPageTiles(book.id, pageId);
+      const delKeys = existingTiles
+        .filter((t) => t.layerId === layerId)
+        .map((t) => t.key);
+      if (delKeys.length > 0) {
+        await adapter.savePageTilesBatch(book.id, pageId, [], delKeys);
+      }
+    },
+    []
+  );
 
   const handleDeleteLayer = useCallback(
     (id: LayerId) => {
@@ -1741,7 +2073,11 @@ export default function App() {
         nextLayers[Math.min(targetIdx, nextLayers.length - 1)] ?? nextLayers[0];
 
       engineRef.current?.deleteLayerTiles(id);
-      void deleteBoardLayerTiles(board.id, id);
+      if (isSketchbook) {
+        void deleteSketchbookLayerTiles(board.id, id);
+      } else {
+        void deleteBoardLayerTiles(board.id, id);
+      }
 
       const updated: BoardRecord = {
         ...board,
@@ -1776,6 +2112,18 @@ export default function App() {
             : [];
       });
 
+      if (isSketchbook && activeBookRef.current && engineRef.current) {
+        setMemoryAdvisory(
+          computeSketchbookMemoryAdvisory({
+            pageWidth: activeBookRef.current.pageWidth,
+            pageHeight: activeBookRef.current.pageHeight,
+            layerCount: nextLayers.length,
+            activeTileCount: engineRef.current.getTotalActiveTileCount(),
+            isTouchDevice,
+          })
+        );
+      }
+
       requestRender();
       showToast(`${target.name} を削除しました`);
     },
@@ -1783,11 +2131,657 @@ export default function App() {
       cancelActiveTransform,
       clearActiveSelection,
       clearImageQueue,
+      deleteSketchbookLayerTiles,
+      isSketchbook,
+      isTouchDevice,
       requestRender,
       scheduleBoardSave,
       showToast,
     ]
   );
+
+  const handleMergeLayerDown = useCallback(
+    (id: LayerId) => {
+      const board = activeBoardRef.current;
+      const engine = engineRef.current;
+      if (!board || !engine) return;
+      const idx = board.layers.findIndex((l) => l.id === id);
+      if (idx <= 0) return;
+      const upper = board.layers[idx];
+      const lower = board.layers[idx - 1];
+      if (upper.locked || lower.locked) {
+        showToast('ロック中のレイヤーは結合できません');
+        return;
+      }
+
+      clearImageQueue();
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+      clearActiveSelection();
+
+      engine.mergeLayerDown(upper.id, lower.id, upper.visible ? upper.opacity : 0);
+      engine.deleteLayerTiles(upper.id);
+      if (isSketchbook) {
+        void deleteSketchbookLayerTiles(board.id, upper.id);
+      } else {
+        void deleteBoardLayerTiles(board.id, upper.id);
+      }
+
+      const nextLayers = reindexLayers(
+        board.layers.filter((l) => l.id !== upper.id)
+      );
+      const updated: BoardRecord = {
+        ...board,
+        layers: nextLayers,
+        updatedAt: Date.now(),
+      };
+      activeBoardRef.current = updated;
+      setActiveBoard(updated);
+      activeLayerIdRef.current = lower.id;
+      setActiveLayerId(lower.id);
+      setSelectionCustomLayerIds((prev) =>
+        prev.filter((lid) => lid !== upper.id)
+      );
+      scheduleBoardSave(updated, true);
+
+      if (isSketchbook && activeBookRef.current) {
+        setMemoryAdvisory(
+          computeSketchbookMemoryAdvisory({
+            pageWidth: activeBookRef.current.pageWidth,
+            pageHeight: activeBookRef.current.pageHeight,
+            layerCount: nextLayers.length,
+            activeTileCount: engine.getTotalActiveTileCount(),
+            isTouchDevice,
+          })
+        );
+      }
+      requestRender();
+      showToast(`${upper.name} を ${lower.name} に結合しました`);
+    },
+    [
+      clearActiveSelection,
+      clearImageQueue,
+      commitActiveTransform,
+      deleteSketchbookLayerTiles,
+      isSketchbook,
+      isTouchDevice,
+      requestRender,
+      scheduleBoardSave,
+      showToast,
+    ]
+  );
+
+  // ---------- Sketchbook Page Flipping, Overview, Multi-Book & OS Storage Handlers ----------
+
+  const handleGoToSketchbookPage = useCallback(
+    async (pageId: string) => {
+      const adapter = storageAdapterRef.current;
+      const book = activeBookRef.current;
+      if (!adapter || !book || isPageTransitioningRef.current) return;
+      if (activePageRef.current?.id === pageId) return;
+      if (!book.pageIds.includes(pageId)) return;
+      await openSketchbookPage(adapter, book, pageId);
+    },
+    [openSketchbookPage]
+  );
+
+  const handleNextSketchbookPage = useCallback(async () => {
+    const adapter = storageAdapterRef.current;
+    const book = activeBookRef.current;
+    const curPage = activePageRef.current;
+    if (!adapter || !book || !curPage || isPageTransitioningRef.current) return;
+
+    const curIdx = book.pageIds.indexOf(curPage.id);
+    if (curIdx >= 0 && curIdx < book.pageIds.length - 1) {
+      await openSketchbookPage(adapter, book, book.pageIds[curIdx + 1]);
+      return;
+    }
+
+    // Infinite page flip: auto-append a fresh blank page at the end
+    const newPage = createNewSketchbookPage(book);
+    const nextBook: SketchbookRecord = {
+      ...book,
+      pageIds: [...book.pageIds, newPage.id],
+      lastOpenedPageId: newPage.id,
+      updatedAt: Date.now(),
+    };
+    await adapter.savePage(newPage);
+    await adapter.saveBook(nextBook);
+    await openSketchbookPage(adapter, nextBook, newPage.id);
+    showToast(`P.${nextBook.pageIds.length}（白紙）を追加しました`);
+  }, [openSketchbookPage, showToast]);
+
+  const handlePrevSketchbookPage = useCallback(async () => {
+    const adapter = storageAdapterRef.current;
+    const book = activeBookRef.current;
+    const curPage = activePageRef.current;
+    const engine = engineRef.current;
+    if (!adapter || !book || !curPage || isPageTransitioningRef.current) return;
+
+    const curIdx = book.pageIds.indexOf(curPage.id);
+    if (curIdx <= 0) return;
+
+    const prevPageId = book.pageIds[curIdx - 1];
+    const isTrailingBlank =
+      curIdx === book.pageIds.length - 1 &&
+      book.pageIds.length > 1 &&
+      curPage.layers.length <= 4 &&
+      engine !== null &&
+      !engine.hasAnyPixels();
+
+    if (isTrailingBlank) {
+      const trimmedBook: SketchbookRecord = {
+        ...book,
+        pageIds: book.pageIds.slice(0, -1),
+        lastOpenedPageId: prevPageId,
+        updatedAt: Date.now(),
+      };
+      await adapter.deletePage(book.id, curPage.id);
+      await adapter.saveBook(trimmedBook);
+      await openSketchbookPage(adapter, trimmedBook, prevPageId, {
+        skipFlushPrevious: true,
+      });
+      return;
+    }
+
+    await openSketchbookPage(adapter, book, prevPageId);
+  }, [openSketchbookPage]);
+
+  const handleAddSketchbookPageAtEnd = useCallback(async () => {
+    const adapter = storageAdapterRef.current;
+    const book = activeBookRef.current;
+    if (!adapter || !book || isPageTransitioningRef.current) return;
+    const newPage = createNewSketchbookPage(book);
+    const nextBook: SketchbookRecord = {
+      ...book,
+      pageIds: [...book.pageIds, newPage.id],
+      lastOpenedPageId: newPage.id,
+      updatedAt: Date.now(),
+    };
+    await adapter.savePage(newPage);
+    await adapter.saveBook(nextBook);
+    await openSketchbookPage(adapter, nextBook, newPage.id);
+    showToast(`P.${nextBook.pageIds.length} を追加しました`);
+  }, [openSketchbookPage, showToast]);
+
+  const handleInsertSketchbookPageAfter = useCallback(
+    async (afterPageId: string) => {
+      const adapter = storageAdapterRef.current;
+      const book = activeBookRef.current;
+      if (!adapter || !book || isPageTransitioningRef.current) return;
+      const idx = book.pageIds.indexOf(afterPageId);
+      const insertIdx = idx >= 0 ? idx + 1 : book.pageIds.length;
+      const newPage = createNewSketchbookPage(book);
+      const nextPageIds = [
+        ...book.pageIds.slice(0, insertIdx),
+        newPage.id,
+        ...book.pageIds.slice(insertIdx),
+      ];
+      const nextBook: SketchbookRecord = {
+        ...book,
+        pageIds: nextPageIds,
+        updatedAt: Date.now(),
+      };
+      await adapter.savePage(newPage);
+      await adapter.saveBook(nextBook);
+      activeBookRef.current = nextBook;
+      setActiveBook(nextBook);
+      setSketchbooks((prev) =>
+        prev.map((b) => (b.id === nextBook.id ? nextBook : b))
+      );
+      showToast(`P.${insertIdx + 1} に白紙ページを挿入しました`);
+    },
+    [showToast]
+  );
+
+  const handleDuplicateSketchbookPage = useCallback(
+    async (sourcePageId: string) => {
+      const adapter = storageAdapterRef.current;
+      const book = activeBookRef.current;
+      if (!adapter || !book || isPageTransitioningRef.current) return;
+
+      if (activePageRef.current?.id === sourcePageId) {
+        await engineRef.current?.flushDirtyTiles();
+        if (activeBoardRef.current) {
+          persistBoardMetadata(activeBoardRef.current, true);
+        }
+      }
+
+      const sourcePage = await adapter.loadPage(book.id, sourcePageId);
+      if (!sourcePage) return;
+      const newPageId = generatePageId();
+      const now = Date.now();
+      const dupPage: SketchbookPageRecord = {
+        ...sourcePage,
+        id: newPageId,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await adapter.savePage(dupPage);
+
+      const sourceTiles = await adapter.loadPageTiles(book.id, sourcePageId);
+      if (sourceTiles.length > 0) {
+        const clonedTiles = sourceTiles.map((t) => ({
+          ...t,
+          key: makeTileDbKey(newPageId, t.layerId, t.tx, t.ty),
+          boardId: newPageId,
+          updatedAt: now,
+        }));
+        await adapter.savePageTilesBatch(book.id, newPageId, clonedTiles, []);
+      }
+
+      const idx = book.pageIds.indexOf(sourcePageId);
+      const insertIdx = idx >= 0 ? idx + 1 : book.pageIds.length;
+      const nextBook: SketchbookRecord = {
+        ...book,
+        pageIds: [
+          ...book.pageIds.slice(0, insertIdx),
+          newPageId,
+          ...book.pageIds.slice(insertIdx),
+        ],
+        updatedAt: now,
+      };
+      await adapter.saveBook(nextBook);
+      activeBookRef.current = nextBook;
+      setActiveBook(nextBook);
+      setSketchbooks((prev) =>
+        prev.map((b) => (b.id === nextBook.id ? nextBook : b))
+      );
+      showToast(`ページを複製しました (P.${insertIdx + 1})`);
+    },
+    [persistBoardMetadata, showToast]
+  );
+
+  const handleDeleteSketchbookPage = useCallback(
+    async (targetPageId: string) => {
+      const adapter = storageAdapterRef.current;
+      const book = activeBookRef.current;
+      if (!adapter || !book || book.pageIds.length <= 1) return;
+      const idx = book.pageIds.indexOf(targetPageId);
+      if (idx < 0) return;
+
+      const nextPageIds = book.pageIds.filter((id) => id !== targetPageId);
+      const fallbackPageId =
+        nextPageIds[Math.min(idx, nextPageIds.length - 1)] ?? nextPageIds[0];
+      const nextBook: SketchbookRecord = {
+        ...book,
+        pageIds: nextPageIds,
+        lastOpenedPageId:
+          book.lastOpenedPageId === targetPageId
+            ? fallbackPageId
+            : book.lastOpenedPageId,
+        updatedAt: Date.now(),
+      };
+      await adapter.deletePage(book.id, targetPageId);
+      await adapter.saveBook(nextBook);
+
+      if (activePageRef.current?.id === targetPageId) {
+        await openSketchbookPage(adapter, nextBook, fallbackPageId, {
+          skipFlushPrevious: true,
+        });
+      } else {
+        activeBookRef.current = nextBook;
+        setActiveBook(nextBook);
+        setSketchbooks((prev) =>
+          prev.map((b) => (b.id === nextBook.id ? nextBook : b))
+        );
+      }
+      showToast('ページを削除しました');
+    },
+    [openSketchbookPage, showToast]
+  );
+
+  const handleReorderSketchbookPages = useCallback(
+    async (fromIndex: number, toIndex: number) => {
+      const adapter = storageAdapterRef.current;
+      const book = activeBookRef.current;
+      if (!adapter || !book) return;
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= book.pageIds.length ||
+        toIndex >= book.pageIds.length
+      ) {
+        return;
+      }
+      const nextIds = [...book.pageIds];
+      const [moved] = nextIds.splice(fromIndex, 1);
+      nextIds.splice(toIndex, 0, moved);
+      const nextBook: SketchbookRecord = {
+        ...book,
+        pageIds: nextIds,
+        updatedAt: Date.now(),
+      };
+      await adapter.saveBook(nextBook);
+      activeBookRef.current = nextBook;
+      setActiveBook(nextBook);
+      setSketchbooks((prev) =>
+        prev.map((b) => (b.id === nextBook.id ? nextBook : b))
+      );
+      showToast(`P.${fromIndex + 1} を P.${toIndex + 1} へ移動しました`);
+    },
+    [showToast]
+  );
+
+  const handleSelectSketchbook = useCallback(
+    async (bookId: string) => {
+      const adapter = storageAdapterRef.current;
+      if (!adapter || isPageTransitioningRef.current) return;
+      const target = sketchbooksRef.current.find((b) => b.id === bookId);
+      if (!target || target.id === activeBookRef.current?.id) return;
+      const pageId = target.pageIds.includes(target.lastOpenedPageId)
+        ? target.lastOpenedPageId
+        : target.pageIds[0];
+      await adapter.saveWorkspaceMeta({
+        version: 1,
+        activeBookId: target.id,
+        bookIds: sketchbooksRef.current.map((b) => b.id),
+        updatedAt: Date.now(),
+      });
+      await openSketchbookPage(adapter, target, pageId);
+    },
+    [openSketchbookPage]
+  );
+
+  const handleCreateSketchbook = useCallback(
+    async (params: {
+      title: string;
+      pageWidth: number;
+      pageHeight: number;
+      sizePreset: SketchbookSizePresetId;
+    }) => {
+      const adapter = storageAdapterRef.current;
+      if (!adapter) return;
+      const {book, firstPage} = createNewSketchbook(params);
+      await adapter.saveBook(book);
+      await adapter.savePage(firstPage);
+      await adapter.saveWorkspaceMeta({
+        version: 1,
+        activeBookId: book.id,
+        bookIds: [book.id, ...sketchbooksRef.current.map((b) => b.id)],
+        updatedAt: Date.now(),
+      });
+      await openSketchbookPage(adapter, book, firstPage.id);
+      showToast(`「${book.title}」を作成しました`);
+    },
+    [openSketchbookPage, showToast]
+  );
+
+  const handleRenameSketchbook = useCallback(
+    async (bookId: string, title: string) => {
+      const adapter = storageAdapterRef.current;
+      if (!adapter) return;
+      const target = sketchbooksRef.current.find((b) => b.id === bookId);
+      if (!target) return;
+      const updated: SketchbookRecord = {
+        ...target,
+        title: title.trim() || target.title,
+        updatedAt: Date.now(),
+      };
+      await adapter.saveBook(updated);
+      setSketchbooks((prev) =>
+        prev.map((b) => (b.id === bookId ? updated : b))
+      );
+      if (activeBookRef.current?.id === bookId) {
+        activeBookRef.current = updated;
+        setActiveBook(updated);
+      }
+    },
+    []
+  );
+
+  const handleDeleteSketchbook = useCallback(
+    async (bookId: string) => {
+      const adapter = storageAdapterRef.current;
+      if (!adapter) return;
+      await adapter.deleteBook(bookId);
+      const remaining = sketchbooksRef.current.filter((b) => b.id !== bookId);
+      if (remaining.length === 0) {
+        const dev = computeDevicePageSize();
+        const {book, firstPage} = createNewSketchbook({
+          title: 'スケッチブック 1',
+          pageWidth: dev.width,
+          pageHeight: dev.height,
+          sizePreset: 'device',
+        });
+        await adapter.saveBook(book);
+        await adapter.savePage(firstPage);
+        setSketchbooks([book]);
+        await openSketchbookPage(adapter, book, firstPage.id, {
+          skipFlushPrevious: true,
+        });
+      } else {
+        setSketchbooks(remaining);
+        if (activeBookRef.current?.id === bookId) {
+          const next = remaining[0];
+          const nextPageId = next.pageIds.includes(next.lastOpenedPageId)
+            ? next.lastOpenedPageId
+            : next.pageIds[0];
+          await openSketchbookPage(adapter, next, nextPageId, {
+            skipFlushPrevious: true,
+          });
+        }
+      }
+      showToast('スケッチブックを削除しました');
+    },
+    [openSketchbookPage, showToast]
+  );
+
+  const reloadWorkspaceFromAdapter = useCallback(
+    async (nextInit: InitializedSketchbookStorage) => {
+      storageAdapterRef.current = nextInit.adapter;
+      savedOsHandleRef.current = nextInit.savedHandle;
+      setStorageStatus(nextInit.status);
+
+      let list = await nextInit.adapter.listBooks();
+      if (list.length === 0) {
+        const dev = computeDevicePageSize();
+        const {book, firstPage} = createNewSketchbook({
+          title: 'スケッチブック 1',
+          pageWidth: dev.width,
+          pageHeight: dev.height,
+          sizePreset: 'device',
+        });
+        await nextInit.adapter.saveBook(book);
+        await nextInit.adapter.savePage(firstPage);
+        list = [book];
+      }
+      setSketchbooks(list);
+      const target = list[0];
+      const pageId = target.pageIds.includes(target.lastOpenedPageId)
+        ? target.lastOpenedPageId
+        : target.pageIds[0];
+      await openSketchbookPage(nextInit.adapter, target, pageId, {
+        skipFlushPrevious: true,
+      });
+    },
+    [openSketchbookPage]
+  );
+
+  const handleConnectOsFolder = useCallback(async () => {
+    try {
+      await engineRef.current?.flushDirtyTiles();
+      if (activeBoardRef.current) {
+        persistBoardMetadata(activeBoardRef.current, true);
+      }
+      setStorageBusyMessage('OSフォルダへ接続中...');
+      const nextInit = await pickAndConnectOsDirectory(
+        storageAdapterRef.current,
+        (msg) => setStorageBusyMessage(msg)
+      );
+      if (!nextInit) {
+        setStorageBusyMessage(null);
+        return;
+      }
+      await reloadWorkspaceFromAdapter(nextInit);
+      showToast(`OSフォルダ「${nextInit.status.directoryName}」に接続しました`);
+    } catch {
+      showToast('OSフォルダへの接続に失敗しました');
+    } finally {
+      setStorageBusyMessage(null);
+    }
+  }, [persistBoardMetadata, reloadWorkspaceFromAdapter, showToast]);
+
+  const handleReconnectOsFolder = useCallback(async () => {
+    try {
+      setStorageBusyMessage('OSフォルダへ再接続中...');
+      const nextInit = await reconnectSavedOsDirectory(savedOsHandleRef.current);
+      if (!nextInit) {
+        showToast('再接続がキャンセルされました');
+        return;
+      }
+      await reloadWorkspaceFromAdapter(nextInit);
+      showToast(`OSフォルダ「${nextInit.status.directoryName}」に再接続しました`);
+    } finally {
+      setStorageBusyMessage(null);
+    }
+  }, [reloadWorkspaceFromAdapter, showToast]);
+
+  const handleDisconnectOsFolder = useCallback(async () => {
+    await engineRef.current?.flushDirtyTiles();
+    const nextInit = await disconnectOsDirectory();
+    await reloadWorkspaceFromAdapter(nextInit);
+    showToast('ブラウザ高速保存 (OPFS) に切り替えました');
+  }, [reloadWorkspaceFromAdapter, showToast]);
+
+  const handleExportBookArchive = useCallback(async () => {
+    const adapter = storageAdapterRef.current;
+    const book = activeBookRef.current;
+    if (!adapter || !book) return;
+    try {
+      setStorageBusyMessage('冊子アーカイブを生成中...');
+      await engineRef.current?.flushDirtyTiles();
+      if (activeBoardRef.current) {
+        persistBoardMetadata(activeBoardRef.current, true);
+      }
+      const {blob, fileName, pageCount} = await exportSketchbookArchive(
+        adapter,
+        book
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      showToast(`「${book.title}」(${pageCount}ページ) を出力しました`);
+    } catch {
+      showToast('冊子ファイルの出力に失敗しました');
+    } finally {
+      setStorageBusyMessage(null);
+    }
+  }, [persistBoardMetadata, showToast]);
+
+  const handleImportBookArchive = useCallback(
+    async (file: File) => {
+      const adapter = storageAdapterRef.current;
+      if (!adapter) return;
+      try {
+        setStorageBusyMessage('冊子アーカイブを読み込み中...');
+        const {book, pageCount} = await importSketchbookArchive(adapter, file);
+        const refreshed = await adapter.listBooks();
+        setSketchbooks(refreshed);
+        await openSketchbookPage(adapter, book, book.pageIds[0]);
+        showToast(`「${book.title}」(${pageCount}ページ) を読み込みました`);
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : '冊子ファイルの読み込みに失敗しました'
+        );
+      } finally {
+        setStorageBusyMessage(null);
+      }
+    },
+    [openSketchbookPage, showToast]
+  );
+
+  const handlePrintBookPdf = useCallback(async () => {
+    const adapter = storageAdapterRef.current;
+    const book = activeBookRef.current;
+    const engine = engineRef.current;
+    if (!adapter || !book || !engine) return;
+    try {
+      setStorageBusyMessage('印刷 / PDF 用データを準備中...');
+      await engine.flushDirtyTiles();
+      if (activeBoardRef.current) {
+        persistBoardMetadata(activeBoardRef.current, true);
+      }
+
+      const pageImages: string[] = [];
+      for (const pageId of book.pageIds) {
+        if (pageId === activePageRef.current?.id && activeBoardRef.current) {
+          const exported = await engine.exportFullPageImage({
+            layers: activeBoardRef.current.layers,
+            format: 'png',
+            includeBackground: true,
+            backgroundColor: activeBoardRef.current.backgroundColor,
+            grid: resolveBoardGridSettings(activeBoardRef.current.grid),
+            includeGrid: false,
+          });
+          pageImages.push(exported.previewUrl);
+        } else {
+          const page = await adapter.loadPage(book.id, pageId);
+          if (page?.thumbnailDataUrl) {
+            pageImages.push(page.thumbnailDataUrl);
+          } else {
+            const blank = document.createElement('canvas');
+            blank.width = 64;
+            blank.height = 64;
+            const bctx = blank.getContext('2d');
+            if (bctx) {
+              bctx.fillStyle = page?.backgroundColor || '#FFFFFF';
+              bctx.fillRect(0, 0, 64, 64);
+            }
+            pageImages.push(blank.toDataURL('image/png'));
+          }
+        }
+      }
+
+      const isLandscape = book.pageWidth > book.pageHeight;
+      const iframe = document.createElement('iframe');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '0';
+      iframe.style.height = '0';
+      iframe.style.border = '0';
+      document.body.appendChild(iframe);
+
+      const doc = iframe.contentDocument;
+      if (doc) {
+        doc.open();
+        doc.write(`<!doctype html><html><head><title>${book.title.replace(/</g, '&lt;')}</title><style>
+          @page { size: ${isLandscape ? 'landscape' : 'portrait'}; margin: 0; }
+          html, body { margin: 0; padding: 0; background: #fff; }
+          .sheet { width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; page-break-after: always; break-after: page; }
+          .sheet:last-child { page-break-after: auto; break-after: auto; }
+          img { max-width: 100%; max-height: 100%; object-fit: contain; }
+        </style></head><body>${pageImages
+          .map((src) => `<div class="sheet"><img src="${src}" /></div>`)
+          .join('')}</body></html>`);
+        doc.close();
+        window.setTimeout(() => {
+          try {
+            iframe.contentWindow?.focus();
+            iframe.contentWindow?.print();
+          } finally {
+            window.setTimeout(() => {
+              if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+            }, 3000);
+          }
+        }, 250);
+      }
+    } catch {
+      showToast('印刷データの生成に失敗しました');
+    } finally {
+      setStorageBusyMessage(null);
+    }
+  }, [persistBoardMetadata, showToast]);
 
   const handleReorderLayer = useCallback(
     (sourceId: LayerId, targetIndex: number) => {
@@ -3814,14 +4808,26 @@ export default function App() {
   // Camera HUD helpers
   const updateCamera = useCallback(
     (next: CameraState) => {
-      cameraRef.current = next;
-      setCamera(next);
+      let resolved = next;
+      if (isSketchbook && activeBookRef.current) {
+        resolved = clampCameraToPageBounds(
+          next,
+          {
+            width: activeBookRef.current.pageWidth,
+            height: activeBookRef.current.pageHeight,
+          },
+          viewportRef.current.vw,
+          viewportRef.current.vh
+        );
+      }
+      cameraRef.current = resolved;
+      setCamera(resolved);
       requestRender();
-      if (activeBoardRef.current) {
-        scheduleBoardSave({...activeBoardRef.current, camera: next}, false);
+      if (!isSketchbook && activeBoardRef.current) {
+        scheduleBoardSave({...activeBoardRef.current, camera: resolved}, false);
       }
     },
-    [requestRender, scheduleBoardSave]
+    [isSketchbook, requestRender, scheduleBoardSave]
   );
 
   const handleZoomStep = useCallback(
@@ -3851,8 +4857,19 @@ export default function App() {
   }, [updateCamera]);
 
   const handleResetView = useCallback(() => {
+    if (isSketchbook && activeBookRef.current) {
+      updateCamera(
+        computeFitPageCamera(
+          activeBookRef.current.pageWidth,
+          activeBookRef.current.pageHeight,
+          viewportRef.current.vw,
+          viewportRef.current.vh
+        )
+      );
+      return;
+    }
     updateCamera(createDefaultCamera());
-  }, [updateCamera]);
+  }, [isSketchbook, updateCamera]);
 
   // Undo / Redo actions + Progressive Auto-Repeat (Keyboard & Dock Buttons)
   const historyRepeatRef = useRef<{
@@ -4219,6 +5236,20 @@ export default function App() {
         return;
       }
 
+      // 5b) Sketchbook Page Flip Shortcuts (PageUp / PageDown)
+      if (isSketchbook && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === 'PageDown') {
+          e.preventDefault();
+          void handleNextSketchbookPage();
+          return;
+        }
+        if (e.key === 'PageUp') {
+          e.preventDefault();
+          void handlePrevSketchbookPage();
+          return;
+        }
+      }
+
       // 6) View resets
       if (matchesKeyBinding(e, map.resetRotation)) {
         e.preventDefault();
@@ -4510,6 +5541,18 @@ export default function App() {
         state.selectStartScreen = null;
         setSelectionDraftScreenPoints(null);
         setIsActivelyDrawing(false);
+      }
+
+      if (isSketchbook && activeTouches.length === 3) {
+        const avgX =
+          activeTouches.reduce((sum, p) => sum + p.x, 0) / activeTouches.length;
+        const avgY =
+          activeTouches.reduce((sum, p) => sum + p.y, 0) / activeTouches.length;
+        threeFingerSwipeRef.current = {
+          startX: avgX,
+          startY: avgY,
+          triggered: false,
+        };
       }
 
       const metrics = getTwoTouchMetrics();
@@ -4982,6 +6025,35 @@ export default function App() {
     }
 
     if (state.mode === 'gesture') {
+      if (isSketchbook && threeFingerSwipeRef.current) {
+        const activeTouches = getActiveTouchPointers();
+        if (activeTouches.length >= 3) {
+          const avgX =
+            activeTouches.reduce((sum, p) => sum + p.x, 0) /
+            activeTouches.length;
+          const avgY =
+            activeTouches.reduce((sum, p) => sum + p.y, 0) /
+            activeTouches.length;
+          const dx = avgX - threeFingerSwipeRef.current.startX;
+          const dy = avgY - threeFingerSwipeRef.current.startY;
+          if (
+            !threeFingerSwipeRef.current.triggered &&
+            Math.abs(dx) > 90 &&
+            Math.abs(dx) > Math.abs(dy) * 1.5
+          ) {
+            threeFingerSwipeRef.current.triggered = true;
+            if (dx < 0) {
+              void handleNextSketchbookPage();
+            } else {
+              void handlePrevSketchbookPage();
+            }
+          }
+          return;
+        } else {
+          threeFingerSwipeRef.current = null;
+        }
+      }
+
       const metrics = getTwoTouchMetrics();
       if (!metrics || !state.gesturePrevMid) return;
 
@@ -5906,9 +6978,37 @@ export default function App() {
         />
       )}
 
+      {/* Sketchbook Page Flipping HUD (Bounded-Page ShiroBook Mode) */}
+      {isSketchbook && !isSelectingCrop && activeBook && activePage && (
+        <PageFlipHud
+          book={activeBook}
+          currentPageIndex={Math.max(0, activeBook.pageIds.indexOf(activePage.id))}
+          dockPosition={dockPosition}
+          dockCollapsed={isDockCollapsed}
+          isActivelyDrawing={isActivelyDrawing}
+          isPageTransitioning={isPageTransitioning}
+          storageStatus={storageStatus}
+          onPrevPage={() => void handlePrevSketchbookPage()}
+          onNextPage={() => void handleNextSketchbookPage()}
+          onOpenOverview={() => {
+            if (activeBoardRef.current) {
+              persistBoardMetadata(activeBoardRef.current, true);
+            }
+            setShowPageOverview(true);
+          }}
+          onReconnectOsFolder={() => void handleReconnectOsFolder()}
+        />
+      )}
+
       {/* Unified Single-Edge Studio Dock (Other 3 Edges Completely Open) */}
       {!isSelectingCrop && activeBoard && (
         <UnifiedEdgeDock
+          appMode={appMode}
+          maxLayers={effectiveMaxLayers}
+          memoryAdvisory={isSketchbook ? memoryAdvisory : null}
+          storageLabel={isSketchbook ? storageStatus.label : undefined}
+          onMergeLayerDown={handleMergeLayerDown}
+          onSwitchAppMode={onSwitchAppMode}
           dockPosition={dockPosition}
           isCollapsed={isDockCollapsed}
           isActivelyDrawing={isActivelyDrawing}
@@ -6001,26 +7101,71 @@ export default function App() {
         />
       )}
 
-      {/* Multi-Board Offline Library Drawer */}
-      <BoardLibraryDrawer
-        isOpen={showBoardDrawer}
-        boards={boards}
-        activeBoardId={activeBoard?.id ?? ''}
-        isExportingBackup={isExportingBackup}
-        exportingBoardId={exportingBoardId}
-        onClose={() => setShowBoardDrawer(false)}
-        onSelectBoard={(id) => void handleSelectBoard(id)}
-        onCreateBoard={() => void handleCreateBoard()}
-        onRenameBoard={handleRenameBoard}
-        onDuplicateBoard={(id) => void handleDuplicateBoard(id)}
-        onDeleteBoard={(id) => void handleDeleteBoard(id)}
-        onExportAllBackup={() => void handleExportAllBackup()}
-        onExportBoardBackup={(id) => void handleExportBoardBackup(id)}
-        onOpenDataTransfer={() => {
-          setPendingImportFile(null);
-          setShowDataTransferModal(true);
-        }}
-      />
+      {/* Multi-Board Drawer (ShiroBoard) OR Multi-Book Drawer + OS Storage (ShiroBook) */}
+      {isSketchbook ? (
+        <>
+          <SketchbookDrawer
+            isOpen={showBoardDrawer}
+            books={sketchbooks}
+            activeBookId={activeBook?.id ?? ''}
+            storageStatus={storageStatus}
+            storageBusyMessage={storageBusyMessage}
+            onClose={() => setShowBoardDrawer(false)}
+            onSelectBook={(id) => void handleSelectSketchbook(id)}
+            onCreateBook={(params) => void handleCreateSketchbook(params)}
+            onRenameBook={(id, title) => void handleRenameSketchbook(id, title)}
+            onDeleteBook={(id) => void handleDeleteSketchbook(id)}
+            onConnectOsFolder={() => void handleConnectOsFolder()}
+            onReconnectOsFolder={() => void handleReconnectOsFolder()}
+            onDisconnectOsFolder={() => void handleDisconnectOsFolder()}
+            onExportBookArchive={() => void handleExportBookArchive()}
+            onImportBookArchive={(file) => void handleImportBookArchive(file)}
+            onPrintBookPdf={() => void handlePrintBookPdf()}
+            onSwitchToInfiniteBoard={() => onSwitchAppMode?.('board')}
+          />
+
+          {activeBook && activePage && (
+            <PageOverviewModal
+              isOpen={showPageOverview}
+              book={activeBook}
+              activePageId={activePage.id}
+              activePageThumbnail={activePage.thumbnailDataUrl}
+              adapter={storageAdapterRef.current}
+              onClose={() => setShowPageOverview(false)}
+              onSelectPage={(pid) => void handleGoToSketchbookPage(pid)}
+              onAddPageAtEnd={() => void handleAddSketchbookPageAtEnd()}
+              onInsertPageAfter={(pid) =>
+                void handleInsertSketchbookPageAfter(pid)
+              }
+              onDuplicatePage={(pid) => void handleDuplicateSketchbookPage(pid)}
+              onDeletePage={(pid) => void handleDeleteSketchbookPage(pid)}
+              onReorderPages={(fromIdx, toIdx) =>
+                void handleReorderSketchbookPages(fromIdx, toIdx)
+              }
+            />
+          )}
+        </>
+      ) : (
+        <BoardLibraryDrawer
+          isOpen={showBoardDrawer}
+          boards={boards}
+          activeBoardId={activeBoard?.id ?? ''}
+          isExportingBackup={isExportingBackup}
+          exportingBoardId={exportingBoardId}
+          onClose={() => setShowBoardDrawer(false)}
+          onSelectBoard={(id) => void handleSelectBoard(id)}
+          onCreateBoard={() => void handleCreateBoard()}
+          onRenameBoard={handleRenameBoard}
+          onDuplicateBoard={(id) => void handleDuplicateBoard(id)}
+          onDeleteBoard={(id) => void handleDeleteBoard(id)}
+          onExportAllBackup={() => void handleExportAllBackup()}
+          onExportBoardBackup={(id) => void handleExportBoardBackup(id)}
+          onOpenDataTransfer={() => {
+            setPendingImportFile(null);
+            setShowDataTransferModal(true);
+          }}
+        />
+      )}
 
       {/* Device-to-Device Backup Export / Import Modal */}
       <DataTransferModal
@@ -6082,7 +7227,7 @@ export default function App() {
         />
       )}
 
-      {/* Viewport / Selection Export Modal */}
+      {/* Viewport / Selection / Full-Page Export Modal */}
       {activeBoard && engineRef.current && (
         <ExportModal
           isOpen={showExportModal}
@@ -6096,6 +7241,7 @@ export default function App() {
           camera={camera}
           layers={activeBoard.layers}
           engine={engineRef.current}
+          isBoundedPage={isSketchbook}
           onChangeScope={setExportScope}
           onStartCropSelection={handleStartCropSelection}
           onClose={() => setShowExportModal(false)}

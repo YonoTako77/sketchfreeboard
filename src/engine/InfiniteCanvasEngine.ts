@@ -13,11 +13,20 @@ import {
   ToolType,
   normalizeHistoryLimit,
 } from '../types/board';
+import {PageBounds} from '../types/sketchbook';
 import {
   loadBoardTiles,
   makeTileDbKey,
   saveTilesBatch,
 } from '../storage/boardDb';
+
+export interface CanvasTileStorageBridge {
+  loadTiles: (scopeId: string) => Promise<TileRecord[]>;
+  saveTilesBatch: (
+    toSave: TileRecord[],
+    toDeleteKeys: string[]
+  ) => Promise<void>;
+}
 import {
   Point2D,
   TILE_SIZE,
@@ -313,6 +322,8 @@ export class InfiniteCanvasEngine {
     CanvasRenderingContext2D
   >();
   private persistTimer: number | null = null;
+  private pageBounds: PageBounds | null = null;
+  private tileStorageBridge: CanvasTileStorageBridge | null = null;
   private onHistoryChange?: () => void;
   private onDirtyChange?: () => void;
 
@@ -320,16 +331,38 @@ export class InfiniteCanvasEngine {
     onHistoryChange?: () => void;
     onDirtyChange?: () => void;
     historyLimit?: number;
+    pageBounds?: PageBounds | null;
+    tileStorageBridge?: CanvasTileStorageBridge | null;
   }) {
     this.onHistoryChange = callbacks?.onHistoryChange;
     this.onDirtyChange = callbacks?.onDirtyChange;
     if (callbacks?.historyLimit !== undefined) {
       this.historyLimit = normalizeHistoryLimit(callbacks.historyLimit);
     }
+    this.pageBounds = callbacks?.pageBounds ?? null;
+    this.tileStorageBridge = callbacks?.tileStorageBridge ?? null;
     this.pencilRenderer = new PencilGraphiteRenderer();
     this.airbrushRenderer = new AirbrushRenderer();
     this.stampRenderer = new CustomStampRenderer();
     this.resetLayerMaps();
+  }
+
+  public setPageBounds(bounds: PageBounds | null): void {
+    this.pageBounds = bounds
+      ? {
+          width: Math.max(1, Math.round(bounds.width)),
+          height: Math.max(1, Math.round(bounds.height)),
+        }
+      : null;
+    this.strokeCompositeCache = null;
+  }
+
+  public getPageBounds(): PageBounds | null {
+    return this.pageBounds;
+  }
+
+  public setTileStorageBridge(bridge: CanvasTileStorageBridge | null): void {
+    this.tileStorageBridge = bridge;
   }
 
   public invalidateCustomBrushCache(brushId: string): void {
@@ -341,6 +374,13 @@ export class InfiniteCanvasEngine {
   }
 
   private resetLayerMaps(): void {
+    for (const tileMap of this.layerTiles.values()) {
+      for (const canvas of tileMap.values()) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      tileMap.clear();
+    }
     this.layerTiles.clear();
     this.strokeCompositeCache = null;
   }
@@ -424,7 +464,9 @@ export class InfiniteCanvasEngine {
     this.floatingTransform = null;
     this.onHistoryChange?.();
 
-    const records = await loadBoardTiles(boardId);
+    const records = this.tileStorageBridge
+      ? await this.tileStorageBridge.loadTiles(boardId)
+      : await loadBoardTiles(boardId);
     await Promise.all(
       records.map(async (rec) => {
         try {
@@ -611,6 +653,23 @@ export class InfiniteCanvasEngine {
       }
     }
     return false;
+  }
+
+  public hasAnyPixels(): boolean {
+    for (const layerMap of this.layerTiles.values()) {
+      for (const tile of layerMap.values()) {
+        if (!isCanvasEmpty(tile)) return true;
+      }
+    }
+    return false;
+  }
+
+  public getTotalActiveTileCount(): number {
+    let total = 0;
+    for (const layerMap of this.layerTiles.values()) {
+      total += layerMap.size;
+    }
+    return total;
   }
 
   public deleteLayerTiles(layerId: LayerId): void {
@@ -1418,10 +1477,25 @@ export class InfiniteCanvasEngine {
       return;
     }
 
-    const minTx = Math.floor(bounds.minX / TILE_SIZE);
-    const maxTx = Math.floor(bounds.maxX / TILE_SIZE);
-    const minTy = Math.floor(bounds.minY / TILE_SIZE);
-    const maxTy = Math.floor(bounds.maxY / TILE_SIZE);
+    const page = this.pageBounds;
+    let clampedMinX = bounds.minX;
+    let clampedMinY = bounds.minY;
+    let clampedMaxX = bounds.maxX;
+    let clampedMaxY = bounds.maxY;
+    if (page) {
+      clampedMinX = Math.max(0, clampedMinX);
+      clampedMinY = Math.max(0, clampedMinY);
+      clampedMaxX = Math.min(page.width, clampedMaxX);
+      clampedMaxY = Math.min(page.height, clampedMaxY);
+      if (clampedMaxX <= clampedMinX || clampedMaxY <= clampedMinY) {
+        return;
+      }
+    }
+
+    const minTx = Math.floor(clampedMinX / TILE_SIZE);
+    const maxTx = Math.floor(Math.max(clampedMinX, clampedMaxX - 0.001) / TILE_SIZE);
+    const minTy = Math.floor(clampedMinY / TILE_SIZE);
+    const maxTy = Math.floor(Math.max(clampedMinY, clampedMaxY - 0.001) / TILE_SIZE);
 
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
@@ -1458,6 +1532,11 @@ export class InfiniteCanvasEngine {
 
         ctx.save();
         ctx.translate(-tx * TILE_SIZE, -ty * TILE_SIZE);
+        if (page) {
+          ctx.beginPath();
+          ctx.rect(0, 0, page.width, page.height);
+          ctx.clip();
+        }
         if (activeMask) {
           this.applyPolygonClip(ctx, activeMask.worldPoints);
         }
@@ -3645,11 +3724,31 @@ export class InfiniteCanvasEngine {
     if (this.activeStroke) {
       this.endStroke();
     }
-    const worldBounds = getVisibleWorldBounds(vw, vh, camera, 80);
-    const minX = Math.floor(Math.min(worldBounds.minX, startWorld.x - 16));
-    const minY = Math.floor(Math.min(worldBounds.minY, startWorld.y - 16));
-    const maxX = Math.ceil(Math.max(worldBounds.maxX, startWorld.x + 16));
-    const maxY = Math.ceil(Math.max(worldBounds.maxY, startWorld.y + 16));
+    const page = this.pageBounds;
+    if (
+      page &&
+      (startWorld.x < 0 ||
+        startWorld.y < 0 ||
+        startWorld.x >= page.width ||
+        startWorld.y >= page.height)
+    ) {
+      return false;
+    }
+    const worldBounds = page
+      ? {minX: 0, minY: 0, maxX: page.width, maxY: page.height}
+      : getVisibleWorldBounds(vw, vh, camera, 80);
+    const minX = page
+      ? 0
+      : Math.floor(Math.min(worldBounds.minX, startWorld.x - 16));
+    const minY = page
+      ? 0
+      : Math.floor(Math.min(worldBounds.minY, startWorld.y - 16));
+    const maxX = page
+      ? page.width
+      : Math.ceil(Math.max(worldBounds.maxX, startWorld.x + 16));
+    const maxY = page
+      ? page.height
+      : Math.ceil(Math.max(worldBounds.maxY, startWorld.y + 16));
 
     const worldW = Math.max(1, maxX - minX);
     const worldH = Math.max(1, maxY - minY);
@@ -3933,16 +4032,49 @@ export class InfiniteCanvasEngine {
     backgroundColor: string,
     grid?: BoardGridSettings
   ): void {
+    const page = this.pageBounds;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
-    ctx.fillStyle = backgroundColor;
+    ctx.fillStyle = page ? '#E4E4E7' : backgroundColor;
     ctx.fillRect(0, 0, vw, vh);
 
     ctx.translate(vw / 2, vh / 2);
     ctx.scale(camera.zoom, camera.zoom);
     ctx.rotate(camera.rotation);
     ctx.translate(-camera.x, -camera.y);
+
+    if (page) {
+      // Studio desk drop shadow & crisp paper sheet frame
+      ctx.save();
+      ctx.shadowColor = 'rgba(24, 24, 27, 0.14)';
+      ctx.shadowBlur = 28;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 8;
+      ctx.fillStyle = backgroundColor || '#FFFFFF';
+      ctx.fillRect(0, 0, page.width, page.height);
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, page.width, page.height);
+      ctx.clip();
+      const pageVisibleBounds: WorldBounds = {
+        minX: Math.max(0, visibleBounds.minX),
+        minY: Math.max(0, visibleBounds.minY),
+        maxX: Math.min(page.width, visibleBounds.maxX),
+        maxY: Math.min(page.height, visibleBounds.maxY),
+      };
+      this.drawBoardGrid(ctx, pageVisibleBounds, camera.zoom, grid);
+      ctx.restore();
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(24, 24, 27, 0.14)';
+      ctx.lineWidth = Math.max(0.75, 1 / camera.zoom);
+      ctx.strokeRect(0, 0, page.width, page.height);
+      ctx.restore();
+      return;
+    }
 
     this.drawBoardGrid(ctx, visibleBounds, camera.zoom, grid);
 
@@ -4131,9 +4263,13 @@ export class InfiniteCanvasEngine {
     const gridSig = grid
       ? `${grid.visible ? 1 : 0}:${grid.type}:${grid.color}:${grid.opacity.toFixed(2)}:${grid.spacing}`
       : 'none';
+    const pageSig = this.pageBounds
+      ? `${this.pageBounds.width}x${this.pageBounds.height}`
+      : 'inf';
     const key = [
       this.boardId,
       activeLayerId,
+      pageSig,
       targetW,
       targetH,
       dpr,
@@ -4170,6 +4306,11 @@ export class InfiniteCanvasEngine {
       backgroundColor,
       grid
     );
+    if (this.pageBounds) {
+      belowCtx.beginPath();
+      belowCtx.rect(0, 0, this.pageBounds.width, this.pageBounds.height);
+      belowCtx.clip();
+    }
     for (let i = 0; i < activeIdx; i++) {
       const layer = layers[i];
       if (!layer.visible || layer.opacity <= 0) continue;
@@ -4213,6 +4354,11 @@ export class InfiniteCanvasEngine {
         aboveCtx.scale(camera.zoom, camera.zoom);
         aboveCtx.rotate(camera.rotation);
         aboveCtx.translate(-camera.x, -camera.y);
+        if (this.pageBounds) {
+          aboveCtx.beginPath();
+          aboveCtx.rect(0, 0, this.pageBounds.width, this.pageBounds.height);
+          aboveCtx.clip();
+        }
         for (let i = activeIdx + 1; i < layers.length; i++) {
           const layer = layers[i];
           if (!layer.visible || layer.opacity <= 0) continue;
@@ -4302,13 +4448,28 @@ export class InfiniteCanvasEngine {
           ctx.scale(camera.zoom, camera.zoom);
           ctx.rotate(camera.rotation);
           ctx.translate(-camera.x, -camera.y);
-          this.renderSingleLayerLive(
-            ctx,
-            activeLayer,
-            camera,
-            visibleTileRange,
-            screenScale
-          );
+          if (this.pageBounds) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, 0, this.pageBounds.width, this.pageBounds.height);
+            ctx.clip();
+            this.renderSingleLayerLive(
+              ctx,
+              activeLayer,
+              camera,
+              visibleTileRange,
+              screenScale
+            );
+            ctx.restore();
+          } else {
+            this.renderSingleLayerLive(
+              ctx,
+              activeLayer,
+              camera,
+              visibleTileRange,
+              screenScale
+            );
+          }
 
           if (cache.hasAboveLayers) {
             ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -4333,6 +4494,12 @@ export class InfiniteCanvasEngine {
       grid
     );
 
+    if (this.pageBounds) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, this.pageBounds.width, this.pageBounds.height);
+      ctx.clip();
+    }
     for (const layer of layers) {
       if (!layer.visible || layer.opacity <= 0) continue;
       this.renderSingleLayerLive(
@@ -4342,6 +4509,9 @@ export class InfiniteCanvasEngine {
         visibleTileRange,
         screenScale
       );
+    }
+    if (this.pageBounds) {
+      ctx.restore();
     }
 
     ctx.restore();
@@ -4499,6 +4669,169 @@ export class InfiniteCanvasEngine {
     return c.toDataURL('image/jpeg', 0.72);
   }
 
+  /**
+   * Merge upperLayerId down onto lowerLayerId (respecting upperOpacity) and clear upperLayerId.
+   */
+  public mergeLayerDown(
+    upperLayerId: LayerId,
+    lowerLayerId: LayerId,
+    upperOpacity: number
+  ): boolean {
+    if (upperLayerId === lowerLayerId) return false;
+    if (this.activeStroke) {
+      this.endStroke();
+    }
+    const upperMap = this.layerTiles.get(upperLayerId);
+    if (!upperMap || upperMap.size === 0) {
+      return true;
+    }
+
+    const entry: HistoryEntry = {tiles: new Map()};
+    const alpha = clamp(upperOpacity, 0, 1);
+
+    for (const [localKey, upperCanvas] of upperMap.entries()) {
+      const [txStr, tyStr] = localKey.split(',');
+      const tx = Number(txStr);
+      const ty = Number(tyStr);
+      if (!Number.isInteger(tx) || !Number.isInteger(ty)) continue;
+
+      this.snapshotTileForHistory(entry, lowerLayerId, tx, ty);
+      this.snapshotTileForHistory(entry, upperLayerId, tx, ty);
+
+      if (alpha > 0) {
+        const lowerTile = this.getOrCreateTile(lowerLayerId, tx, ty);
+        const lCtx = lowerTile.getContext('2d', {willReadFrequently: true});
+        if (lCtx) {
+          lCtx.save();
+          lCtx.globalAlpha = alpha;
+          lCtx.globalCompositeOperation = 'source-over';
+          lCtx.drawImage(upperCanvas, 0, 0);
+          lCtx.restore();
+        }
+      }
+
+      const uCtx = upperCanvas.getContext('2d', {willReadFrequently: true});
+      uCtx?.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+    }
+
+    this.finalizeHistoryEntry(entry);
+    this.strokeCompositeCache = null;
+    return true;
+  }
+
+  /**
+   * Exports the full fixed page rect [0..pageWidth, 0..pageHeight] cleanly at native resolution.
+   */
+  public async exportFullPageImage(params: {
+    layers: LayerConfig[];
+    format: ExportFormat;
+    includeBackground: boolean;
+    backgroundColor: string;
+    grid?: BoardGridSettings;
+    includeGrid?: boolean;
+  }): Promise<{blob: Blob; width: number; height: number; previewUrl: string}> {
+    const page = this.pageBounds;
+    if (!page) {
+      throw new Error('固定ページモードではありません');
+    }
+    const outW = Math.max(1, page.width);
+    const outH = Math.max(1, page.height);
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = outW;
+    outCanvas.height = outH;
+    const ctx = outCanvas.getContext('2d')!;
+
+    if (params.includeBackground || params.format === 'jpeg') {
+      ctx.fillStyle = params.backgroundColor || '#FFFFFF';
+      ctx.fillRect(0, 0, outW, outH);
+    }
+
+    const pageBoundsWorld: WorldBounds = {
+      minX: 0,
+      minY: 0,
+      maxX: outW,
+      maxY: outH,
+    };
+
+    if (params.includeGrid && params.grid?.visible) {
+      this.drawBoardGrid(ctx, pageBoundsWorld, 1, params.grid);
+    }
+
+    const tileRange = getTileRangeForBounds(pageBoundsWorld, 0);
+    for (const layer of params.layers) {
+      if (!layer.visible || layer.opacity <= 0) continue;
+      const tileMap = this.layerTiles.get(layer.id);
+      if (!tileMap || tileMap.size === 0) continue;
+      ctx.save();
+      ctx.globalAlpha = layer.opacity;
+      this.drawTileMapSeamless(ctx, tileMap, tileRange, {
+        maxStitchDim: 4096,
+      });
+      ctx.restore();
+    }
+
+    const mime = params.format === 'jpeg' ? 'image/jpeg' : 'image/png';
+    const quality = params.format === 'jpeg' ? 0.92 : undefined;
+    const blob = await canvasToBlob(outCanvas, mime, quality);
+    if (!blob) {
+      throw new Error('ページ画像の書き出しに失敗しました');
+    }
+    const previewUrl = outCanvas.toDataURL(mime, quality);
+    return {blob, width: outW, height: outH, previewUrl};
+  }
+
+  /**
+   * Generates a crisp aspect-preserving thumbnail of the entire fixed page.
+   */
+  public generatePageThumbnail(
+    layers: LayerConfig[],
+    backgroundColor = '#FFFFFF',
+    grid?: BoardGridSettings
+  ): string {
+    const page = this.pageBounds;
+    if (!page) return '';
+    const maxThumbSide = 320;
+    const scale = Math.min(
+      1,
+      maxThumbSide / Math.max(page.width, page.height)
+    );
+    const thumbW = Math.max(16, Math.round(page.width * scale));
+    const thumbH = Math.max(16, Math.round(page.height * scale));
+    const c = document.createElement('canvas');
+    c.width = thumbW;
+    c.height = thumbH;
+    const ctx = c.getContext('2d')!;
+
+    ctx.fillStyle = backgroundColor || '#FFFFFF';
+    ctx.fillRect(0, 0, thumbW, thumbH);
+
+    ctx.save();
+    ctx.scale(scale, scale);
+    const pageWorld: WorldBounds = {
+      minX: 0,
+      minY: 0,
+      maxX: page.width,
+      maxY: page.height,
+    };
+    this.drawBoardGrid(ctx, pageWorld, scale, grid);
+
+    const tileRange = getTileRangeForBounds(pageWorld, 0);
+    for (const layer of layers) {
+      if (!layer.visible || layer.opacity <= 0) continue;
+      const tileMap = this.layerTiles.get(layer.id);
+      if (!tileMap || tileMap.size === 0) continue;
+      ctx.save();
+      ctx.globalAlpha = layer.opacity;
+      this.drawTileMapSeamless(ctx, tileMap, tileRange, {
+        maxStitchDim: 1536,
+        desiredScreenScale: scale,
+      });
+      ctx.restore();
+    }
+    ctx.restore();
+    return c.toDataURL('image/jpeg', 0.78);
+  }
+
   private schedulePersist(): void {
     if (this.persistTimer !== null) {
       window.clearTimeout(this.persistTimer);
@@ -4521,7 +4854,7 @@ export class InfiniteCanvasEngine {
     const now = Date.now();
 
     // Snapshot tile references synchronously before async blob encoding so
-    // a board switch mid-flush can never mis-key or drop another board's tiles.
+    // a board/page switch mid-flush can never mis-key or drop another page's tiles.
     const snapshotJobs: Array<{
       layerId: LayerId;
       tx: number;
@@ -4563,7 +4896,11 @@ export class InfiniteCanvasEngine {
       }
     }
 
-    await saveTilesBatch(toSave, toDelete);
+    if (this.tileStorageBridge) {
+      await this.tileStorageBridge.saveTilesBatch(toSave, toDelete);
+    } else {
+      await saveTilesBatch(toSave, toDelete);
+    }
     if (this.boardId === targetBoardId) {
       this.onDirtyChange?.();
     }
