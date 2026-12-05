@@ -84,6 +84,7 @@ import {
   PENCIL_HARDNESS_SPECS,
 } from '../engine/pencilEngine';
 import {LayerPanel} from './LayerPanel';
+import {GradientToolPanel} from './GradientToolPanel';
 import {PWAInstallButton} from './PWAInstallButton';
 import {
   CUSTOM_BRUSH_ENGINE_META,
@@ -92,6 +93,10 @@ import {
   mapEngineKindToToolType,
   usesCustomStampEngine,
 } from '../types/customBrush';
+import {
+  CustomGradientPreset,
+  GradientSettings,
+} from '../types/gradient';
 import {AppMode} from '../types/sketchbook';
 
 export interface SketchbookDockPager {
@@ -133,6 +138,9 @@ interface UnifiedEdgeDockProps {
   activeTool: ToolType;
   lastCreativeTool: CreativeToolType;
   brushSettings: BrushSettings;
+  gradientSettings: GradientSettings;
+  customGradientPresets: readonly CustomGradientPreset[];
+  hasActiveSelection: boolean;
   rulerSettings: RulerSettings;
   straightLineShortcutLabel: string;
   customBrushes: readonly CustomBrushRecord[];
@@ -172,6 +180,9 @@ interface UnifiedEdgeDockProps {
   onSelectDockFolder: (folderId: string) => void;
   onOpenBrushStudio: (mode?: 'editor' | 'organize' | 'import') => void;
   onUpdateBrushSettings: (partial: Partial<BrushSettings>) => void;
+  onUpdateGradientSettings: (patch: Partial<GradientSettings>) => void;
+  onSaveCustomGradientPreset: (name: string) => void;
+  onDeleteCustomGradientPreset: (presetId: string) => void;
   onUpdateRulerSettings: (
     updater: (prev: RulerSettings) => RulerSettings
   ) => void;
@@ -249,6 +260,27 @@ const AIRBRUSH_MODES: ReadonlyArray<{
   },
 ];
 
+const GradientToolIcon: React.FC<{className?: string}> = ({className}) => (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.9"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <rect x="3.5" y="3.5" width="17" height="17" rx="3" />
+    <path d="M5 17.5L17.5 5" strokeOpacity="0.35" />
+    <path d="M5 13L13 5" strokeOpacity="0.6" />
+    <path d="M5 8.5L8.5 5" strokeOpacity="0.95" />
+    <path d="M9.5 19L19 9.5" strokeOpacity="0.2" />
+    <circle cx="8" cy="16" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="16" cy="8" r="1.5" fill="none" stroke="currentColor" strokeWidth="1.7" />
+  </svg>
+);
+
 const CREATIVE_TOOLS: Array<{
   id: CreativeToolType;
   label: string;
@@ -259,6 +291,7 @@ const CREATIVE_TOOLS: Array<{
   {id: 'oil', label: '油彩', icon: Brush},
   {id: 'spray', label: 'エアブラシ', icon: AirbrushIcon},
   {id: 'fill', label: '塗り', icon: PaintBucket},
+  {id: 'gradient', label: 'グラデ', icon: GradientToolIcon},
   {id: 'select', label: '選択', icon: SquareDashed},
 ];
 
@@ -373,6 +406,7 @@ function isCreativeTool(tool: ToolType): tool is CreativeToolType {
     tool === 'oil' ||
     tool === 'spray' ||
     tool === 'fill' ||
+    tool === 'gradient' ||
     tool === 'select'
   );
 }
@@ -399,6 +433,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   activeTool,
   lastCreativeTool,
   brushSettings,
+  gradientSettings,
+  customGradientPresets,
+  hasActiveSelection,
   rulerSettings,
   straightLineShortcutLabel,
   customBrushes,
@@ -427,6 +464,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onSelectDockFolder,
   onOpenBrushStudio,
   onUpdateBrushSettings,
+  onUpdateGradientSettings,
+  onSaveCustomGradientPreset,
+  onDeleteCustomGradientPreset,
   onUpdateRulerSettings,
   onCenterRulerOnViewport,
   onChangeSelectionLayerScope,
@@ -550,13 +590,18 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
     activeTool === 'spray' &&
     !activeCustomUsesStamp &&
     brushSettings.airbrushMode === 'blur';
+  const isGradientTool = activeTool === 'gradient';
   const showBrushSize =
     activeTool !== 'fill' &&
+    !isGradientTool &&
     activeTool !== 'hand' &&
     !isEyedropper &&
     !isSelectTool;
   const showOpacity =
-    activeTool !== 'hand' && !isEyedropper && !isSelectTool;
+    activeTool !== 'hand' &&
+    !isGradientTool &&
+    !isEyedropper &&
+    !isSelectTool;
   const showColor =
     activeTool !== 'eraser' &&
     activeTool !== 'hand' &&
@@ -718,9 +763,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               </div>
 
               <div className="mt-3 space-y-3.5">
-                {/* 6 Creative & Selection Tools inside unified Tool popover (3x2 grid) */}
+                {/* 7 Creative, Fill, Gradient & Selection Tools inside unified Tool popover */}
                 {creativeIsActive && (
-                  <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100">
+                  <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-zinc-100">
                     {CREATIVE_TOOLS.map((tool) => {
                       const Icon = tool.icon;
                       const active =
@@ -749,8 +794,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </div>
                 )}
 
-                {/* Custom Brush Switcher + Studio Trigger (shown in Creative & Eraser popovers) */}
-                {(creativeIsActive || isEraser) && (
+                {/* Custom Brush Switcher + Studio Trigger (shown in Brush & Eraser popovers) */}
+                {((creativeIsActive && !isGradientTool) || isEraser) && (
                   <div className="pt-2.5 border-t border-zinc-100 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-medium text-zinc-500">
@@ -1307,6 +1352,19 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                       </button>
                     )}
                   </div>
+                )}
+
+                {isGradientTool && (
+                  <GradientToolPanel
+                    appMode={appMode}
+                    settings={gradientSettings}
+                    foregroundColor={brushSettings.color}
+                    hasActiveSelection={hasActiveSelection}
+                    customPresets={customGradientPresets}
+                    onUpdateSettings={onUpdateGradientSettings}
+                    onSaveCustomPreset={onSaveCustomGradientPreset}
+                    onDeleteCustomPreset={onDeleteCustomGradientPreset}
+                  />
                 )}
 
                 {isSelectTool && (

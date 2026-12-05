@@ -18,6 +18,7 @@ export type ToolType =
   | 'oil'
   | 'spray'
   | 'fill'
+  | 'gradient'
   | 'select'
   | 'eyedropper'
   | 'eraser'
@@ -184,6 +185,7 @@ export type CreativeToolType =
   | 'oil'
   | 'spray'
   | 'fill'
+  | 'gradient'
   | 'select';
 export type DockPosition = 'top' | 'bottom' | 'left' | 'right';
 export type DockPopover = 'tool' | 'layers' | 'ruler' | 'more' | null;
@@ -570,6 +572,7 @@ export const DEFAULT_TOOL_SIZES: Record<ToolType, number> = {
   oil: 22,
   spray: 36,
   fill: 10,
+  gradient: 10,
   select: 10,
   eyedropper: 10,
   eraser: 24,
@@ -582,6 +585,7 @@ export const DEFAULT_TOOL_OPACITIES: Record<ToolType, number> = {
   oil: 0.92,
   spray: 0.65,
   fill: 1,
+  gradient: 1,
   select: 1,
   eyedropper: 1,
   eraser: 1,

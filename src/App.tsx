@@ -109,10 +109,24 @@ import {
   clamp,
   degToRad,
   getScreenRectWorldCorners,
+  getVisibleWorldBounds,
   normalizeAngleRad,
   screenToWorld,
   worldToScreen,
 } from './engine/cameraMath';
+import {
+  CustomGradientPreset,
+  GradientSettings,
+  MAX_CUSTOM_GRADIENT_PRESETS,
+  buildDynamicTemplateStops,
+  cloneGradientStops,
+  generateCustomGradientPresetId,
+  loadCustomGradientPresets,
+  loadGradientSettings,
+  saveCustomGradientPresets,
+  saveGradientSettings,
+  sortGradientStops,
+} from './types/gradient';
 import {
   SelectionRegion,
   SelectionTransform,
@@ -140,6 +154,10 @@ import {ClipboardPasteBar} from './components/ClipboardPasteBar';
 import {CropSelectionOverlay} from './components/CropSelectionOverlay';
 import {DataTransferModal} from './components/DataTransferModal';
 import {ExportModal} from './components/ExportModal';
+import {
+  ActiveGradientDraft,
+  GradientOverlay,
+} from './components/GradientOverlay';
 import {OfflineIndicator} from './components/PWAInstallButton';
 import {PressureCurveModal} from './components/PressureCurveModal';
 import {
@@ -617,6 +635,20 @@ export default function App({
   const [isSelectingCrop, setIsSelectingCrop] = useState(false);
   const [cropRect, setCropRect] = useState<CropRectScreen | null>(null);
   const [fillOverlay, setFillOverlay] = useState<FillOverlayState | null>(null);
+  const [gradientSettings, setGradientSettings] = useState<GradientSettings>(
+    () => loadGradientSettings(brushSettings.color)
+  );
+  const gradientSettingsRef = useRef(gradientSettings);
+  gradientSettingsRef.current = gradientSettings;
+  const [customGradientPresets, setCustomGradientPresets] = useState<
+    CustomGradientPreset[]
+  >(() => loadCustomGradientPresets());
+  const customGradientPresetsRef = useRef(customGradientPresets);
+  customGradientPresetsRef.current = customGradientPresets;
+  const [activeGradientDraft, setActiveGradientDraft] =
+    useState<ActiveGradientDraft | null>(null);
+  const activeGradientDraftRef = useRef(activeGradientDraft);
+  activeGradientDraftRef.current = activeGradientDraft;
   const [toastState, setToastState] = useState<{
     message: string;
     swatch?: string;
@@ -966,6 +998,184 @@ export default function App({
     },
     []
   );
+
+  // Gradient Tool handlers & foreground-color auto-sync for dynamic templates
+  const handleUpdateGradientSettings = useCallback(
+    (patch: Partial<GradientSettings>) => {
+      setGradientSettings((prev) => {
+        const next: GradientSettings = {
+          ...prev,
+          ...patch,
+          stops: patch.stops ? sortGradientStops(patch.stops) : prev.stops,
+        };
+        gradientSettingsRef.current = next;
+        saveGradientSettings(next);
+
+        if (activeGradientDraftRef.current) {
+          engineRef.current?.updateGradientSession({
+            shape: next.shape,
+            stops: next.stops,
+            opacity: next.opacity,
+          });
+          setActiveGradientDraft((cur) =>
+            cur
+              ? {
+                  ...cur,
+                  shape: next.shape,
+                  stops: sortGradientStops(next.stops),
+                }
+              : null
+          );
+          requestRender();
+        }
+        return next;
+      });
+    },
+    [requestRender]
+  );
+
+  useEffect(() => {
+    const dynId = gradientSettingsRef.current.dynamicTemplateId;
+    if (!dynId) return;
+    const syncedStops = buildDynamicTemplateStops(dynId, brushSettings.color);
+    setGradientSettings((prev) => {
+      if (prev.dynamicTemplateId !== dynId) return prev;
+      const next: GradientSettings = {...prev, stops: syncedStops};
+      gradientSettingsRef.current = next;
+      saveGradientSettings(next);
+      return next;
+    });
+    if (activeGradientDraftRef.current) {
+      engineRef.current?.updateGradientSession({stops: syncedStops});
+      setActiveGradientDraft((cur) =>
+        cur ? {...cur, stops: syncedStops} : null
+      );
+      requestRender();
+    }
+  }, [brushSettings.color, requestRender]);
+
+  const handleSaveCustomGradientPreset = useCallback(
+    (rawName: string) => {
+      const current = gradientSettingsRef.current;
+      const now = Date.now();
+      const presetName =
+        rawName.trim().slice(0, 32) ||
+        `マイグラデ ${customGradientPresetsRef.current.length + 1}`;
+      const newPreset: CustomGradientPreset = {
+        id: generateCustomGradientPresetId(),
+        name: presetName,
+        stops: cloneGradientStops(current.stops),
+        defaultShape: current.shape,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setCustomGradientPresets((prev) => {
+        const next = [newPreset, ...prev].slice(0, MAX_CUSTOM_GRADIENT_PRESETS);
+        customGradientPresetsRef.current = next;
+        saveCustomGradientPresets(next);
+        return next;
+      });
+      setGradientSettings((prev) => {
+        const next: GradientSettings = {
+          ...prev,
+          activePresetId: newPreset.id,
+          dynamicTemplateId: null,
+        };
+        gradientSettingsRef.current = next;
+        saveGradientSettings(next);
+        return next;
+      });
+      showToast(`マイプリセット「${presetName}」を保存しました`);
+    },
+    [showToast]
+  );
+
+  const handleDeleteCustomGradientPreset = useCallback(
+    (presetId: string) => {
+      const target = customGradientPresetsRef.current.find(
+        (p) => p.id === presetId
+      );
+      setCustomGradientPresets((prev) => {
+        const next = prev.filter((p) => p.id !== presetId);
+        customGradientPresetsRef.current = next;
+        saveCustomGradientPresets(next);
+        return next;
+      });
+      if (gradientSettingsRef.current.activePresetId === presetId) {
+        setGradientSettings((prev) => {
+          const next = {...prev, activePresetId: null};
+          gradientSettingsRef.current = next;
+          saveGradientSettings(next);
+          return next;
+        });
+      }
+      if (target) {
+        showToast(`「${target.name}」を削除しました`);
+      }
+    },
+    [showToast]
+  );
+
+  const commitActiveGradientDraft = useCallback(
+    (silent = false): boolean => {
+      const draft = activeGradientDraftRef.current;
+      if (!draft) return false;
+      const committed = engineRef.current?.commitGradientSession() ?? false;
+      activeGradientDraftRef.current = null;
+      setActiveGradientDraft(null);
+      requestRender();
+      if (committed && !silent) {
+        showToast('グラデーションを適用しました');
+      }
+      return committed;
+    },
+    [requestRender, showToast]
+  );
+
+  const cancelActiveGradientDraft = useCallback(() => {
+    engineRef.current?.cancelGradientSession();
+    activeGradientDraftRef.current = null;
+    setActiveGradientDraft(null);
+    requestRender();
+  }, [requestRender]);
+
+  const handleUpdateGradientEndpoints = useCallback(
+    (startWorld: Point2D, endWorld: Point2D) => {
+      engineRef.current?.updateGradientSession({startWorld, endWorld});
+      setActiveGradientDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              startWorld: {...startWorld},
+              endWorld: {...endWorld},
+            }
+          : null
+      );
+      requestRender();
+    },
+    [requestRender]
+  );
+
+  const handleReverseActiveGradient = useCallback(() => {
+    const draft = activeGradientDraftRef.current;
+    if (!draft) return;
+    const swappedStart = {...draft.endWorld};
+    const swappedEnd = {...draft.startWorld};
+    engineRef.current?.updateGradientSession({
+      startWorld: swappedStart,
+      endWorld: swappedEnd,
+    });
+    setActiveGradientDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            startWorld: swappedStart,
+            endWorld: swappedEnd,
+          }
+        : null
+    );
+    requestRender();
+  }, [requestRender]);
 
   // Persist board metadata & thumbnail (debounced)
   const boardSaveTimerRef = useRef<number | null>(null);
@@ -1499,8 +1709,13 @@ export default function App({
 
   const handleSelectLayer = useCallback(
     (id: LayerId) => {
-      if (id !== activeLayerIdRef.current && transformSessionRef.current) {
-        commitActiveTransform(true);
+      if (id !== activeLayerIdRef.current) {
+        if (transformSessionRef.current) {
+          commitActiveTransform(true);
+        }
+        if (activeGradientDraftRef.current) {
+          commitActiveGradientDraft(true);
+        }
       }
       setActiveLayerId(id);
       if (!pasteTargetManuallySetRef.current) {
@@ -1513,7 +1728,7 @@ export default function App({
         }
       }
     },
-    [commitActiveTransform]
+    [commitActiveGradientDraft, commitActiveTransform]
   );
 
   const handleChangePasteTargetLayer = useCallback((id: LayerId) => {
@@ -1576,6 +1791,9 @@ export default function App({
   const handleSelectBoard = useCallback(
     async (boardId: string) => {
       if (activeBoardRef.current?.id === boardId) return;
+      if (activeGradientDraftRef.current) {
+        commitActiveGradientDraft(true);
+      }
       clearActiveSelection();
       setSelectionLayerScope('active');
       const engine = engineRef.current;
@@ -1597,7 +1815,13 @@ export default function App({
       await engine?.loadBoard(target.id);
       requestRender();
     },
-    [boards, clearActiveSelection, persistBoardMetadata, requestRender]
+    [
+      boards,
+      clearActiveSelection,
+      commitActiveGradientDraft,
+      persistBoardMetadata,
+      requestRender,
+    ]
   );
 
   const handleCreateBoard = useCallback(
@@ -1605,6 +1829,9 @@ export default function App({
       resolutionScale?: BoardResolutionScale;
       dpi?: number;
     }) => {
+      if (activeGradientDraftRef.current) {
+        commitActiveGradientDraft(true);
+      }
       clearActiveSelection();
       setSelectionLayerScope('active');
       const engine = engineRef.current;
@@ -1639,6 +1866,7 @@ export default function App({
     [
       boards.length,
       clearActiveSelection,
+      commitActiveGradientDraft,
       persistBoardMetadata,
       requestRender,
       showToast,
@@ -1648,6 +1876,9 @@ export default function App({
   const handleOpenBoardResolutionModal = useCallback(
     async (boardId: string) => {
       if (isResizingInfiniteBoard) return;
+      if (activeGradientDraftRef.current) {
+        commitActiveGradientDraft(true);
+      }
       if (activeBoardRef.current?.id === boardId) {
         await engineRef.current?.flushDirtyTiles();
         persistBoardMetadata(
@@ -1659,7 +1890,7 @@ export default function App({
       setBoardResizeProgressLabel(null);
       setBoardResolutionTargetId(boardId);
     },
-    [isResizingInfiniteBoard, persistBoardMetadata]
+    [commitActiveGradientDraft, isResizingInfiniteBoard, persistBoardMetadata]
   );
 
   const handleConfirmBoardResolution = useCallback(
@@ -1841,6 +2072,9 @@ export default function App({
     if (transformSessionRef.current) {
       commitActiveTransform(true);
     }
+    if (activeGradientDraftRef.current) {
+      commitActiveGradientDraft(true);
+    }
     const engine = engineRef.current;
     const current = activeBoardRef.current;
     if (!engine || !current) return;
@@ -1867,7 +2101,7 @@ export default function App({
         .map((b) => (b.id === updated.id ? updated : b))
         .sort((a, b) => b.updatedAt - a.updatedAt)
     );
-  }, [commitActiveTransform]);
+  }, [commitActiveGradientDraft, commitActiveTransform]);
 
   const handleExportAllBackup = useCallback(async () => {
     setIsExportingBackup(true);
@@ -1887,6 +2121,7 @@ export default function App({
         globalPressure: globalPressureRef.current,
         toolBrushProfiles: toolProfilesRef.current,
         historyLimit: historyLimitRef.current,
+        customGradients: customGradientPresetsRef.current,
       };
       const blob = packBackupArchive({
         scope: 'full',
@@ -2070,6 +2305,27 @@ export default function App({
               ...prof,
             }));
           }
+        }
+
+        if (
+          preview.settings.customGradients &&
+          preview.settings.customGradients.length > 0
+        ) {
+          const importedGrads = preview.settings.customGradients;
+          setCustomGradientPresets((prev) => {
+            const next =
+              mode === 'replace'
+                ? importedGrads
+                : [
+                    ...importedGrads.filter(
+                      (g) => !prev.some((existing) => existing.id === g.id)
+                    ),
+                    ...prev,
+                  ].slice(0, MAX_CUSTOM_GRADIENT_PRESETS);
+            customGradientPresetsRef.current = next;
+            saveCustomGradientPresets(next);
+            return next;
+          });
         }
       }
 
@@ -4263,6 +4519,9 @@ export default function App({
 
       setActiveCustomBrushId(null);
       activeCustomBrushIdRef.current = null;
+      if (tool !== 'gradient' && activeGradientDraftRef.current) {
+        commitActiveGradientDraft(true);
+      }
       setActiveTool(tool);
       if (
         tool === 'pen' ||
@@ -4270,6 +4529,7 @@ export default function App({
         tool === 'oil' ||
         tool === 'spray' ||
         tool === 'fill' ||
+        tool === 'gradient' ||
         tool === 'select'
       ) {
         if (tool !== 'select') {
@@ -4327,14 +4587,14 @@ export default function App({
           if (prev !== null) {
             return 'tool';
           }
-          if (tool === 'fill' || tool === 'select') {
+          if (tool === 'fill' || tool === 'gradient' || tool === 'select') {
             return 'tool';
           }
           return null;
         });
       }
     },
-    [clearImageQueue, commitActiveTransform]
+    [clearImageQueue, commitActiveGradientDraft, commitActiveTransform]
   );
 
   const handleSelectCustomBrush = useCallback(
@@ -4344,6 +4604,9 @@ export default function App({
       if (transformSessionRef.current) {
         clearImageQueue();
         commitActiveTransform();
+      }
+      if (activeGradientDraftRef.current) {
+        commitActiveGradientDraft(true);
       }
       const mappedTool = mapEngineKindToToolType(brush.engineKind);
       activeCustomBrushIdRef.current = brush.id;
@@ -5492,13 +5755,27 @@ export default function App({
         return;
       }
 
-      // Selection & Transform quick keys (Enter / Escape / Delete / Backspace)
+      // Gradient, Selection & Transform quick keys (Enter / Escape / Delete / Backspace)
+      if (
+        e.key === 'Enter' &&
+        activeGradientDraftRef.current &&
+        !activeGradientDraftRef.current.isDraggingInitial
+      ) {
+        e.preventDefault();
+        commitActiveGradientDraft();
+        return;
+      }
       if (e.key === 'Enter' && transformSessionRef.current) {
         e.preventDefault();
         commitActiveTransform();
         return;
       }
       if (e.key === 'Escape') {
+        if (activeGradientDraftRef.current) {
+          e.preventDefault();
+          cancelActiveGradientDraft();
+          return;
+        }
         if (transformSessionRef.current) {
           e.preventDefault();
           cancelActiveTransform();
@@ -5614,6 +5891,9 @@ export default function App({
       } else if (matchesKeyBinding(e, map.toolFill)) {
         e.preventDefault();
         handleSelectTool('fill');
+      } else if (matchesKeyBinding(e, map.toolGradient)) {
+        e.preventDefault();
+        handleSelectTool('gradient');
       } else if (matchesKeyBinding(e, map.toolSelect)) {
         e.preventDefault();
         handleSelectTool('select');
@@ -5662,6 +5942,8 @@ export default function App({
   }, [
     cancelActiveTransform,
     clearActiveSelection,
+    cancelActiveGradientDraft,
+    commitActiveGradientDraft,
     commitActiveTransform,
     handleClearSelectionPixels,
     handleCopySelection,
@@ -5694,6 +5976,7 @@ export default function App({
       | 'gesture'
       | 'fill-rect'
       | 'fill-lasso'
+      | 'gradient-draft'
       | 'select-draft'
       | 'eyedropper-tap'
       | 'touch-ignored';
@@ -5708,6 +5991,7 @@ export default function App({
     gesturePrevDist: number;
     gesturePrevAngle: number;
     fillScreenPoints: Point2D[];
+    gradientStartScreen: Point2D | null;
     selectStartScreen: Point2D | null;
     selectScreenPoints: Point2D[];
     selectShape: 'lasso' | 'rect' | 'ellipse';
@@ -5724,6 +6008,7 @@ export default function App({
     gesturePrevDist: 0,
     gesturePrevAngle: 0,
     fillScreenPoints: [],
+    gradientStartScreen: null,
     selectStartScreen: null,
     selectScreenPoints: [],
     selectShape: 'lasso',
@@ -6015,6 +6300,59 @@ export default function App({
         setFillOverlay({mode, points: [{x: e.clientX, y: e.clientY}]});
         return;
       }
+    }
+
+    if (tool === 'gradient') {
+      if (
+        activeGradientDraftRef.current &&
+        !activeGradientDraftRef.current.isDraggingInitial
+      ) {
+        commitActiveGradientDraft(true);
+      }
+      const gs = gradientSettingsRef.current;
+      const viewportWorldBounds = getVisibleWorldBounds(
+        viewportRef.current.vw,
+        viewportRef.current.vh,
+        cameraRef.current,
+        64
+      );
+      const started = engine.beginGradientSession({
+        layerId: activeLayerIdRef.current,
+        startWorld: worldPos,
+        endWorld: worldPos,
+        shape: gs.shape,
+        stops: gs.stops,
+        opacity: gs.opacity,
+        scope: gs.scope,
+        viewportWorldBounds,
+        layers: board.layers,
+        regionReference: gs.regionReference,
+        regionTolerance: gs.regionTolerance,
+      });
+      if (!started.ok) {
+        showToast(started.reason ?? 'グラデーションを適用できませんでした');
+        return;
+      }
+
+      state.mode = 'gradient-draft';
+      state.primaryPointerId = e.pointerId;
+      state.primaryPointerType = e.pointerType;
+      state.gradientStartScreen = {x: e.clientX, y: e.clientY};
+      setIsActivelyDrawing(true);
+
+      const nextDraft: ActiveGradientDraft = {
+        layerId: activeLayerIdRef.current,
+        startWorld: {...worldPos},
+        endWorld: {...worldPos},
+        shape: gs.shape,
+        stops: sortGradientStops(gs.stops),
+        resolvedScope: started.resolvedScope ?? 'area',
+        isDraggingInitial: true,
+      };
+      activeGradientDraftRef.current = nextDraft;
+      setActiveGradientDraft(nextDraft);
+      requestRender();
+      return;
     }
 
     // Standard drawing stroke (pen / watercolor / oil / spray / eraser)
@@ -6456,6 +6794,47 @@ export default function App({
     }
 
     if (
+      state.mode === 'gradient-draft' &&
+      state.primaryPointerId === e.pointerId
+    ) {
+      const draft = activeGradientDraftRef.current;
+      if (draft) {
+        const rawWorld = screenToWorld(
+          e.clientX,
+          e.clientY,
+          viewportRef.current.vw,
+          viewportRef.current.vh,
+          cameraRef.current
+        );
+        const shouldSnap =
+          gradientSettingsRef.current.angleSnap15 || e.shiftKey;
+        let nextEnd = rawWorld;
+        if (shouldSnap) {
+          const dx = rawWorld.x - draft.startWorld.x;
+          const dy = rawWorld.y - draft.startWorld.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist > 1e-4) {
+            const step = Math.PI / 12;
+            const snapped = Math.round(Math.atan2(dy, dx) / step) * step;
+            nextEnd = {
+              x: draft.startWorld.x + Math.cos(snapped) * dist,
+              y: draft.startWorld.y + Math.sin(snapped) * dist,
+            };
+          }
+        }
+        engineRef.current?.updateGradientSession({endWorld: nextEnd});
+        const updatedDraft: ActiveGradientDraft = {
+          ...draft,
+          endWorld: nextEnd,
+        };
+        activeGradientDraftRef.current = updatedDraft;
+        setActiveGradientDraft(updatedDraft);
+        requestRender();
+      }
+      return;
+    }
+
+    if (
       state.mode === 'select-draft' &&
       state.primaryPointerId === e.pointerId &&
       state.selectStartScreen
@@ -6607,6 +6986,14 @@ export default function App({
     }
     if (state.mode === 'select-draft') {
       setSelectionDraftScreenPoints(null);
+    }
+    if (state.mode === 'gradient-draft' || activeGradientDraftRef.current) {
+      const draft = activeGradientDraftRef.current;
+      if (commitDraw && draft && !draft.isDraggingInitial) {
+        commitActiveGradientDraft(true);
+      } else {
+        cancelActiveGradientDraft();
+      }
     }
     resetInteractionToIdle();
   };
@@ -6898,6 +7285,21 @@ export default function App({
           applySelectionState(null);
         }
       }
+    } else if (state.mode === 'gradient-draft') {
+      const startScreen = state.gradientStartScreen;
+      const distScreen = startScreen
+        ? Math.hypot(clientX - startScreen.x, clientY - startScreen.y)
+        : 0;
+      if (!isExplicitRelease || distScreen < 6) {
+        cancelActiveGradientDraft();
+      } else {
+        setActiveGradientDraft((prev) => {
+          if (!prev) return null;
+          const next = {...prev, isDraggingInitial: false};
+          activeGradientDraftRef.current = next;
+          return next;
+        });
+      }
     }
 
     resetInteractionToIdle();
@@ -7027,6 +7429,7 @@ export default function App({
         oil: formatKeyBinding(shortcuts.toolOil, isMac),
         spray: formatKeyBinding(shortcuts.toolSpray, isMac),
         fill: formatKeyBinding(shortcuts.toolFill, isMac),
+        gradient: formatKeyBinding(shortcuts.toolGradient, isMac),
         select: formatKeyBinding(shortcuts.toolSelect, isMac),
         eyedropper: formatKeyBinding(shortcuts.eyedropperInstant, isMac),
         eraser: formatKeyBinding(shortcuts.toolEraser, isMac),
@@ -7206,7 +7609,7 @@ export default function App({
           activeSelection={activeSelection}
           transformSession={transformSession}
           activeTransformHandle={activeTransformHandle}
-          isInteracting={isActivelyDrawing}
+          isInteracting={isActivelyDrawing || Boolean(activeGradientDraft)}
           onChangeSelectionLayerScope={handleChangeSelectionLayerScope}
           onToggleSelectionCustomLayer={handleToggleSelectionCustomLayer}
           onStartTransformHandle={(handle, ev) =>
@@ -7232,6 +7635,22 @@ export default function App({
             commitActiveTransform();
           }}
           onAbortImageQueue={handleAbortImageQueue}
+        />
+      )}
+
+      {/* Interactive On-Canvas Gradient Handle & Confirmation Overlay */}
+      {activeGradientDraft && !isOverlayBlocking && (
+        <GradientOverlay
+          vw={viewport.vw}
+          vh={viewport.vh}
+          camera={camera}
+          dockPosition={dockPosition}
+          draft={activeGradientDraft}
+          angleSnap15={gradientSettings.angleSnap15}
+          onChangeEndpoints={handleUpdateGradientEndpoints}
+          onReverse={handleReverseActiveGradient}
+          onCommit={() => void commitActiveGradientDraft()}
+          onCancel={cancelActiveGradientDraft}
         />
       )}
 
@@ -7367,6 +7786,9 @@ export default function App({
           activeTool={activeTool}
           lastCreativeTool={lastCreativeTool}
           brushSettings={brushSettings}
+          gradientSettings={gradientSettings}
+          customGradientPresets={customGradientPresets}
+          hasActiveSelection={Boolean(activeSelection)}
           rulerSettings={rulerSettings}
           straightLineShortcutLabel={formatKeyBinding(
             shortcuts.straightLineHold,
@@ -7405,6 +7827,9 @@ export default function App({
             setActivePopover(null);
           }}
           onUpdateBrushSettings={handleUpdateBrushSettings}
+          onUpdateGradientSettings={handleUpdateGradientSettings}
+          onSaveCustomGradientPreset={handleSaveCustomGradientPreset}
+          onDeleteCustomGradientPreset={handleDeleteCustomGradientPreset}
           onUpdateRulerSettings={handleUpdateRulerSettings}
           onCenterRulerOnViewport={handleCenterRulerOnViewport}
           onChangeSelectionLayerScope={handleChangeSelectionLayerScope}
@@ -7440,6 +7865,9 @@ export default function App({
             setShowDataTransferModal(true);
           }}
           onOpenExportModal={() => {
+            if (activeGradientDraftRef.current) {
+              commitActiveGradientDraft(true);
+            }
             setExportScope('viewport');
             setShowExportModal(true);
           }}

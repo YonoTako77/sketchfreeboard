@@ -6,6 +6,7 @@ export type ShortcutActionId =
   | 'toolOil'
   | 'toolSpray'
   | 'toolFill'
+  | 'toolGradient'
   | 'toolSelect'
   | 'toolEraser'
   | 'toolHand'
@@ -240,6 +241,12 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     category: '描画ツール',
     label: '塗りつぶし',
     defaultBinding: {code: 'KeyG', key: 'G', mod: false, shift: false, alt: false},
+  },
+  {
+    id: 'toolGradient',
+    category: '描画ツール',
+    label: 'グラデーション',
+    defaultBinding: {code: 'KeyG', key: 'G', mod: false, shift: true, alt: false},
   },
   {
     id: 'toolSelect',

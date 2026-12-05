@@ -14,6 +14,14 @@ import {
   normalizeHistoryLimit,
 } from '../types/board';
 import {PageBounds} from '../types/sketchbook';
+import {
+  GradientRegionReference,
+  GradientScope,
+  GradientShape,
+  GradientStop,
+  buildCanvasGradient,
+  sortGradientStops,
+} from '../types/gradient';
 import {injectPngDpi} from './pngDpi';
 import {
   loadBoardTiles,
@@ -312,6 +320,20 @@ export class InfiniteCanvasEngine {
   }> = [];
   private selectionMask: SelectionRegion | null = null;
   private floatingTransform: FloatingTransformBuffer | null = null;
+  private activeGradientSession: {
+    layerId: LayerId;
+    startWorld: Point2D;
+    endWorld: Point2D;
+    shape: GradientShape;
+    stops: GradientStop[];
+    opacity: number;
+    resolvedScope: 'selection' | 'area' | 'region';
+    targetBounds: WorldBounds;
+    clipPolygon: Point2D[] | null;
+    regionMaskCanvas: HTMLCanvasElement | null;
+    regionGridBounds: WorldBounds | null;
+  } | null = null;
+  private gradientMaskScratchCanvas: HTMLCanvasElement | null = null;
   private pencilRenderer: PencilGraphiteRenderer;
   private airbrushRenderer: AirbrushRenderer;
   private stampRenderer: CustomStampRenderer;
@@ -473,6 +495,7 @@ export class InfiniteCanvasEngine {
     this.activeStroke = null;
     this.selectionMask = null;
     this.floatingTransform = null;
+    this.activeGradientSession = null;
     this.onHistoryChange?.();
 
     const records = this.tileStorageBridge
@@ -686,6 +709,9 @@ export class InfiniteCanvasEngine {
   public deleteLayerTiles(layerId: LayerId): void {
     if (this.activeStroke?.layerId === layerId) {
       this.activeStroke = null;
+    }
+    if (this.activeGradientSession?.layerId === layerId) {
+      this.activeGradientSession = null;
     }
     this.layerTiles.delete(layerId);
 
@@ -3932,6 +3958,526 @@ export class InfiniteCanvasEngine {
     return true;
   }
 
+  /**
+   * Extracts a 1px fringe-dilated binary alpha mask for a closed region starting at `startWorld`.
+   * Supports referencing either the active layer only OR all visible layers (e.g. coloring below line art).
+   */
+  private computeClosedRegionMask(
+    layerId: LayerId,
+    startWorld: Point2D,
+    viewportWorldBounds: WorldBounds,
+    tolerance: number,
+    layers: readonly LayerConfig[],
+    referenceMode: GradientRegionReference
+  ): {
+    maskCanvas: HTMLCanvasElement;
+    regionBounds: WorldBounds;
+    gridBounds: WorldBounds;
+  } | null {
+    const page = this.pageBounds;
+    if (
+      page &&
+      (startWorld.x < 0 ||
+        startWorld.y < 0 ||
+        startWorld.x >= page.width ||
+        startWorld.y >= page.height)
+    ) {
+      return null;
+    }
+
+    const minX = page
+      ? 0
+      : Math.floor(Math.min(viewportWorldBounds.minX, startWorld.x - 16));
+    const minY = page
+      ? 0
+      : Math.floor(Math.min(viewportWorldBounds.minY, startWorld.y - 16));
+    const maxX = page
+      ? page.width
+      : Math.ceil(Math.max(viewportWorldBounds.maxX, startWorld.x + 16));
+    const maxY = page
+      ? page.height
+      : Math.ceil(Math.max(viewportWorldBounds.maxY, startWorld.y + 16));
+
+    const worldW = Math.max(1, maxX - minX);
+    const worldH = Math.max(1, maxY - minY);
+
+    const maxDim = 1200;
+    const scale = Math.min(1, maxDim / Math.max(worldW, worldH));
+    const gridW = Math.max(1, Math.round(worldW * scale));
+    const gridH = Math.max(1, Math.round(worldH * scale));
+
+    const workCanvas = document.createElement('canvas');
+    workCanvas.width = gridW;
+    workCanvas.height = gridH;
+    const wCtx = workCanvas.getContext('2d', {willReadFrequently: true});
+    if (!wCtx) return null;
+
+    const tileRange = getTileRangeForBounds({minX, minY, maxX, maxY});
+    wCtx.save();
+    wCtx.scale(scale, scale);
+    wCtx.translate(-minX, -minY);
+
+    if (referenceMode === 'all') {
+      for (const layer of layers) {
+        if (!layer.visible || layer.opacity <= 0) continue;
+        const tileMap = this.layerTiles.get(layer.id);
+        if (!tileMap || tileMap.size === 0) continue;
+        wCtx.save();
+        wCtx.globalAlpha = layer.opacity;
+        this.drawTileMapSeamless(wCtx, tileMap, tileRange, {
+          maxStitchDim: 3072,
+          desiredScreenScale: scale,
+        });
+        wCtx.restore();
+      }
+    } else {
+      const layerMap = this.layerTiles.get(layerId);
+      this.drawTileMapSeamless(wCtx, layerMap, tileRange, {
+        maxStitchDim: 3072,
+        desiredScreenScale: scale,
+      });
+    }
+    wCtx.restore();
+
+    const sx = clamp(Math.floor((startWorld.x - minX) * scale), 0, gridW - 1);
+    const sy = clamp(Math.floor((startWorld.y - minY) * scale), 0, gridH - 1);
+
+    const srcData = wCtx.getImageData(0, 0, gridW, gridH).data;
+    const startIdx = (sy * gridW + sx) * 4;
+    const sr = srcData[startIdx];
+    const sg = srcData[startIdx + 1];
+    const sb = srcData[startIdx + 2];
+    const sa = srcData[startIdx + 3];
+
+    const tol = clamp(tolerance, 0, 120) * 2.55;
+    const visited = new Uint8Array(gridW * gridH);
+    const filled = new Uint8Array(gridW * gridH);
+
+    const matchesTarget = (pixelOffset: number): boolean => {
+      const idx = pixelOffset * 4;
+      const a = srcData[idx + 3];
+      if (sa < 12) {
+        return a <= Math.max(24, tol * 0.7);
+      }
+      if (a < 12) return false;
+      const dr = Math.abs(srcData[idx] - sr);
+      const dg = Math.abs(srcData[idx + 1] - sg);
+      const db = Math.abs(srcData[idx + 2] - sb);
+      const da = Math.abs(a - sa);
+      return dr <= tol && dg <= tol && db <= tol && da <= tol + 24;
+    };
+
+    const stack: number[] = [sx, sy];
+    let filledCount = 0;
+
+    while (stack.length > 0) {
+      const cy = stack.pop()!;
+      let cx = stack.pop()!;
+      const rowOffset = cy * gridW;
+
+      while (cx >= 0 && !visited[rowOffset + cx] && matchesTarget(rowOffset + cx)) {
+        cx--;
+      }
+      cx++;
+
+      let spanAbove = false;
+      let spanBelow = false;
+
+      while (
+        cx < gridW &&
+        !visited[rowOffset + cx] &&
+        matchesTarget(rowOffset + cx)
+      ) {
+        const idx = rowOffset + cx;
+        visited[idx] = 1;
+        filled[idx] = 1;
+        filledCount++;
+
+        if (cy > 0) {
+          const upIdx = idx - gridW;
+          const upMatch = !visited[upIdx] && matchesTarget(upIdx);
+          if (!spanAbove && upMatch) {
+            stack.push(cx, cy - 1);
+            spanAbove = true;
+          } else if (spanAbove && !upMatch) {
+            spanAbove = false;
+          }
+        }
+        if (cy < gridH - 1) {
+          const downIdx = idx + gridW;
+          const downMatch = !visited[downIdx] && matchesTarget(downIdx);
+          if (!spanBelow && downMatch) {
+            stack.push(cx, cy + 1);
+            spanBelow = true;
+          } else if (spanBelow && !downMatch) {
+            spanBelow = false;
+          }
+        }
+        cx++;
+      }
+    }
+
+    if (filledCount === 0) return null;
+
+    const maskCanvas = document.createElement('canvas');
+    maskCanvas.width = gridW;
+    maskCanvas.height = gridH;
+    const mCtx = maskCanvas.getContext('2d');
+    if (!mCtx) return null;
+    const outImg = mCtx.createImageData(gridW, gridH);
+    const out = outImg.data;
+
+    let minGx = gridW;
+    let minGy = gridH;
+    let maxGx = 0;
+    let maxGy = 0;
+
+    for (let y = 0; y < gridH; y++) {
+      const row = y * gridW;
+      for (let x = 0; x < gridW; x++) {
+        const i = row + x;
+        let on = filled[i] === 1;
+        if (!on) {
+          if (
+            (x > 0 && filled[i - 1]) ||
+            (x < gridW - 1 && filled[i + 1]) ||
+            (y > 0 && filled[i - gridW]) ||
+            (y < gridH - 1 && filled[i + gridW])
+          ) {
+            on = true;
+          }
+        }
+        if (on) {
+          const p = i * 4;
+          out[p] = 255;
+          out[p + 1] = 255;
+          out[p + 2] = 255;
+          out[p + 3] = 255;
+          if (x < minGx) minGx = x;
+          if (x > maxGx) maxGx = x;
+          if (y < minGy) minGy = y;
+          if (y > maxGy) maxGy = y;
+        }
+      }
+    }
+    mCtx.putImageData(outImg, 0, 0);
+
+    const invScale = 1 / scale;
+    const regionBounds: WorldBounds = {
+      minX: Math.max(minX, Math.floor(minX + minGx * invScale) - 2),
+      minY: Math.max(minY, Math.floor(minY + minGy * invScale) - 2),
+      maxX: Math.min(maxX, Math.ceil(minX + (maxGx + 1) * invScale) + 2),
+      maxY: Math.min(maxY, Math.ceil(minY + (maxGy + 1) * invScale) + 2),
+    };
+
+    return {
+      maskCanvas,
+      regionBounds,
+      gridBounds: {minX, minY, maxX, maxY},
+    };
+  }
+
+  public beginGradientSession(options: {
+    layerId: LayerId;
+    startWorld: Point2D;
+    endWorld: Point2D;
+    shape: GradientShape;
+    stops: readonly GradientStop[];
+    opacity: number;
+    scope: GradientScope;
+    viewportWorldBounds: WorldBounds;
+    layers: readonly LayerConfig[];
+    regionReference: GradientRegionReference;
+    regionTolerance: number;
+  }): {
+    ok: boolean;
+    resolvedScope?: 'selection' | 'area' | 'region';
+    reason?: string;
+  } {
+    const page = this.pageBounds;
+    const sortedStops = sortGradientStops(options.stops);
+    const safeOpacity = clamp(options.opacity, 0.05, 1);
+
+    // 1) Active Selection takes highest priority
+    if (this.selectionMask && this.selectionMask.worldPoints.length >= 3) {
+      let targetBounds: WorldBounds = {...this.selectionMask.bounds};
+      if (page) {
+        targetBounds = {
+          minX: Math.max(0, targetBounds.minX),
+          minY: Math.max(0, targetBounds.minY),
+          maxX: Math.min(page.width, targetBounds.maxX),
+          maxY: Math.min(page.height, targetBounds.maxY),
+        };
+        if (
+          targetBounds.maxX <= targetBounds.minX ||
+          targetBounds.maxY <= targetBounds.minY
+        ) {
+          return {ok: false, reason: '選択範囲が用紙の外側にあります'};
+        }
+      }
+      this.activeGradientSession = {
+        layerId: options.layerId,
+        startWorld: {...options.startWorld},
+        endWorld: {...options.endWorld},
+        shape: options.shape,
+        stops: sortedStops,
+        opacity: safeOpacity,
+        resolvedScope: 'selection',
+        targetBounds,
+        clipPolygon: this.selectionMask.worldPoints.map((p) => ({...p})),
+        regionMaskCanvas: null,
+        regionGridBounds: null,
+      };
+      return {ok: true, resolvedScope: 'selection'};
+    }
+
+    // 2) Closed Region (flood-fill mask computed once at drag start)
+    if (options.scope === 'region') {
+      const region = this.computeClosedRegionMask(
+        options.layerId,
+        options.startWorld,
+        options.viewportWorldBounds,
+        options.regionTolerance,
+        options.layers,
+        options.regionReference
+      );
+      if (!region) {
+        return {
+          ok: false,
+          reason: page
+            ? '用紙内の塗りつぶし可能な閉領域が見つかりませんでした'
+            : '閉じた領域が見つかりませんでした',
+        };
+      }
+      this.activeGradientSession = {
+        layerId: options.layerId,
+        startWorld: {...options.startWorld},
+        endWorld: {...options.endWorld},
+        shape: options.shape,
+        stops: sortedStops,
+        opacity: safeOpacity,
+        resolvedScope: 'region',
+        targetBounds: region.regionBounds,
+        clipPolygon: null,
+        regionMaskCanvas: region.maskCanvas,
+        regionGridBounds: region.gridBounds,
+      };
+      return {ok: true, resolvedScope: 'region'};
+    }
+
+    // 3) Whole Page (ShiroBook) OR Snapshot of Visible Viewport (ShiroBoard)
+    const targetBounds: WorldBounds = page
+      ? {minX: 0, minY: 0, maxX: page.width, maxY: page.height}
+      : {
+          minX: Math.floor(options.viewportWorldBounds.minX),
+          minY: Math.floor(options.viewportWorldBounds.minY),
+          maxX: Math.ceil(options.viewportWorldBounds.maxX),
+          maxY: Math.ceil(options.viewportWorldBounds.maxY),
+        };
+
+    this.activeGradientSession = {
+      layerId: options.layerId,
+      startWorld: {...options.startWorld},
+      endWorld: {...options.endWorld},
+      shape: options.shape,
+      stops: sortedStops,
+      opacity: safeOpacity,
+      resolvedScope: 'area',
+      targetBounds,
+      clipPolygon: null,
+      regionMaskCanvas: null,
+      regionGridBounds: null,
+    };
+    return {ok: true, resolvedScope: 'area'};
+  }
+
+  public updateGradientSession(patch: {
+    startWorld?: Point2D;
+    endWorld?: Point2D;
+    shape?: GradientShape;
+    stops?: readonly GradientStop[];
+    opacity?: number;
+  }): boolean {
+    const s = this.activeGradientSession;
+    if (!s) return false;
+    if (patch.startWorld) s.startWorld = {...patch.startWorld};
+    if (patch.endWorld) s.endWorld = {...patch.endWorld};
+    if (patch.shape) s.shape = patch.shape;
+    if (patch.stops) s.stops = sortGradientStops(patch.stops);
+    if (patch.opacity !== undefined) s.opacity = clamp(patch.opacity, 0.05, 1);
+    return true;
+  }
+
+  public hasActiveGradientSession(): boolean {
+    return this.activeGradientSession !== null;
+  }
+
+  public cancelGradientSession(): void {
+    this.activeGradientSession = null;
+  }
+
+  private buildMaskedGradientCanvas(
+    session: NonNullable<InfiniteCanvasEngine['activeGradientSession']>
+  ): HTMLCanvasElement | null {
+    const mask = session.regionMaskCanvas;
+    const gridBounds = session.regionGridBounds;
+    if (!mask || !gridBounds) return null;
+
+    if (!this.gradientMaskScratchCanvas) {
+      this.gradientMaskScratchCanvas = document.createElement('canvas');
+    }
+    const scratch = this.gradientMaskScratchCanvas;
+    if (scratch.width !== mask.width || scratch.height !== mask.height) {
+      scratch.width = mask.width;
+      scratch.height = mask.height;
+    }
+    const sCtx = scratch.getContext('2d');
+    if (!sCtx) return null;
+
+    const worldW = Math.max(1, gridBounds.maxX - gridBounds.minX);
+    const worldH = Math.max(1, gridBounds.maxY - gridBounds.minY);
+    const scaleX = mask.width / worldW;
+    const scaleY = mask.height / worldH;
+
+    sCtx.save();
+    sCtx.setTransform(1, 0, 0, 1, 0, 0);
+    sCtx.globalAlpha = 1;
+    sCtx.globalCompositeOperation = 'copy';
+    sCtx.drawImage(mask, 0, 0);
+
+    sCtx.globalCompositeOperation = 'source-in';
+    sCtx.scale(scaleX, scaleY);
+    sCtx.translate(-gridBounds.minX, -gridBounds.minY);
+    sCtx.fillStyle = buildCanvasGradient(
+      sCtx,
+      session.shape,
+      session.startWorld.x,
+      session.startWorld.y,
+      session.endWorld.x,
+      session.endWorld.y,
+      session.stops,
+      session.opacity
+    );
+    sCtx.fillRect(gridBounds.minX, gridBounds.minY, worldW, worldH);
+    sCtx.restore();
+
+    return scratch;
+  }
+
+  private renderGradientSessionOnWorldCtx(
+    ctx: CanvasRenderingContext2D,
+    session: NonNullable<InfiniteCanvasEngine['activeGradientSession']>,
+    layerOpacity: number
+  ): void {
+    ctx.save();
+    ctx.globalAlpha = layerOpacity;
+
+    if (session.regionMaskCanvas && session.regionGridBounds) {
+      const masked = this.buildMaskedGradientCanvas(session);
+      if (masked) {
+        const gb = session.regionGridBounds;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(
+          masked,
+          gb.minX,
+          gb.minY,
+          gb.maxX - gb.minX,
+          gb.maxY - gb.minY
+        );
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (session.clipPolygon && session.clipPolygon.length >= 3) {
+      this.applyPolygonClip(ctx, session.clipPolygon);
+    }
+
+    const tb = session.targetBounds;
+    ctx.fillStyle = buildCanvasGradient(
+      ctx,
+      session.shape,
+      session.startWorld.x,
+      session.startWorld.y,
+      session.endWorld.x,
+      session.endWorld.y,
+      session.stops,
+      session.opacity
+    );
+    ctx.fillRect(tb.minX, tb.minY, tb.maxX - tb.minX, tb.maxY - tb.minY);
+    ctx.restore();
+  }
+
+  public commitGradientSession(): boolean {
+    const session = this.activeGradientSession;
+    if (!session) return false;
+    this.activeGradientSession = null;
+
+    const tb = session.targetBounds;
+    if (tb.maxX <= tb.minX || tb.maxY <= tb.minY) {
+      return false;
+    }
+
+    const entry: HistoryEntry = {tiles: new Map()};
+
+    if (session.regionMaskCanvas && session.regionGridBounds) {
+      const masked = this.buildMaskedGradientCanvas(session);
+      if (!masked) return false;
+      const gb = session.regionGridBounds;
+      const gw = gb.maxX - gb.minX;
+      const gh = gb.maxY - gb.minY;
+
+      this.drawAcrossTiles(
+        session.layerId,
+        tb,
+        entry,
+        null,
+        (tileCtx) => {
+          tileCtx.imageSmoothingEnabled = true;
+          tileCtx.imageSmoothingQuality = 'high';
+          tileCtx.drawImage(masked, gb.minX, gb.minY, gw, gh);
+        },
+        true
+      );
+    } else {
+      const hasClip = Boolean(
+        session.clipPolygon && session.clipPolygon.length >= 3
+      );
+      this.drawAcrossTiles(
+        session.layerId,
+        tb,
+        entry,
+        null,
+        (tileCtx) => {
+          if (hasClip && session.clipPolygon) {
+            this.applyPolygonClip(tileCtx, session.clipPolygon);
+          }
+          tileCtx.fillStyle = buildCanvasGradient(
+            tileCtx,
+            session.shape,
+            session.startWorld.x,
+            session.startWorld.y,
+            session.endWorld.x,
+            session.endWorld.y,
+            session.stops,
+            session.opacity
+          );
+          tileCtx.fillRect(
+            tb.minX,
+            tb.minY,
+            tb.maxX - tb.minX,
+            tb.maxY - tb.minY
+          );
+        },
+        true
+      );
+    }
+
+    this.finalizeHistoryEntry(entry);
+    return true;
+  }
+
   private drawBoardGrid(
     ctx: CanvasRenderingContext2D,
     worldBounds: WorldBounds,
@@ -4250,6 +4796,18 @@ export class InfiniteCanvasEngine {
       );
       ctx.drawImage(floatingEntry.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
       ctx.restore();
+    }
+
+    // Live interactive gradient preview at the target layer's exact z-order
+    if (
+      this.activeGradientSession &&
+      this.activeGradientSession.layerId === layer.id
+    ) {
+      this.renderGradientSessionOnWorldCtx(
+        ctx,
+        this.activeGradientSession,
+        layer.opacity
+      );
     }
 
     ctx.restore();

@@ -19,6 +19,10 @@ import {
   resolveBoardResolutionScale,
   resolveToolBrushProfileMap,
 } from '../types/board';
+import {
+  CustomGradientPreset,
+  sanitizeCustomGradientPresets,
+} from '../types/gradient';
 import {resolveGlobalPressureSettings} from '../engine/strokeDynamics';
 import {
   ShortcutMap,
@@ -56,6 +60,7 @@ export interface BackupAppSettings {
   globalPressure?: GlobalPressureSettings;
   toolBrushProfiles?: ToolBrushProfileMap;
   historyLimit?: number;
+  customGradients?: CustomGradientPreset[];
 }
 
 interface ManifestTileEntry {
@@ -238,6 +243,12 @@ function sanitizeSettings(raw: unknown): BackupAppSettings | undefined {
   }
   if (typeof obj.historyLimit === 'number' && Number.isFinite(obj.historyLimit)) {
     settings.historyLimit = normalizeHistoryLimit(obj.historyLimit);
+  }
+  if (Array.isArray(obj.customGradients)) {
+    const cleanGrads = sanitizeCustomGradientPresets(obj.customGradients);
+    if (cleanGrads.length > 0) {
+      settings.customGradients = cleanGrads;
+    }
   }
   return settings;
 }
