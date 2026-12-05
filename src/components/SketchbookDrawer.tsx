@@ -1,4 +1,4 @@
-import React, {useMemo, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   ArrowLeftRight,
   BookOpen,
@@ -30,6 +30,8 @@ interface SketchbookDrawerProps {
   isOpen: boolean;
   books: readonly SketchbookRecord[];
   activeBookId: string;
+  viewportWidth?: number;
+  viewportHeight?: number;
   storageStatus: SketchbookStorageStatus;
   storageBusyMessage: string | null;
   onClose: () => void;
@@ -55,6 +57,8 @@ export const SketchbookDrawer: React.FC<SketchbookDrawerProps> = ({
   isOpen,
   books,
   activeBookId,
+  viewportWidth,
+  viewportHeight,
   storageStatus,
   storageBusyMessage,
   onClose,
@@ -70,13 +74,25 @@ export const SketchbookDrawer: React.FC<SketchbookDrawerProps> = ({
   onPrintBookPdf,
   onSwitchToInfiniteBoard,
 }) => {
-  const presets = useMemo(() => getSketchbookSizePresets(), []);
+  const presets = useMemo(
+    () => getSketchbookSizePresets(viewportWidth, viewportHeight),
+    // Refresh device dimensions whenever drawer opens or viewport changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isOpen, viewportWidth, viewportHeight]
+  );
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [selectedPreset, setSelectedPreset] =
     useState<SketchbookSizePresetId>('device');
   const [customWidth, setCustomWidth] = useState(presets[0]?.width ?? 1920);
   const [customHeight, setCustomHeight] = useState(presets[0]?.height ?? 1080);
+
+  useEffect(() => {
+    if (selectedPreset === 'device' && presets[0]) {
+      setCustomWidth(presets[0].width);
+      setCustomHeight(presets[0].height);
+    }
+  }, [presets, selectedPreset]);
 
   const [editingBookId, setEditingBookId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');

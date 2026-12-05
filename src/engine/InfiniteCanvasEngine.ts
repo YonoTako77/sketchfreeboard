@@ -4068,11 +4068,20 @@ export class InfiniteCanvasEngine {
       this.drawBoardGrid(ctx, pageVisibleBounds, camera.zoom, grid);
       ctx.restore();
 
-      ctx.save();
-      ctx.strokeStyle = 'rgba(24, 24, 27, 0.14)';
-      ctx.lineWidth = Math.max(0.75, 1 / camera.zoom);
-      ctx.strokeRect(0, 0, page.width, page.height);
-      ctx.restore();
+      const isFullBleedCoveringViewport =
+        Math.abs(camera.rotation) < 1e-4 &&
+        visibleBounds.minX >= -0.5 &&
+        visibleBounds.minY >= -0.5 &&
+        visibleBounds.maxX <= page.width + 0.5 &&
+        visibleBounds.maxY <= page.height + 0.5;
+
+      if (!isFullBleedCoveringViewport) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(24, 24, 27, 0.14)';
+        ctx.lineWidth = Math.max(0.75, 1 / camera.zoom);
+        ctx.strokeRect(0, 0, page.width, page.height);
+        ctx.restore();
+      }
       return;
     }
 

@@ -42,13 +42,20 @@ export interface SketchbookSizePreset {
   height: number;
 }
 
-export function computeDevicePageSize(): PageBounds {
-  if (typeof window === 'undefined') {
-    return {width: 1920, height: 1080};
-  }
-  const vw = Math.max(360, window.innerWidth || 1280);
-  const vh = Math.max(360, window.innerHeight || 800);
-  const dpr = Math.min(2, Math.max(1.25, window.devicePixelRatio || 1.5));
+export function computeDevicePageSize(
+  viewportWidth?: number,
+  viewportHeight?: number
+): PageBounds {
+  const fallbackW =
+    typeof window !== 'undefined' ? window.innerWidth || 1280 : 1920;
+  const fallbackH =
+    typeof window !== 'undefined' ? window.innerHeight || 800 : 1080;
+  const vw = Math.max(320, viewportWidth && viewportWidth > 0 ? viewportWidth : fallbackW);
+  const vh = Math.max(320, viewportHeight && viewportHeight > 0 ? viewportHeight : fallbackH);
+  const dpr =
+    typeof window !== 'undefined'
+      ? Math.min(2, Math.max(1.25, window.devicePixelRatio || 1.5))
+      : 1;
   let rawW = vw * dpr;
   let rawH = vh * dpr;
   const maxLongEdge = 2560;
@@ -58,21 +65,24 @@ export function computeDevicePageSize(): PageBounds {
     rawW *= scale;
     rawH *= scale;
   }
-  const round8 = (n: number) =>
-    Math.max(MIN_PAGE_DIM, Math.min(MAX_PAGE_DIM, Math.round(n / 8) * 8));
+  const round1 = (n: number) =>
+    Math.max(MIN_PAGE_DIM, Math.min(MAX_PAGE_DIM, Math.round(n)));
   return {
-    width: round8(rawW),
-    height: round8(rawH),
+    width: round1(rawW),
+    height: round1(rawH),
   };
 }
 
-export function getSketchbookSizePresets(): SketchbookSizePreset[] {
-  const dev = computeDevicePageSize();
+export function getSketchbookSizePresets(
+  viewportWidth?: number,
+  viewportHeight?: number
+): SketchbookSizePreset[] {
+  const dev = computeDevicePageSize(viewportWidth, viewportHeight);
   return [
     {
       id: 'device',
       label: '端末サイズ',
-      desc: `現在の画面にフィット (${dev.width}×${dev.height})`,
+      desc: `現在の画面に全面フィット (${dev.width}×${dev.height})`,
       width: dev.width,
       height: dev.height,
     },
@@ -275,20 +285,50 @@ export function computeFitPageCamera(
   pageH: number,
   vw: number,
   vh: number,
-  paddingPx = 64
+  paddingPx = 64,
+  options?: {fullBleed?: boolean}
 ): CameraState {
   const safeVw = Math.max(240, vw);
   const safeVh = Math.max(240, vh);
-  const availW = Math.max(120, safeVw - paddingPx * 2);
-  const availH = Math.max(120, safeVh - paddingPx * 2);
-  const fitZoom = Math.min(availW / Math.max(1, pageW), availH / Math.max(1, pageH));
+  const safePageW = Math.max(1, pageW);
+  const safePageH = Math.max(1, pageH);
+
+  let fitZoom: number;
+  if (options?.fullBleed) {
+    const zoomX = safeVw / safePageW;
+    const zoomY = safeVh / safePageH;
+    const relDiff = Math.abs(zoomX - zoomY) / Math.max(zoomX, zoomY);
+    // Cover tiny rounding drift (<1.5%) edge-to-edge; contain cleanly if rotated/different screen ratio
+    fitZoom = relDiff < 0.015 ? Math.max(zoomX, zoomY) : Math.min(zoomX, zoomY);
+  } else {
+    const availW = Math.max(120, safeVw - paddingPx * 2);
+    const availH = Math.max(120, safeVh - paddingPx * 2);
+    fitZoom = Math.min(availW / safePageW, availH / safePageH);
+  }
+
   const clampedZoom = Math.max(0.12, Math.min(4, fitZoom));
   return {
-    x: pageW * 0.5,
-    y: pageH * 0.5,
+    x: safePageW * 0.5,
+    y: safePageH * 0.5,
     zoom: clampedZoom,
     rotation: 0,
   };
+}
+
+export function computeBookFitCamera(
+  book: Pick<SketchbookRecord, 'pageWidth' | 'pageHeight' | 'sizePreset'>,
+  vw: number,
+  vh: number
+): CameraState {
+  const isDevicePreset = book.sizePreset === 'device';
+  return computeFitPageCamera(
+    book.pageWidth,
+    book.pageHeight,
+    vw,
+    vh,
+    isDevicePreset ? 0 : 64,
+    {fullBleed: isDevicePreset}
+  );
 }
 
 export function clampCameraToPageBounds(

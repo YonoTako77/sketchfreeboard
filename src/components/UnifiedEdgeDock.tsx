@@ -17,6 +17,7 @@ import {
   FileArchive,
   FlipHorizontal2,
   FolderOpen,
+  FolderSync,
   Hand,
   Infinity as InfinityIcon,
   Keyboard,
@@ -92,11 +93,27 @@ import {
 } from '../types/customBrush';
 import {AppMode} from '../types/sketchbook';
 
+export interface SketchbookDockPager {
+  bookTitle: string;
+  pageWidth: number;
+  pageHeight: number;
+  currentPageNumber: number;
+  totalPages: number;
+  isTransitioning: boolean;
+  needsOsReconnect: boolean;
+  savedDirectoryName: string | null;
+  onPrevPage: () => void;
+  onNextPage: () => void;
+  onOpenOverview: () => void;
+  onReconnectOsFolder: () => void;
+}
+
 interface UnifiedEdgeDockProps {
   appMode?: AppMode;
   maxLayers?: number;
   memoryAdvisory?: string | null;
   storageLabel?: string;
+  sketchbookPager?: SketchbookDockPager;
   onMergeLayerDown?: (id: LayerId) => void;
   onSwitchAppMode?: (mode: AppMode) => void;
   dockPosition: DockPosition;
@@ -359,6 +376,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   maxLayers,
   memoryAdvisory,
   storageLabel,
+  sketchbookPager,
   onMergeLayerDown,
   onSwitchAppMode,
   dockPosition,
@@ -587,8 +605,16 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
         <button
           type="button"
           onClick={onToggleCollapse}
-          title="ツールバーを展開 (Tab)"
-          aria-label="ツールバーを展開"
+          title={
+            appMode === 'sketchbook' && sketchbookPager
+              ? `ツールバーを展開 (Tab) · P.${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages}`
+              : 'ツールバーを展開 (Tab)'
+          }
+          aria-label={
+            appMode === 'sketchbook' && sketchbookPager
+              ? `ツールバーを展開（現在 ${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages} ページ）`
+              : 'ツールバーを展開'
+          }
           className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-2xl bg-white/92 backdrop-blur-md border border-zinc-200/90 shadow-lg shadow-zinc-900/8 text-zinc-700 hover:text-zinc-900 hover:bg-white transition-colors"
         >
           <span
@@ -600,6 +626,11 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               className="w-3.5 h-3.5 text-blue-600 shrink-0"
               aria-hidden="true"
             />
+          )}
+          {appMode === 'sketchbook' && sketchbookPager && (
+            <span className="font-mono text-[11px] font-semibold tabular-nums text-zinc-700 whitespace-nowrap">
+              P.{sketchbookPager.currentPageNumber}/{sketchbookPager.totalPages}
+            </span>
           )}
           <ExpandIcon className="w-4 h-4 shrink-0" />
         </button>
@@ -2397,10 +2428,14 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-zinc-900 truncate">
-                    {board.title}
+                    {appMode === 'sketchbook' && sketchbookPager
+                      ? sketchbookPager.bookTitle
+                      : board.title}
                   </div>
-                  <div className="text-[11px] font-mono tabular-nums text-zinc-500">
-                    {zoomPercent}% · {displayDeg}°
+                  <div className="text-[11px] font-mono tabular-nums text-zinc-500 truncate">
+                    {appMode === 'sketchbook' && sketchbookPager
+                      ? `P.${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages} · ${sketchbookPager.pageWidth}×${sketchbookPager.pageHeight} · ${zoomPercent}% · ${displayDeg}°`
+                      : `${zoomPercent}% · ${displayDeg}°`}
                   </div>
                 </div>
                 <button
@@ -2412,6 +2447,25 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   <X className="w-4 h-4" />
                 </button>
               </div>
+
+              {appMode === 'sketchbook' && sketchbookPager?.needsOsReconnect && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSetActivePopover(null);
+                    sketchbookPager.onReconnectOsFolder();
+                  }}
+                  className="w-full min-h-[40px] px-3 flex items-center justify-center gap-1.5 rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 transition-colors"
+                >
+                  <FolderSync className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    OSフォルダ再接続
+                    {sketchbookPager.savedDirectoryName
+                      ? ` (${sketchbookPager.savedDirectoryName})`
+                      : ''}
+                  </span>
+                </button>
+              )}
 
               {/* Camera Zoom & Rotation Controls */}
               <div className="space-y-2">
@@ -2741,8 +2795,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
         <div
           className={`flex ${
             isVertical
-              ? 'flex-col py-1.5 px-1.5 gap-1'
-              : 'flex-row px-1 sm:px-1.5 py-1 sm:py-1.5 gap-0.5 sm:gap-1'
+              ? 'flex-col py-1.5 px-1.5 gap-1 max-h-[calc(100dvh-16px)] overflow-y-auto'
+              : 'flex-row px-1 sm:px-1.5 py-1 sm:py-1.5 gap-0.5 sm:gap-1 max-w-[calc(100vw-12px)] overflow-x-auto'
           } items-center rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-lg shadow-zinc-900/8`}
         >
           {/* 1. One-tap Collapse (Zen Mode) */}
@@ -3357,16 +3411,166 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             <Redo2 className="w-4 h-4" />
           </button>
 
+          {appMode === 'sketchbook' && sketchbookPager && (() => {
+            const isFirstPage = sketchbookPager.currentPageNumber <= 1;
+            const isLastPage =
+              sketchbookPager.currentPageNumber >= sketchbookPager.totalPages;
+            const disabledNav = sketchbookPager.isTransitioning;
+            const closePopoverIfOpen = () => {
+              if (activePopover !== null) {
+                onSetActivePopover(null);
+              }
+            };
+
+            return (
+              <>
+                <div className={dividerClass} />
+                {isVertical ? (
+                  <div
+                    role="group"
+                    aria-label="ページ切替・一覧"
+                    className="w-[44px] flex flex-col items-center gap-0.5 p-0.5 rounded-xl bg-zinc-100/90 shrink-0"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closePopoverIfOpen();
+                        sketchbookPager.onPrevPage();
+                      }}
+                      disabled={isFirstPage || disabledNav}
+                      title="前のページへ (PageUp)"
+                      aria-label="前のページへ"
+                      className="w-full h-[22px] flex items-center justify-center rounded-lg text-zinc-700 hover:bg-white hover:text-zinc-900 disabled:opacity-30 transition-colors"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closePopoverIfOpen();
+                        sketchbookPager.onOpenOverview();
+                      }}
+                      disabled={disabledNav}
+                      title={`ページ一覧を開く（${sketchbookPager.bookTitle} · P.${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages}）`}
+                      aria-label={`現在 ${sketchbookPager.currentPageNumber} / ${sketchbookPager.totalPages} ページ。タップしてページ一覧を開く`}
+                      className="w-full py-1 px-0.5 flex items-center justify-center rounded-lg bg-white text-zinc-900 shadow-xs hover:bg-zinc-50 disabled:opacity-50 font-mono text-[10px] font-semibold tabular-nums leading-tight transition-colors"
+                    >
+                      {sketchbookPager.currentPageNumber}/
+                      {sketchbookPager.totalPages}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closePopoverIfOpen();
+                        sketchbookPager.onNextPage();
+                      }}
+                      disabled={disabledNav}
+                      title={
+                        isLastPage
+                          ? '新しい白紙ページをめくって追加 (PageDown)'
+                          : '次のページへ (PageDown)'
+                      }
+                      aria-label={
+                        isLastPage
+                          ? '新しい白紙ページを追加'
+                          : '次のページへ'
+                      }
+                      className={`w-full h-[22px] flex items-center justify-center rounded-lg disabled:opacity-40 transition-colors ${
+                        isLastPage
+                          ? 'bg-zinc-900 text-white hover:bg-zinc-800'
+                          : 'text-zinc-700 hover:bg-white hover:text-zinc-900'
+                      }`}
+                    >
+                      {isLastPage ? (
+                        <Plus className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    role="group"
+                    aria-label="ページ切替・一覧"
+                    className="flex items-center gap-0.5 p-0.5 rounded-xl bg-zinc-100/90 shrink-0"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closePopoverIfOpen();
+                        sketchbookPager.onPrevPage();
+                      }}
+                      disabled={isFirstPage || disabledNav}
+                      title="前のページへ (PageUp)"
+                      aria-label="前のページへ"
+                      className="w-[22px] sm:w-[26px] h-[34px] flex items-center justify-center rounded-lg text-zinc-700 hover:bg-white hover:text-zinc-900 disabled:opacity-30 transition-colors shrink-0"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closePopoverIfOpen();
+                        sketchbookPager.onOpenOverview();
+                      }}
+                      disabled={disabledNav}
+                      title={`ページ一覧を開く（${sketchbookPager.bookTitle} · P.${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages}）`}
+                      aria-label={`現在 ${sketchbookPager.currentPageNumber} / ${sketchbookPager.totalPages} ページ。タップしてページ一覧を開く`}
+                      className="h-[34px] px-1.5 sm:px-2 flex items-center justify-center rounded-lg bg-white text-zinc-900 shadow-xs hover:bg-zinc-50 disabled:opacity-50 font-mono text-[11px] sm:text-xs font-semibold tabular-nums whitespace-nowrap transition-colors shrink-0"
+                    >
+                      <span className="hidden sm:inline">P.</span>
+                      {sketchbookPager.currentPageNumber}/
+                      {sketchbookPager.totalPages}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closePopoverIfOpen();
+                        sketchbookPager.onNextPage();
+                      }}
+                      disabled={disabledNav}
+                      title={
+                        isLastPage
+                          ? '新しい白紙ページをめくって追加 (PageDown)'
+                          : '次のページへ (PageDown)'
+                      }
+                      aria-label={
+                        isLastPage
+                          ? '新しい白紙ページを追加'
+                          : '次のページへ'
+                      }
+                      className={`w-[22px] sm:w-[26px] h-[34px] flex items-center justify-center rounded-lg disabled:opacity-40 transition-colors shrink-0 ${
+                        isLastPage
+                          ? 'bg-zinc-900 text-white hover:bg-zinc-800'
+                          : 'text-zinc-700 hover:bg-white hover:text-zinc-900'
+                      }`}
+                    >
+                      {isLastPage ? (
+                        <Plus className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                )}
+              </>
+            );
+          })()}
+
           <div className={dividerClass} />
 
           {/* 9. Integrated Menu (Zoom/Rotate, Boards, Export, Dock Edge, Shortcuts, PWA) */}
           <button
             type="button"
             onClick={() => togglePopover('more')}
-            title="メニュー（表示・回転・ボード一覧・保存・配置切替・設定）"
+            title={
+              appMode === 'sketchbook' && sketchbookPager?.needsOsReconnect
+                ? 'メニュー（OSフォルダ再接続が必要です）'
+                : 'メニュー（表示・回転・ボード一覧・保存・配置切替・設定）'
+            }
             aria-label="メニューを開く"
             aria-expanded={activePopover === 'more'}
-            className={`${
+            className={`relative ${
               isVertical
                 ? 'w-[42px] h-[38px]'
                 : isTouchDevice
@@ -3379,6 +3583,12 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             }`}
           >
             <MoreHorizontal className="w-[18px] h-[18px]" />
+            {appMode === 'sketchbook' && sketchbookPager?.needsOsReconnect && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-blue-600 ring-2 ring-white"
+              />
+            )}
           </button>
         </div>
       </nav>

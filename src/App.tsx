@@ -147,7 +147,6 @@ import {
 } from './components/SelectionOverlay';
 import {ShortcutSettingsModal} from './components/ShortcutSettingsModal';
 import {UnifiedEdgeDock} from './components/UnifiedEdgeDock';
-import {PageFlipHud} from './components/PageFlipHud';
 import {PageOverviewModal} from './components/PageOverviewModal';
 import {SketchbookDrawer} from './components/SketchbookDrawer';
 import {
@@ -158,8 +157,8 @@ import {
   SketchbookSizePresetId,
   SketchbookStorageStatus,
   clampCameraToPageBounds,
+  computeBookFitCamera,
   computeDevicePageSize,
-  computeFitPageCamera,
   computeSketchbookMemoryAdvisory,
   createNewSketchbook,
   createNewSketchbookPage,
@@ -1070,12 +1069,15 @@ export default function App({
           await adapter.savePage(page);
         }
 
-        const fitCamera = computeFitPageCamera(
-          book.pageWidth,
-          book.pageHeight,
-          viewportRef.current.vw,
-          viewportRef.current.vh
+        const liveVw = Math.max(
+          1,
+          Math.round(canvasRef.current?.clientWidth || viewportRef.current.vw)
         );
+        const liveVh = Math.max(
+          1,
+          Math.round(canvasRef.current?.clientHeight || viewportRef.current.vh)
+        );
+        const fitCamera = computeBookFitCamera(book, liveVw, liveVh);
 
         let updatedBook = book;
         if (book.lastOpenedPageId !== page.id) {
@@ -1165,7 +1167,15 @@ export default function App({
 
         let booksList = await init.adapter.listBooks();
         if (booksList.length === 0) {
-          const deviceSize = computeDevicePageSize();
+          const liveVw = Math.max(
+            1,
+            Math.round(canvasRef.current?.clientWidth || viewportRef.current.vw)
+          );
+          const liveVh = Math.max(
+            1,
+            Math.round(canvasRef.current?.clientHeight || viewportRef.current.vh)
+          );
+          const deviceSize = computeDevicePageSize(liveVw, liveVh);
           const {book, firstPage} = createNewSketchbook({
             title: 'スケッチブック 1',
             pageWidth: deviceSize.width,
@@ -2539,7 +2549,15 @@ export default function App({
       await adapter.deleteBook(bookId);
       const remaining = sketchbooksRef.current.filter((b) => b.id !== bookId);
       if (remaining.length === 0) {
-        const dev = computeDevicePageSize();
+        const liveVw = Math.max(
+          1,
+          Math.round(canvasRef.current?.clientWidth || viewportRef.current.vw)
+        );
+        const liveVh = Math.max(
+          1,
+          Math.round(canvasRef.current?.clientHeight || viewportRef.current.vh)
+        );
+        const dev = computeDevicePageSize(liveVw, liveVh);
         const {book, firstPage} = createNewSketchbook({
           title: 'スケッチブック 1',
           pageWidth: dev.width,
@@ -2577,7 +2595,15 @@ export default function App({
 
       let list = await nextInit.adapter.listBooks();
       if (list.length === 0) {
-        const dev = computeDevicePageSize();
+        const liveVw = Math.max(
+          1,
+          Math.round(canvasRef.current?.clientWidth || viewportRef.current.vw)
+        );
+        const liveVh = Math.max(
+          1,
+          Math.round(canvasRef.current?.clientHeight || viewportRef.current.vh)
+        );
+        const dev = computeDevicePageSize(liveVw, liveVh);
         const {book, firstPage} = createNewSketchbook({
           title: 'スケッチブック 1',
           pageWidth: dev.width,
@@ -4858,13 +4884,16 @@ export default function App({
 
   const handleResetView = useCallback(() => {
     if (isSketchbook && activeBookRef.current) {
+      const liveVw = Math.max(
+        1,
+        Math.round(canvasRef.current?.clientWidth || viewportRef.current.vw)
+      );
+      const liveVh = Math.max(
+        1,
+        Math.round(canvasRef.current?.clientHeight || viewportRef.current.vh)
+      );
       updateCamera(
-        computeFitPageCamera(
-          activeBookRef.current.pageWidth,
-          activeBookRef.current.pageHeight,
-          viewportRef.current.vw,
-          viewportRef.current.vh
-        )
+        computeBookFitCamera(activeBookRef.current, liveVw, liveVh)
       );
       return;
     }
@@ -6978,28 +7007,6 @@ export default function App({
         />
       )}
 
-      {/* Sketchbook Page Flipping HUD (Bounded-Page ShiroBook Mode) */}
-      {isSketchbook && !isSelectingCrop && activeBook && activePage && (
-        <PageFlipHud
-          book={activeBook}
-          currentPageIndex={Math.max(0, activeBook.pageIds.indexOf(activePage.id))}
-          dockPosition={dockPosition}
-          dockCollapsed={isDockCollapsed}
-          isActivelyDrawing={isActivelyDrawing}
-          isPageTransitioning={isPageTransitioning}
-          storageStatus={storageStatus}
-          onPrevPage={() => void handlePrevSketchbookPage()}
-          onNextPage={() => void handleNextSketchbookPage()}
-          onOpenOverview={() => {
-            if (activeBoardRef.current) {
-              persistBoardMetadata(activeBoardRef.current, true);
-            }
-            setShowPageOverview(true);
-          }}
-          onReconnectOsFolder={() => void handleReconnectOsFolder()}
-        />
-      )}
-
       {/* Unified Single-Edge Studio Dock (Other 3 Edges Completely Open) */}
       {!isSelectingCrop && activeBoard && (
         <UnifiedEdgeDock
@@ -7007,6 +7014,32 @@ export default function App({
           maxLayers={effectiveMaxLayers}
           memoryAdvisory={isSketchbook ? memoryAdvisory : null}
           storageLabel={isSketchbook ? storageStatus.label : undefined}
+          sketchbookPager={
+            isSketchbook && activeBook && activePage
+              ? {
+                  bookTitle: activeBook.title,
+                  pageWidth: activeBook.pageWidth,
+                  pageHeight: activeBook.pageHeight,
+                  currentPageNumber: Math.min(
+                    Math.max(1, activeBook.pageIds.length),
+                    Math.max(1, activeBook.pageIds.indexOf(activePage.id) + 1)
+                  ),
+                  totalPages: Math.max(1, activeBook.pageIds.length),
+                  isTransitioning: isPageTransitioning,
+                  needsOsReconnect: storageStatus.needsPermissionReconnect,
+                  savedDirectoryName: storageStatus.savedDirectoryName,
+                  onPrevPage: () => void handlePrevSketchbookPage(),
+                  onNextPage: () => void handleNextSketchbookPage(),
+                  onOpenOverview: () => {
+                    if (activeBoardRef.current) {
+                      persistBoardMetadata(activeBoardRef.current, true);
+                    }
+                    setShowPageOverview(true);
+                  },
+                  onReconnectOsFolder: () => void handleReconnectOsFolder(),
+                }
+              : undefined
+          }
           onMergeLayerDown={handleMergeLayerDown}
           onSwitchAppMode={onSwitchAppMode}
           dockPosition={dockPosition}
@@ -7108,6 +7141,8 @@ export default function App({
             isOpen={showBoardDrawer}
             books={sketchbooks}
             activeBookId={activeBook?.id ?? ''}
+            viewportWidth={viewport.vw}
+            viewportHeight={viewport.vh}
             storageStatus={storageStatus}
             storageBusyMessage={storageBusyMessage}
             onClose={() => setShowBoardDrawer(false)}
