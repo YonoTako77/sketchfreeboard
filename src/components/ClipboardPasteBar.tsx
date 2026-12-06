@@ -70,12 +70,21 @@ export const ClipboardPasteBar: React.FC<ClipboardPasteBarProps> = ({
     layers.find((l) => l.id === targetLayerId) ?? layers[0];
   const selectedEditable = selectedLayer ? isLayerEditable(selectedLayer) : false;
 
+  const sourceLabel =
+    clipboard.sourceTitle?.trim() ||
+    (clipboard.sourceMode === 'external'
+      ? 'OSクリップボード'
+      : clipboard.sourceMode === 'sketchbook'
+        ? 'ShiroBook'
+        : 'ShiroBoard');
+  const sizeLabel = `${clipboard.sourceWidthPx}×${clipboard.sourceHeightPx}px`;
+
   const previewTooltip =
     clipboard.sourceLayerCount > 1
-      ? `クリップボード保持中（${clipboard.sourceLayerCount}層統合）`
+      ? `${sourceLabel}（${sizeLabel} · ${clipboard.sourceLayerCount}層統合）`
       : clipboard.wasCut
-        ? '切り取りデータを保持中'
-        : 'コピーデータを保持中';
+        ? `${sourceLabel}（${sizeLabel} · 切り取り）`
+        : `${sourceLabel}（${sizeLabel}）`;
 
   return (
     <div
@@ -100,19 +109,30 @@ export const ClipboardPasteBar: React.FC<ClipboardPasteBarProps> = ({
             anchorTop ? 'top-[calc(100%+8px)]' : 'bottom-[calc(100%+8px)]'
           } w-[min(276px,calc(100vw-24px))] rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/12 p-3 text-zinc-900 space-y-2`}
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-zinc-900">
-              貼り付け先レイヤー
-            </span>
-            {clipboard.sourceLayerCount > 1 ? (
-              <span className="text-[11px] text-zinc-500 whitespace-nowrap">
-                {clipboard.sourceLayerCount}層を統合して貼付
+          <div className="space-y-0.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-zinc-900">
+                貼り付け先レイヤー
               </span>
-            ) : (
-              <span className="text-[11px] font-mono tabular-nums text-zinc-400 whitespace-nowrap">
-                {layers.length} 層
+              {clipboard.sourceLayerCount > 1 ? (
+                <span className="text-[11px] text-zinc-500 whitespace-nowrap">
+                  {clipboard.sourceLayerCount}層を統合して貼付
+                </span>
+              ) : (
+                <span className="text-[11px] font-mono tabular-nums text-zinc-400 whitespace-nowrap">
+                  {layers.length} 層
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 min-w-0">
+              <span className="truncate">{sourceLabel}</span>
+              <span aria-hidden="true" className="text-zinc-300 shrink-0">
+                ·
               </span>
-            )}
+              <span className="font-mono tabular-nums shrink-0">
+                {sizeLabel}
+              </span>
+            </div>
           </div>
 
           <div className="space-y-1 max-h-[260px] overflow-y-auto pr-0.5">
@@ -200,93 +220,126 @@ export const ClipboardPasteBar: React.FC<ClipboardPasteBarProps> = ({
       <div
         role="toolbar"
         aria-label="クリップボード貼り付けバー"
-        className="rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/12 p-1 flex items-center gap-1"
+        className="rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/12 overflow-hidden"
       >
-        {/* Visual Preview Thumbnail */}
-        <div
-          title={previewTooltip}
-          className="w-10 h-10 rounded-xl border border-zinc-200/80 overflow-hidden shrink-0 flex items-center justify-center bg-[linear-gradient(45deg,#f4f4f5_25%,transparent_25%,transparent_75%,#f4f4f5_75%,#f4f4f5),linear-gradient(45deg,#f4f4f5_25%,#ffffff_25%,#ffffff_75%,#f4f4f5_75%,#f4f4f5)] bg-[length:10px_10px] bg-[position:0_0,5px_5px]"
-        >
-          {clipboard.previewDataUrl ? (
-            <img
-              src={clipboard.previewDataUrl}
-              alt="コピー中の選択範囲"
-              className="w-full h-full object-contain pointer-events-none"
-              draggable={false}
-            />
-          ) : (
-            <ClipboardPaste className="w-4 h-4 text-zinc-400" />
-          )}
+        {/* Mobile-only compact unboxed metadata header */}
+        <div className="sm:hidden flex items-center justify-between gap-2 px-2.5 pt-1.5 pb-1 border-b border-zinc-100 text-[10px] text-zinc-500 leading-none">
+          <span className="font-medium text-zinc-700 truncate">
+            {sourceLabel}
+          </span>
+          <span className="font-mono tabular-nums shrink-0">
+            {sizeLabel}
+            {clipboard.sourceLayerCount > 1
+              ? ` · ${clipboard.sourceLayerCount}層統合`
+              : ''}
+          </span>
         </div>
 
-        {/* Destination Layer Picker Trigger */}
-        <button
-          type="button"
-          onClick={() => setIsPickerOpen((v) => !v)}
-          aria-expanded={isPickerOpen}
-          aria-label="貼り付け先レイヤーを変更"
-          title="貼り付け先レイヤーを選択"
-          className={`min-h-[44px] px-2.5 flex items-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-            isPickerOpen
-              ? 'bg-zinc-900 text-white'
-              : !selectedEditable
-                ? 'bg-amber-50 text-amber-800 hover:bg-amber-100/80'
-                : 'text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900'
-          }`}
-        >
-          <Layers className="w-4 h-4 shrink-0" />
-          <span className="font-mono tabular-nums text-[11px] opacity-80 shrink-0">
-            L{selectedLayer?.index ?? 1}
-          </span>
-          <span className="max-w-[72px] sm:max-w-[112px] truncate">
-            {selectedLayer?.name ?? 'レイヤー 1'}
-          </span>
-          {!selectedEditable && (
-            <span className="text-[10px] opacity-80 shrink-0">
-              {selectedLayer && !selectedLayer.visible ? '非表示' : '保護'}
+        <div className="p-1 flex items-center gap-1">
+          {/* Visual Preview Thumbnail */}
+          <div
+            title={previewTooltip}
+            className="w-10 h-10 rounded-xl border border-zinc-200/80 overflow-hidden shrink-0 flex items-center justify-center bg-[linear-gradient(45deg,#f4f4f5_25%,transparent_25%,transparent_75%,#f4f4f5_75%,#f4f4f5),linear-gradient(45deg,#f4f4f5_25%,#ffffff_25%,#ffffff_75%,#f4f4f5_75%,#f4f4f5)] bg-[length:10px_10px] bg-[position:0_0,5px_5px]"
+          >
+            {clipboard.previewDataUrl ? (
+              <img
+                src={clipboard.previewDataUrl}
+                alt="コピー中の選択範囲"
+                className="w-full h-full object-contain pointer-events-none"
+                draggable={false}
+              />
+            ) : (
+              <ClipboardPaste className="w-4 h-4 text-zinc-400" />
+            )}
+          </div>
+
+          {/* Desktop/Tablet Clean Unboxed Source & Dimensions */}
+          <div
+            title={previewTooltip}
+            className="hidden sm:flex flex-col justify-center min-w-0 max-w-[152px] px-1.5"
+          >
+            <span className="text-[11px] font-medium text-zinc-900 truncate leading-tight">
+              {sourceLabel}
             </span>
-          )}
-          <ChevronDown
-            className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
-              isPickerOpen ? 'rotate-180' : ''
+            <span className="text-[10px] text-zinc-500 font-mono tabular-nums truncate leading-tight mt-0.5">
+              {sizeLabel}
+              {clipboard.sourceLayerCount > 1
+                ? ` · ${clipboard.sourceLayerCount}層統合`
+                : ''}
+            </span>
+          </div>
+
+          <div className="hidden sm:block w-px h-6 bg-zinc-200/80 shrink-0" />
+
+          {/* Destination Layer Picker Trigger */}
+          <button
+            type="button"
+            onClick={() => setIsPickerOpen((v) => !v)}
+            aria-expanded={isPickerOpen}
+            aria-label="貼り付け先レイヤーを変更"
+            title="貼り付け先レイヤーを選択"
+            className={`min-h-[44px] px-2.5 flex items-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              isPickerOpen
+                ? 'bg-zinc-900 text-white'
+                : !selectedEditable
+                  ? 'bg-amber-50 text-amber-800 hover:bg-amber-100/80'
+                  : 'text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900'
             }`}
-          />
-        </button>
+          >
+            <Layers className="w-4 h-4 shrink-0" />
+            <span className="font-mono tabular-nums text-[11px] opacity-80 shrink-0">
+              L{selectedLayer?.index ?? 1}
+            </span>
+            <span className="max-w-[72px] sm:max-w-[104px] truncate">
+              {selectedLayer?.name ?? 'レイヤー 1'}
+            </span>
+            {!selectedEditable && (
+              <span className="text-[10px] opacity-80 shrink-0">
+                {selectedLayer && !selectedLayer.visible ? '非表示' : '保護'}
+              </span>
+            )}
+            <ChevronDown
+              className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+                isPickerOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
 
-        <div className="w-px h-6 bg-zinc-200/80 shrink-0" />
+          <div className="w-px h-6 bg-zinc-200/80 shrink-0" />
 
-        {/* Primary Paste Action */}
-        <button
-          type="button"
-          onClick={() => {
-            setIsPickerOpen(false);
-            if (!selectedEditable) {
-              setIsPickerOpen(true);
-              return;
-            }
-            onPaste(selectedLayer.id);
-          }}
-          title={`指定レイヤーへペースト${pasteShortcutHint ? ` (${pasteShortcutHint})` : ''}`}
-          aria-label="指定レイヤーへペースト"
-          className="min-h-[44px] px-3.5 flex items-center justify-center gap-1.5 rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 active:scale-[0.98] transition whitespace-nowrap shrink-0"
-        >
-          <ClipboardPaste className="w-4 h-4 shrink-0" />
-          <span>ペースト</span>
-        </button>
+          {/* Primary Paste Action */}
+          <button
+            type="button"
+            onClick={() => {
+              setIsPickerOpen(false);
+              if (!selectedEditable) {
+                setIsPickerOpen(true);
+                return;
+              }
+              onPaste(selectedLayer.id);
+            }}
+            title={`指定レイヤーへペースト${pasteShortcutHint ? ` (${pasteShortcutHint})` : ''}`}
+            aria-label="指定レイヤーへペースト"
+            className="min-h-[44px] px-3.5 flex items-center justify-center gap-1.5 rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 active:scale-[0.98] transition whitespace-nowrap shrink-0"
+          >
+            <ClipboardPaste className="w-4 h-4 shrink-0" />
+            <span>ペースト</span>
+          </button>
 
-        {/* Clear Clipboard */}
-        <button
-          type="button"
-          onClick={() => {
-            setIsPickerOpen(false);
-            onClearClipboard();
-          }}
-          title="クリップボードをクリア"
-          aria-label="クリップボードをクリア"
-          className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors shrink-0"
-        >
-          <X className="w-4 h-4 shrink-0" />
-        </button>
+          {/* Clear Clipboard */}
+          <button
+            type="button"
+            onClick={() => {
+              setIsPickerOpen(false);
+              onClearClipboard();
+            }}
+            title="クリップボードをクリア"
+            aria-label="クリップボードをクリア"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors shrink-0"
+          >
+            <X className="w-4 h-4 shrink-0" />
+          </button>
+        </div>
       </div>
     </div>
   );

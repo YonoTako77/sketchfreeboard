@@ -220,6 +220,15 @@ import {
 import {resizeSketchbookAllPages} from './storage/sketchbookResize';
 import {makeTileDbKey} from './storage/boardDb';
 import {
+  clearSharedClipboard,
+  decodeImageBlobToClipboardData,
+  isLikelySelfWrittenOsClipboardImage,
+  loadSharedClipboard,
+  readOsClipboardImageBlob,
+  saveSharedClipboard,
+  subscribeSharedClipboard,
+} from './storage/sharedClipboard';
+import {
   KeyBinding,
   ShortcutActionId,
   ShortcutMap,
@@ -857,6 +866,8 @@ export default function App({
   selectionCustomLayerIdsRef.current = selectionCustomLayerIds;
   const clipboardRef = useRef(clipboard);
   clipboardRef.current = clipboard;
+  const nativePasteHandledAtRef = useRef<number>(0);
+  const pasteFallbackTimerRef = useRef<number | null>(null);
   const pasteTargetLayerIdRef = useRef(pasteTargetLayerId);
   pasteTargetLayerIdRef.current = pasteTargetLayerId;
   const isTouchDeviceRef = useRef(isTouchDevice);
@@ -1746,14 +1757,65 @@ export default function App({
     applySelectionState(null);
   }, [applySelectionState, clearImageQueue, commitActiveTransform]);
 
-  // Keep paste destination layer valid across board switches (auto-fallback if hidden/locked)
+  // Hydrate & sync shared clipboard across boards, books, modes, reloads, and sibling tabs
+  useEffect(() => {
+    let cancelled = false;
+
+    const syncFromSharedStore = async (allowClear = false) => {
+      const latest = await loadSharedClipboard();
+      if (cancelled) return;
+      if (!latest) {
+        if (allowClear && clipboardRef.current) {
+          clipboardRef.current = null;
+          setClipboard(null);
+          pasteTargetManuallySetRef.current = false;
+        }
+        return;
+      }
+      const current = clipboardRef.current;
+      if (!current || latest.copiedAt > current.copiedAt) {
+        clipboardRef.current = latest;
+        setClipboard(latest);
+      }
+    };
+
+    void syncFromSharedStore(false);
+
+    const unsubscribe = subscribeSharedClipboard((event) => {
+      if (event.type === 'cleared') {
+        clipboardRef.current = null;
+        setClipboard(null);
+        pasteTargetManuallySetRef.current = false;
+      } else if (event.type === 'updated') {
+        if (event.copiedAt > (clipboardRef.current?.copiedAt ?? 0)) {
+          void syncFromSharedStore(false);
+        }
+      }
+    });
+
+    const onWindowFocus = () => {
+      void syncFromSharedStore(true);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void syncFromSharedStore(true);
+      }
+    };
+    window.addEventListener('focus', onWindowFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+      window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
+  // Keep paste destination layer aligned with the newly active board/page
   useEffect(() => {
     if (!activeBoard) return;
     pasteTargetManuallySetRef.current = false;
-    const currentTarget = activeBoard.layers.find(
-      (l) => l.id === pasteTargetLayerIdRef.current
-    );
-    if (currentTarget && isLayerEditable(currentTarget)) return;
     const activeLayerObj = activeBoard.layers.find(
       (l) => l.id === activeLayerIdRef.current
     );
@@ -1802,6 +1864,7 @@ export default function App({
     clipboardRef.current = null;
     setClipboard(null);
     pasteTargetManuallySetRef.current = false;
+    void clearSharedClipboard();
   }, []);
 
   const handleChangeSelectionLayerScope = useCallback(
@@ -3668,12 +3731,24 @@ export default function App({
       const targets = resolveEditableSelectionTargets();
       if (targets.length === 0) return;
 
+      let sourceTitle = board.title?.trim() || 'ボード';
+      if (isSketchbook && activeBookRef.current) {
+        const book = activeBookRef.current;
+        const pageIndex = book.pageIds.indexOf(board.id);
+        const pageNum = pageIndex >= 0 ? pageIndex + 1 : 1;
+        sourceTitle = `${book.title?.trim() || 'スケッチブック'} · P.${pageNum}`;
+      }
+
       const extracted = engine.extractSelectionClipboard(
         targets,
         board.layers,
         region,
         board.id,
-        mode
+        mode,
+        {
+          title: sourceTitle,
+          mode: appMode,
+        }
       );
       if (!extracted) {
         showToast('選択範囲に描画がありません');
@@ -3683,6 +3758,7 @@ export default function App({
       clipboardRef.current = extracted;
       setClipboard(extracted);
       pasteTargetManuallySetRef.current = false;
+      void saveSharedClipboard(extracted, {writeToOsClipboard: true});
 
       const activeLayerObj = board.layers.find(
         (l) => l.id === activeLayerIdRef.current
@@ -3715,7 +3791,9 @@ export default function App({
       }
     },
     [
+      appMode,
       commitActiveTransform,
+      isSketchbook,
       requestRender,
       resolveEditableSelectionTargets,
       showToast,
@@ -3731,39 +3809,52 @@ export default function App({
   }, [handleCopyOrCutSelection]);
 
   const handlePasteFromClipboard = useCallback(
-    (explicitLayerId?: LayerId) => {
-      const clip = clipboardRef.current;
+    (
+      explicitLayerId?: LayerId,
+      explicitClipboard?: ClipboardSelectionData
+    ): boolean => {
+      const clip = explicitClipboard ?? clipboardRef.current;
       const board = activeBoardRef.current;
       const engine = engineRef.current;
-      if (!board || !engine) return;
+      if (!board || !engine) return false;
       if (!clip) {
         showToast('クリップボードが空です');
-        return;
+        return false;
       }
 
       if (transformSessionRef.current) {
         commitActiveTransform(true);
       }
 
-      const targetId = explicitLayerId ?? pasteTargetLayerIdRef.current;
-      const targetLayer = board.layers.find((l) => l.id === targetId);
-      if (!targetLayer) return;
+      const preferredId = explicitLayerId ?? pasteTargetLayerIdRef.current;
+      let targetLayer = board.layers.find((l) => l.id === preferredId);
+      if (!targetLayer) {
+        const activeLayerObj = board.layers.find(
+          (l) => l.id === activeLayerIdRef.current
+        );
+        targetLayer =
+          (activeLayerObj && isLayerEditable(activeLayerObj)
+            ? activeLayerObj
+            : board.layers.find((l) => isLayerEditable(l))) ?? board.layers[0];
+      }
+      if (!targetLayer) return false;
       if (!targetLayer.visible) {
         showToast(
           `${targetLayer.name} は非表示です（貼り付け先を変更してください）`
         );
-        return;
+        return false;
       }
       if (targetLayer.locked) {
         showToast(
           `${targetLayer.name} はロック中です（貼り付け先を変更してください）`
         );
-        return;
+        return false;
       }
 
       const cam = cameraRef.current;
       const {vw, vh} = viewportRef.current;
       let pasteCenterWorld: Point2D = {x: cam.x, y: cam.y};
+      let initialScale = 1;
 
       if (clip.sourceBoardId === board.id) {
         const originScreen = worldToScreen(
@@ -3791,14 +3882,59 @@ export default function App({
             };
           }
         }
+      } else {
+        // Cross-board / cross-book / cross-page / external OS clipboard:
+        // Place at viewport center (clamped onto page bounds in ShiroBook),
+        // and non-destructively shrink ONLY when larger than the visible canvas/page.
+        const book = isSketchbook ? activeBookRef.current : null;
+        if (book) {
+          const marginX = Math.min(book.pageWidth * 0.15, 64);
+          const marginY = Math.min(book.pageHeight * 0.15, 64);
+          pasteCenterWorld = {
+            x: Math.max(
+              marginX,
+              Math.min(book.pageWidth - marginX, pasteCenterWorld.x)
+            ),
+            y: Math.max(
+              marginY,
+              Math.min(book.pageHeight - marginY, pasteCenterWorld.y)
+            ),
+          };
+        }
+
+        const clipWorldW = Math.max(
+          1,
+          clip.sourceBounds.maxX - clip.sourceBounds.minX
+        );
+        const clipWorldH = Math.max(
+          1,
+          clip.sourceBounds.maxY - clip.sourceBounds.minY
+        );
+        const visWorldW = vw / Math.max(0.05, cam.zoom);
+        const visWorldH = vh / Math.max(0.05, cam.zoom);
+        const maxFitW = book
+          ? Math.min(visWorldW * 0.82, book.pageWidth * 0.88)
+          : visWorldW * 0.82;
+        const maxFitH = book
+          ? Math.min(visWorldH * 0.82, book.pageHeight * 0.88)
+          : visWorldH * 0.82;
+        const rawScale = Math.min(
+          1,
+          maxFitW / clipWorldW,
+          maxFitH / clipWorldH
+        );
+        if (Number.isFinite(rawScale) && rawScale > 0) {
+          initialScale = Math.max(0.05, Math.min(1, rawScale));
+        }
       }
 
       const started = engine.beginPasteTransform(
         targetLayer.id,
         clip,
-        pasteCenterWorld
+        pasteCenterWorld,
+        initialScale
       );
-      if (!started) return;
+      if (!started) return false;
 
       activeLayerIdRef.current = targetLayer.id;
       setActiveLayerId(targetLayer.id);
@@ -3820,10 +3956,53 @@ export default function App({
       transformSessionRef.current = session;
       setTransformSession(session);
       requestRender();
-      showToast(`${targetLayer.name}へペーストしました（位置調整後に確定）`);
+      showToast(
+        initialScale < 0.995
+          ? `${targetLayer.name}へペーストしました（サイズ自動調整・確定で反映）`
+          : `${targetLayer.name}へペーストしました（位置調整後に確定）`
+      );
+      return true;
     },
-    [commitActiveTransform, requestRender, showToast]
+    [commitActiveTransform, isSketchbook, requestRender, showToast]
   );
+
+  const handlePasteFromOsClipboard = useCallback(async () => {
+    const result = await readOsClipboardImageBlob();
+    if (result.status === 'ok') {
+      const current = clipboardRef.current;
+      if (
+        current &&
+        isLikelySelfWrittenOsClipboardImage(result.blob.size, current.copiedAt)
+      ) {
+        handlePasteFromClipboard(undefined, current);
+        return;
+      }
+      const decoded = await decodeImageBlobToClipboardData(
+        result.blob,
+        'OSクリップボード'
+      );
+      if (decoded) {
+        clipboardRef.current = decoded;
+        setClipboard(decoded);
+        void saveSharedClipboard(decoded, {writeToOsClipboard: false});
+        handlePasteFromClipboard(undefined, decoded);
+        return;
+      }
+    }
+
+    if (clipboardRef.current) {
+      handlePasteFromClipboard();
+      return;
+    }
+
+    if (result.status === 'denied') {
+      showToast(
+        'クリップボードの読み取りが許可されませんでした（Cmd/Ctrl+V をお試しください）'
+      );
+    } else {
+      showToast('クリップボードに貼り付け可能な画像がありません');
+    }
+  }, [handlePasteFromClipboard, showToast]);
 
   // Per-Layer Image Insertion (File Picker + Canvas / Layer Row Drag & Drop + Sequential Queue)
   const startNextQueuedImage = useCallback(
@@ -6128,8 +6307,35 @@ export default function App({
           return;
         }
         if (matchesKeyBinding(e, map.pasteSelection)) {
-          e.preventDefault();
-          handlePasteFromClipboard();
+          const isStandardModV =
+            map.pasteSelection.code === 'KeyV' &&
+            map.pasteSelection.mod &&
+            !map.pasteSelection.shift &&
+            !map.pasteSelection.alt;
+          if (isStandardModV) {
+            // Allow browser native `paste` event to fire (zero-prompt OS clipboard PNG support
+            // across standalone PWAs and external apps), with a short fallback if native paste doesn't fire.
+            if (pasteFallbackTimerRef.current !== null) {
+              window.clearTimeout(pasteFallbackTimerRef.current);
+            }
+            const triggeredAt = Date.now();
+            pasteFallbackTimerRef.current = window.setTimeout(() => {
+              pasteFallbackTimerRef.current = null;
+              if (nativePasteHandledAtRef.current >= triggeredAt - 20) return;
+              if (clipboardRef.current) {
+                handlePasteFromClipboard();
+              } else {
+                void handlePasteFromOsClipboard();
+              }
+            }, 70);
+          } else {
+            e.preventDefault();
+            if (clipboardRef.current) {
+              handlePasteFromClipboard();
+            } else {
+              void handlePasteFromOsClipboard();
+            }
+          }
           return;
         }
       }
@@ -6223,6 +6429,83 @@ export default function App({
       }
     };
 
+    const onNativePaste = (e: ClipboardEvent) => {
+      if (
+        isOverlayBlockingRef.current ||
+        showShortcutModalRef.current ||
+        showDataTransferModalRef.current ||
+        showShiroBookMigrationModalRef.current ||
+        showBrushStudioModalRef.current ||
+        showImageTrimModalRef.current
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      nativePasteHandledAtRef.current = Date.now();
+      if (pasteFallbackTimerRef.current !== null) {
+        window.clearTimeout(pasteFallbackTimerRef.current);
+        pasteFallbackTimerRef.current = null;
+      }
+
+      const items = e.clipboardData?.items;
+      let imageFile: File | null = null;
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item.type.startsWith('image/')) {
+            const file = item.getAsFile();
+            if (file && file.size > 0) {
+              imageFile = file;
+              break;
+            }
+          }
+        }
+      }
+
+      if (
+        imageFile &&
+        !isLikelySelfWrittenOsClipboardImage(
+          imageFile.size,
+          clipboardRef.current?.copiedAt
+        )
+      ) {
+        e.preventDefault();
+        const fileToDecode = imageFile;
+        void decodeImageBlobToClipboardData(
+          fileToDecode,
+          'OSクリップボード'
+        ).then((decoded) => {
+          if (!decoded) {
+            if (clipboardRef.current) {
+              handlePasteFromClipboard();
+            } else {
+              showToast('クリップボード画像の読み込みに失敗しました');
+            }
+            return;
+          }
+          clipboardRef.current = decoded;
+          setClipboard(decoded);
+          void saveSharedClipboard(decoded, {writeToOsClipboard: false});
+          handlePasteFromClipboard(undefined, decoded);
+        });
+        return;
+      }
+
+      if (clipboardRef.current) {
+        e.preventDefault();
+        handlePasteFromClipboard();
+      }
+    };
+
     const onKeyUp = (e: KeyboardEvent) => {
       if (
         straightLineKeyHeldRef.current &&
@@ -6249,10 +6532,16 @@ export default function App({
     };
 
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('paste', onNativePaste);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
     return () => {
+      if (pasteFallbackTimerRef.current !== null) {
+        window.clearTimeout(pasteFallbackTimerRef.current);
+        pasteFallbackTimerRef.current = null;
+      }
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('paste', onNativePaste);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
@@ -6266,6 +6555,7 @@ export default function App({
     handleCopySelection,
     handleCutSelection,
     handlePasteFromClipboard,
+    handlePasteFromOsClipboard,
     handlePenShortcut,
     handleResetRotation,
     handleResetView,
@@ -6276,6 +6566,7 @@ export default function App({
     handleZoomStep,
     performInstantEyedropperAtCursor,
     setCanvasHoverPointer,
+    showToast,
     startHistoryRepeat,
     stopHistoryRepeat,
     syncBrushCursorElement,
@@ -8218,6 +8509,7 @@ export default function App({
           }
           onMergeLayerDown={handleMergeLayerDown}
           onSwitchAppMode={onSwitchAppMode}
+          onPasteFromOsClipboard={() => void handlePasteFromOsClipboard()}
           externalShiroBookUrl={externalShiroBookUrl}
           onOpenShiroBookMigrationGuide={
             isSketchbook

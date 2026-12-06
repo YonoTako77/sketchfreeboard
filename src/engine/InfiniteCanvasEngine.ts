@@ -187,6 +187,10 @@ export interface ClipboardSelectionData {
   originCenter: Point2D;
   baseRegion: SelectionRegion;
   sourceBoardId: string;
+  sourceTitle?: string;
+  sourceMode?: 'board' | 'sketchbook' | 'external';
+  sourceWidthPx: number;
+  sourceHeightPx: number;
   sourceLayerCount: number;
   wasCut: boolean;
   previewDataUrl: string;
@@ -3402,7 +3406,8 @@ export class InfiniteCanvasEngine {
     layers: readonly LayerConfig[],
     region: SelectionRegion,
     boardId: string,
-    mode: 'copy' | 'cut'
+    mode: 'copy' | 'cut',
+    sourceMeta?: {title?: string; mode?: 'board' | 'sketchbook'}
   ): ClipboardSelectionData | null {
     if (region.worldPoints.length < 3 || targetLayers.length === 0) {
       return null;
@@ -3520,6 +3525,10 @@ export class InfiniteCanvasEngine {
       originCenter,
       baseRegion: clonedRegion,
       sourceBoardId: boardId,
+      sourceTitle: sourceMeta?.title,
+      sourceMode: sourceMeta?.mode,
+      sourceWidthPx: Math.max(1, Math.round(worldW)),
+      sourceHeightPx: Math.max(1, Math.round(worldH)),
       sourceLayerCount: orderedLayers.length,
       wasCut: mode === 'cut',
       previewDataUrl: createClipboardPreviewDataUrl(sourceCanvas),
@@ -3535,7 +3544,8 @@ export class InfiniteCanvasEngine {
   public beginPasteTransform(
     targetLayerId: LayerId,
     clipboard: ClipboardSelectionData,
-    pasteCenterWorld: Point2D
+    pasteCenterWorld: Point2D,
+    initialScale = 1
   ): {
     layerIds: LayerId[];
     sourceBounds: WorldBounds;
@@ -3551,8 +3561,14 @@ export class InfiniteCanvasEngine {
     const sourceBounds: WorldBounds = {...clipboard.sourceBounds};
     const originCenter: Point2D = {...clipboard.originCenter};
     const transform = createIdentityTransform(sourceBounds);
+    const safeScale =
+      Number.isFinite(initialScale) && initialScale > 0
+        ? clamp(initialScale, 0.05, 1)
+        : 1;
     transform.centerX = pasteCenterWorld.x;
     transform.centerY = pasteCenterWorld.y;
+    transform.scaleX = safeScale;
+    transform.scaleY = safeScale;
 
     const entries = new Map<LayerId, FloatingTransformLayerEntry>();
     entries.set(targetLayerId, {

@@ -9,6 +9,7 @@ import {
   ChevronUp,
   Circle,
   CircleDashed,
+  ClipboardPaste,
   Compass,
   Crosshair,
   Download,
@@ -127,6 +128,7 @@ interface UnifiedEdgeDockProps {
   onOpenBoardResolutionModal?: () => void;
   onMergeLayerDown?: (id: LayerId) => void;
   onSwitchAppMode?: (mode: AppMode) => void;
+  onPasteFromOsClipboard?: () => void;
   externalShiroBookUrl?: string | null;
   onOpenShiroBookMigrationGuide?: () => void;
   dockPosition: DockPosition;
@@ -446,6 +448,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onOpenBoardResolutionModal,
   onMergeLayerDown,
   onSwitchAppMode,
+  onPasteFromOsClipboard,
   externalShiroBookUrl,
   onOpenShiroBookMigrationGuide,
   dockPosition,
@@ -2897,6 +2900,20 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
                       {boardResolutionScale}x{boardDpi ? ` · ${boardDpi}dpi` : ''}
                     </span>
+                  </button>
+                )}
+
+                {onPasteFromOsClipboard && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetActivePopover(null);
+                      onPasteFromOsClipboard();
+                    }}
+                    className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                  >
+                    <ClipboardPaste className="w-4 h-4 text-zinc-600 shrink-0" />
+                    <span>クリップボードから貼付</span>
                   </button>
                 )}
 
