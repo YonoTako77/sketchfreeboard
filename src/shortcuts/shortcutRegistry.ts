@@ -215,7 +215,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
   {
     id: 'toolPen',
     category: '描画ツール',
-    label: 'ペン（鉛筆・インク）',
+    label: 'ペン（カスタムブラシ復帰・切替）',
     defaultBinding: {code: 'KeyP', key: 'P', mod: false, shift: false, alt: false},
   },
   {

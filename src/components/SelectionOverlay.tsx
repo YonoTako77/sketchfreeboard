@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {
   Check,
   ChevronDown,
@@ -149,8 +149,40 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
 }) => {
   const [isTargetMenuOpen, setIsTargetMenuOpen] = useState(false);
   const toolbarContainerRef = useRef<HTMLDivElement | null>(null);
+  const [measuredBarSize, setMeasuredBarSize] = useState<{
+    w: number;
+    h: number;
+  } | null>(null);
 
   const hasDraft = Boolean(draftScreenPoints && draftScreenPoints.length >= 2);
+  const hasAnySelectionUi = Boolean(
+    !hasDraft && (activeSelection || transformSession)
+  );
+
+  // Measure actual rendered action bar dimensions so horizontal/vertical clamping never clips
+  useLayoutEffect(() => {
+    if (!hasAnySelectionUi) {
+      setMeasuredBarSize(null);
+      return;
+    }
+    const el = toolbarContainerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = Math.ceil(el.offsetWidth);
+      const h = Math.ceil(el.offsetHeight);
+      if (w > 0 && h > 0) {
+        setMeasuredBarSize((prev) =>
+          prev && prev.w === w && prev.h === h ? prev : {w, h}
+        );
+      }
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(measure);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+  }, [hasAnySelectionUi, Boolean(transformSession), vw, vh]);
 
   // Auto-close target picker whenever drafting, transforming, or deselected
   useEffect(() => {
@@ -225,43 +257,46 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   const safeLeft = dockPosition === 'left' && !isDockCollapsed ? 84 : 12;
   const safeRight = dockPosition === 'right' && !isDockCollapsed ? 84 : 12;
 
-  const estimatedBarHeight = 54;
-  const estimatedBarWidth = Math.min(
-    vw - safeLeft - safeRight,
-    transformSession ? 440 : 660
+  const maxAvailableWidth = Math.max(120, vw - safeLeft - safeRight);
+  const barHeight = measuredBarSize?.h ?? 54;
+  const barWidth = Math.min(
+    maxAvailableWidth,
+    measuredBarSize?.w ?? (transformSession ? 440 : 660)
   );
+  const maxBarTop = Math.max(safeTop, vh - safeBottom - barHeight);
 
-  let barLeft = vw * 0.5;
-  let barTop = vh - safeBottom - estimatedBarHeight;
+  let barLeft = safeLeft + maxAvailableWidth * 0.5;
+  let barTop = maxBarTop;
 
   if (anchorBounds) {
     const preferredCenterX = (anchorBounds.minX + anchorBounds.maxX) * 0.5;
-    const minCenterX = safeLeft + estimatedBarWidth * 0.5;
-    const maxCenterX = vw - safeRight - estimatedBarWidth * 0.5;
+    const minCenterX = safeLeft + barWidth * 0.5;
+    const maxCenterX = vw - safeRight - barWidth * 0.5;
     barLeft =
       minCenterX <= maxCenterX
         ? clamp(preferredCenterX, minCenterX, maxCenterX)
-        : vw * 0.5;
+        : safeLeft + maxAvailableWidth * 0.5;
 
     const belowY = anchorBounds.maxY + 14;
     const aboveMargin = transformSession ? 48 : 14;
-    const aboveY = anchorBounds.minY - estimatedBarHeight - aboveMargin;
+    const aboveY = anchorBounds.minY - barHeight - aboveMargin;
 
-    if (belowY + estimatedBarHeight <= vh - safeBottom) {
+    const belowFits =
+      belowY >= safeTop && belowY + barHeight <= vh - safeBottom;
+    const aboveFits =
+      aboveY >= safeTop && aboveY + barHeight <= vh - safeBottom;
+
+    if (belowFits) {
       barTop = belowY;
-    } else if (aboveY >= safeTop) {
+    } else if (aboveFits) {
       barTop = aboveY;
     } else {
-      barTop = clamp(
-        belowY,
-        safeTop,
-        Math.max(safeTop, vh - safeBottom - estimatedBarHeight)
-      );
+      barTop = clamp(belowY, safeTop, maxBarTop);
     }
   }
 
   // Decide whether target layer popover opens upward or downward based on available room
-  const spaceBelowBar = vh - safeBottom - (barTop + estimatedBarHeight);
+  const spaceBelowBar = vh - safeBottom - (barTop + barHeight);
   const spaceAboveBar = barTop - safeTop;
   const openTargetMenuUpward = spaceBelowBar < 260 && spaceAboveBar > spaceBelowBar;
 
@@ -317,7 +352,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
     <>
       {/* Selection Outline & Transform Frame SVG */}
       <svg
-        className="fixed inset-0 z-[14] w-full h-full pointer-events-none"
+        className="fixed inset-0 z-[14] isolate w-full h-full pointer-events-none"
         aria-hidden="true"
       >
         {/* 1) Draft selection preview while creating */}
@@ -414,7 +449,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
 
       {/* Interactive Transform Hit Surfaces & Handles */}
       {transformBox && (
-        <div className="fixed inset-0 z-[18] pointer-events-none">
+        <div className="fixed inset-0 z-[18] isolate pointer-events-none">
           {/* Interior Drag-to-Move Polygon */}
           <svg className="fixed inset-0 w-full h-full pointer-events-none">
             <polygon
@@ -495,7 +530,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
             left: `${barLeft}px`,
             top: `${barTop}px`,
           }}
-          className={`fixed z-[25] -translate-x-1/2 max-w-[calc(100vw-24px)] transition-opacity duration-150 ${
+          className={`fixed z-[25] isolate transform-gpu -translate-x-1/2 max-w-[calc(100vw-24px)] transition-opacity duration-150 ${
             isInteracting
               ? 'opacity-15 pointer-events-none'
               : 'opacity-100 pointer-events-auto'

@@ -66,6 +66,8 @@ export interface GlobalPressureSettings {
   lowLatencyPreview: boolean;
   responsePriority: StrokeResponsePriority;
   desynchronizedCanvas: boolean;
+  /** True only when the user explicitly opted into experimental desynchronized Canvas after v2 default-OFF migration */
+  desynchronizedCanvasOptIn?: boolean;
 }
 
 export interface ToolBrushProfile {

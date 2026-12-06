@@ -808,6 +808,7 @@ export default function App({
   lastEraserCustomBrushIdRef.current = lastEraserCustomBrushId;
   const lastCreativeWasCustomRef = useRef(lastCreativeWasCustom);
   lastCreativeWasCustomRef.current = lastCreativeWasCustom;
+  const penShortcutPrefersCustomRef = useRef(false);
   const lastEraserWasCustomRef = useRef(lastEraserWasCustom);
   lastEraserWasCustomRef.current = lastEraserWasCustom;
   const globalPressureRef = useRef(globalPressure);
@@ -1627,11 +1628,18 @@ export default function App({
   ]);
 
   // Selection & Non-Destructive Transform Helpers
-  const applySelectionState = useCallback((region: SelectionRegion | null) => {
-    activeSelectionRef.current = region;
-    setActiveSelection(region);
-    engineRef.current?.setSelectionMask(region);
-  }, []);
+  const applySelectionState = useCallback(
+    (region: SelectionRegion | null) => {
+      activeSelectionRef.current = region;
+      setActiveSelection(region);
+      engineRef.current?.setSelectionMask(region);
+      if (region) {
+        setIsActivelyDrawing(false);
+      }
+      requestRender();
+    },
+    [requestRender]
+  );
 
   const clearImageQueue = useCallback(() => {
     imageQueueRef.current = {
@@ -2271,6 +2279,7 @@ export default function App({
           setLastCreativeCustomBrushId(null);
           lastCreativeWasCustomRef.current = false;
           setLastCreativeWasCustom(false);
+          penShortcutPrefersCustomRef.current = false;
         }
         if (
           lastEraserCustomBrushIdRef.current &&
@@ -4611,6 +4620,7 @@ export default function App({
             );
             activeCustomBrushIdRef.current = rememberedCreative.id;
             setActiveCustomBrushId(rememberedCreative.id);
+            penShortcutPrefersCustomRef.current = true;
             setActiveTool(mappedTool);
             if (
               mappedTool === 'pen' ||
@@ -4641,6 +4651,7 @@ export default function App({
           setLastCreativeCustomBrushId(null);
           lastCreativeWasCustomRef.current = false;
           setLastCreativeWasCustom(false);
+          penShortcutPrefersCustomRef.current = false;
         }
       } else {
         // Explicit standard tool selection marks dock-return mode as standard
@@ -4648,6 +4659,9 @@ export default function App({
         if (isCreativeDomainTool) {
           lastCreativeWasCustomRef.current = false;
           setLastCreativeWasCustom(false);
+          if (tool === 'pen') {
+            penShortcutPrefersCustomRef.current = false;
+          }
         } else if (tool === 'eraser') {
           lastEraserWasCustomRef.current = false;
           setLastEraserWasCustom(false);
@@ -4755,6 +4769,7 @@ export default function App({
         setLastCreativeCustomBrushId(brush.id);
         lastCreativeWasCustomRef.current = true;
         setLastCreativeWasCustom(true);
+        penShortcutPrefersCustomRef.current = true;
         lastColorToolRef.current = mappedTool;
         setLastCreativeTool(mappedTool);
       }
@@ -4794,6 +4809,51 @@ export default function App({
     commitActiveTransform,
     handleSelectCustomBrush,
   ]);
+
+  const handlePenShortcut = useCallback(() => {
+    const rememberedId = lastCreativeCustomBrushIdRef.current;
+    const rememberedCreative = rememberedId
+      ? customBrushesRef.current.find(
+          (b) => b.id === rememberedId && b.engineKind !== 'eraser'
+        ) ?? null
+      : null;
+
+    if (rememberedId && !rememberedCreative) {
+      lastCreativeCustomBrushIdRef.current = null;
+      setLastCreativeCustomBrushId(null);
+      lastCreativeWasCustomRef.current = false;
+      setLastCreativeWasCustom(false);
+      penShortcutPrefersCustomRef.current = false;
+    }
+
+    const isOnCreativeCustom =
+      activeCustomBrushIdRef.current !== null &&
+      activeToolRef.current !== 'eraser';
+    const isOnStandardPen =
+      activeToolRef.current === 'pen' &&
+      activeCustomBrushIdRef.current === null;
+
+    if (isOnCreativeCustom) {
+      handleSelectTool('pen');
+      return;
+    }
+
+    if (isOnStandardPen) {
+      if (rememberedCreative) {
+        handleSelectCustomBrush(rememberedCreative.id);
+        setActivePopover((prev) => (prev !== null ? 'tool' : null));
+      }
+      return;
+    }
+
+    if (penShortcutPrefersCustomRef.current && rememberedCreative) {
+      handleSelectCustomBrush(rememberedCreative.id);
+      setActivePopover((prev) => (prev !== null ? 'tool' : null));
+      return;
+    }
+
+    handleSelectTool('pen');
+  }, [handleSelectCustomBrush, handleSelectTool]);
 
   const handleSelectCustomEraserTab = useCallback(() => {
     const eraserList = customBrushesRef.current.filter(
@@ -4840,6 +4900,7 @@ export default function App({
         setLastCreativeCustomBrushId(null);
         lastCreativeWasCustomRef.current = false;
         setLastCreativeWasCustom(false);
+        penShortcutPrefersCustomRef.current = false;
         lastEraserCustomBrushIdRef.current = brush.id;
         setLastEraserCustomBrushId(brush.id);
       } else if (
@@ -4866,6 +4927,7 @@ export default function App({
         ) {
           lastCreativeWasCustomRef.current = true;
           setLastCreativeWasCustom(true);
+          penShortcutPrefersCustomRef.current = true;
           lastColorToolRef.current = mappedTool;
           setLastCreativeTool(mappedTool);
         }
@@ -4925,6 +4987,7 @@ export default function App({
         setLastCreativeCustomBrushId(null);
         lastCreativeWasCustomRef.current = false;
         setLastCreativeWasCustom(false);
+        penShortcutPrefersCustomRef.current = false;
       }
       if (lastEraserCustomBrushIdRef.current === brushId) {
         lastEraserCustomBrushIdRef.current = null;
@@ -5026,6 +5089,7 @@ export default function App({
           setLastCreativeCustomBrushId(null);
           lastCreativeWasCustomRef.current = false;
           setLastCreativeWasCustom(false);
+          penShortcutPrefersCustomRef.current = false;
         }
         if (
           lastEraserCustomBrushIdRef.current &&
@@ -5147,6 +5211,7 @@ export default function App({
         setLastCreativeCustomBrushId(null);
         lastCreativeWasCustomRef.current = false;
         setLastCreativeWasCustom(false);
+        penShortcutPrefersCustomRef.current = false;
       }
       if (
         lastEraserCustomBrushIdRef.current &&
@@ -5211,6 +5276,7 @@ export default function App({
           );
           activeCustomBrushIdRef.current = rememberedCreative.id;
           setActiveCustomBrushId(rememberedCreative.id);
+          penShortcutPrefersCustomRef.current = true;
           setBrushSettings((prev) => {
             const next = applyCustomBrushToSettings(
               {...prev, color: picked},
@@ -6075,7 +6141,7 @@ export default function App({
       // 8) Drawing & Selection tools
       if (matchesKeyBinding(e, map.toolPen)) {
         e.preventDefault();
-        handleSelectTool('pen');
+        handlePenShortcut();
       } else if (matchesKeyBinding(e, map.toolWatercolor)) {
         e.preventDefault();
         handleSelectTool('watercolor');
@@ -6146,6 +6212,7 @@ export default function App({
     handleCopySelection,
     handleCutSelection,
     handlePasteFromClipboard,
+    handlePenShortcut,
     handleResetRotation,
     handleResetView,
     handleRotateStep,
@@ -6190,6 +6257,8 @@ export default function App({
     fillScreenPoints: Point2D[];
     gradientStartScreen: Point2D | null;
     selectStartScreen: Point2D | null;
+    selectLastValidScreen: Point2D | null;
+    selectLastShiftKey: boolean;
     selectScreenPoints: Point2D[];
     selectShape: 'lasso' | 'rect' | 'ellipse';
   }>({
@@ -6207,9 +6276,30 @@ export default function App({
     fillScreenPoints: [],
     gradientStartScreen: null,
     selectStartScreen: null,
+    selectLastValidScreen: null,
+    selectLastShiftKey: false,
     selectScreenPoints: [],
     selectShape: 'lasso',
   });
+  const lostCaptureFallbackTimerRef = useRef<number | null>(null);
+
+  const clearLostCaptureFallbackTimer = () => {
+    if (lostCaptureFallbackTimerRef.current !== null) {
+      window.clearTimeout(lostCaptureFallbackTimerRef.current);
+      lostCaptureFallbackTimerRef.current = null;
+    }
+  };
+
+  const getCanvasLocalScreenPoint = (
+    clientX: number,
+    clientY: number
+  ): Point2D => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect || (rect.left === 0 && rect.top === 0)) {
+      return {x: clientX, y: clientY};
+    }
+    return {x: clientX - rect.left, y: clientY - rect.top};
+  };
 
   const getActiveTouchPointers = () =>
     Array.from(activePointersRef.current.values()).filter(
@@ -6415,9 +6505,10 @@ export default function App({
     const engine = engineRef.current;
     if (!board || !engine) return;
 
+    const localDown = getCanvasLocalScreenPoint(e.clientX, e.clientY);
     const worldPos = screenToWorld(
-      e.clientX,
-      e.clientY,
+      localDown.x,
+      localDown.y,
       viewportRef.current.vw,
       viewportRef.current.vh,
       cameraRef.current
@@ -6447,10 +6538,12 @@ export default function App({
       state.primaryPointerId = e.pointerId;
       state.primaryPointerType = e.pointerType;
       state.selectShape = shape;
-      state.selectStartScreen = {x: e.clientX, y: e.clientY};
-      state.selectScreenPoints = [{x: e.clientX, y: e.clientY}];
+      state.selectStartScreen = localDown;
+      state.selectLastValidScreen = localDown;
+      state.selectLastShiftKey = e.shiftKey;
+      state.selectScreenPoints = [localDown];
       setIsActivelyDrawing(true);
-      setSelectionDraftScreenPoints([{x: e.clientX, y: e.clientY}]);
+      setSelectionDraftScreenPoints([localDown]);
       return;
     }
 
@@ -6861,6 +6954,14 @@ export default function App({
     const tracked = activePointersRef.current.get(e.pointerId);
     if (!tracked) return;
 
+    if (
+      lostCaptureFallbackTimerRef.current !== null &&
+      state.primaryPointerId === e.pointerId &&
+      (e.pointerType === 'touch' || e.buttons !== 0)
+    ) {
+      clearLostCaptureFallbackTimer();
+    }
+
     tracked.x = e.clientX;
     tracked.y = e.clientY;
     tracked.pressure = e.pressure || 0.5;
@@ -7037,7 +7138,9 @@ export default function App({
       state.selectStartScreen
     ) {
       const start = state.selectStartScreen;
-      const cur = {x: e.clientX, y: e.clientY};
+      const cur = getCanvasLocalScreenPoint(e.clientX, e.clientY);
+      state.selectLastValidScreen = cur;
+      state.selectLastShiftKey = e.shiftKey;
       if (state.selectShape === 'lasso') {
         const last =
           state.selectScreenPoints[state.selectScreenPoints.length - 1];
@@ -7121,7 +7224,90 @@ export default function App({
     }
   };
 
+  const commitSelectDraft = (
+    releasePoint: Point2D | null,
+    shiftKey: boolean,
+    allowTinyClickDeselect: boolean
+  ) => {
+    const state = interactionRef.current;
+    setSelectionDraftScreenPoints(null);
+    const start = state.selectStartScreen;
+    if (!start) return;
+    const end = releasePoint ?? state.selectLastValidScreen ?? start;
+    const vwCur = viewportRef.current.vw;
+    const vhCur = viewportRef.current.vh;
+    const camCur = cameraRef.current;
+
+    let worldPts: Point2D[] = [];
+    let isLargeEnough = false;
+
+    if (state.selectShape === 'lasso') {
+      const pts = [...state.selectScreenPoints];
+      const last = pts[pts.length - 1];
+      if (
+        releasePoint &&
+        (!last || Math.hypot(releasePoint.x - last.x, releasePoint.y - last.y) >= 1)
+      ) {
+        pts.push(releasePoint);
+      }
+      if (pts.length >= 3) {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const p of pts) {
+          if (p.x < minX) minX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y > maxY) maxY = p.y;
+        }
+        if (maxX - minX >= 6 && maxY - minY >= 6) {
+          isLargeEnough = true;
+          worldPts = pts.map((pt) =>
+            screenToWorld(pt.x, pt.y, vwCur, vhCur, camCur)
+          );
+        }
+      }
+    } else if (state.selectShape === 'rect') {
+      const r = getConstrainedScreenRect(start, end, shiftKey);
+      if (r.w >= 6 && r.h >= 6) {
+        isLargeEnough = true;
+        worldPts = buildRectWorldPolygon(
+          start,
+          end,
+          vwCur,
+          vhCur,
+          camCur,
+          shiftKey
+        );
+      }
+    } else {
+      const r = getConstrainedScreenRect(start, end, shiftKey);
+      if (r.w >= 6 && r.h >= 6) {
+        isLargeEnough = true;
+        worldPts = buildEllipseWorldPolygon(
+          start,
+          end,
+          vwCur,
+          vhCur,
+          camCur,
+          shiftKey,
+          96
+        );
+      }
+    }
+
+    if (isLargeEnough) {
+      const region = createSelectionRegion(state.selectShape, worldPts);
+      applySelectionState(region);
+    } else if (allowTinyClickDeselect) {
+      // Tiny click outside clears existing selection cleanly
+      applySelectionState(null);
+    }
+  };
+
   const resetInteractionToIdle = () => {
+    clearLostCaptureFallbackTimer();
     const state = interactionRef.current;
     state.mode = 'idle';
     state.primaryPointerId = null;
@@ -7135,6 +7321,8 @@ export default function App({
     state.gesturePrevAngle = 0;
     state.fillScreenPoints = [];
     state.selectStartScreen = null;
+    state.selectLastValidScreen = null;
+    state.selectLastShiftKey = false;
     state.selectScreenPoints = [];
     strokeGuideSessionRef.current = null;
     straightLineDraftRef.current = null;
@@ -7144,6 +7332,7 @@ export default function App({
   };
 
   const finalizeAllCanvasInteractions = (commitDraw = true) => {
+    clearLostCaptureFallbackTimer();
     const state = interactionRef.current;
     const hasEngineStroke = engineRef.current?.hasActiveStroke() ?? false;
     const hasTrackedPointers = activePointersRef.current.size > 0;
@@ -7182,7 +7371,15 @@ export default function App({
       setFillOverlay(null);
     }
     if (state.mode === 'select-draft') {
-      setSelectionDraftScreenPoints(null);
+      if (commitDraw) {
+        commitSelectDraft(
+          state.selectLastValidScreen,
+          state.selectLastShiftKey,
+          false
+        );
+      } else {
+        setSelectionDraftScreenPoints(null);
+      }
     }
     if (state.mode === 'gradient-draft' || activeGradientDraftRef.current) {
       const draft = activeGradientDraftRef.current;
@@ -7207,6 +7404,7 @@ export default function App({
     clientY: number,
     shiftKey: boolean
   ) => {
+    clearLostCaptureFallbackTimer();
     const state = interactionRef.current;
     const wasTracked = activePointersRef.current.delete(pointerId);
 
@@ -7368,7 +7566,10 @@ export default function App({
         }
       }
     } else if (state.mode === 'fill-rect') {
-      if (isExplicitRelease && state.fillScreenPoints.length >= 2) {
+      if (
+        (isExplicitRelease || eventKind === 'lostpointercapture') &&
+        state.fillScreenPoints.length >= 2
+      ) {
         const [a, b] = state.fillScreenPoints;
         const rx = Math.min(a.x, b.x);
         const ry = Math.min(a.y, b.y);
@@ -7395,7 +7596,10 @@ export default function App({
       }
       setFillOverlay(null);
     } else if (state.mode === 'fill-lasso') {
-      if (isExplicitRelease && state.fillScreenPoints.length >= 3) {
+      if (
+        (isExplicitRelease || eventKind === 'lostpointercapture') &&
+        state.fillScreenPoints.length >= 3
+      ) {
         const worldPts = state.fillScreenPoints.map((pt) =>
           screenToWorld(
             pt.x,
@@ -7415,79 +7619,26 @@ export default function App({
       }
       setFillOverlay(null);
     } else if (state.mode === 'select-draft') {
-      setSelectionDraftScreenPoints(null);
-      if (isExplicitRelease && state.selectStartScreen) {
-        const start = state.selectStartScreen;
-        const end = {x: clientX, y: clientY};
-        const vwCur = viewportRef.current.vw;
-        const vhCur = viewportRef.current.vh;
-        const camCur = cameraRef.current;
-
-        let worldPts: Point2D[] = [];
-        let isLargeEnough = false;
-
-        if (state.selectShape === 'lasso') {
-          if (state.selectScreenPoints.length >= 3) {
-            let minX = Infinity;
-            let minY = Infinity;
-            let maxX = -Infinity;
-            let maxY = -Infinity;
-            for (const p of state.selectScreenPoints) {
-              if (p.x < minX) minX = p.x;
-              if (p.y < minY) minY = p.y;
-              if (p.x > maxX) maxX = p.x;
-              if (p.y > maxY) maxY = p.y;
-            }
-            if (maxX - minX >= 6 && maxY - minY >= 6) {
-              isLargeEnough = true;
-              worldPts = state.selectScreenPoints.map((pt) =>
-                screenToWorld(pt.x, pt.y, vwCur, vhCur, camCur)
-              );
-            }
-          }
-        } else if (state.selectShape === 'rect') {
-          const r = getConstrainedScreenRect(start, end, shiftKey);
-          if (r.w >= 6 && r.h >= 6) {
-            isLargeEnough = true;
-            worldPts = buildRectWorldPolygon(
-              start,
-              end,
-              vwCur,
-              vhCur,
-              camCur,
-              shiftKey
-            );
-          }
-        } else {
-          const r = getConstrainedScreenRect(start, end, shiftKey);
-          if (r.w >= 6 && r.h >= 6) {
-            isLargeEnough = true;
-            worldPts = buildEllipseWorldPolygon(
-              start,
-              end,
-              vwCur,
-              vhCur,
-              camCur,
-              shiftKey,
-              96
-            );
-          }
-        }
-
-        if (isLargeEnough) {
-          const region = createSelectionRegion(state.selectShape, worldPts);
-          applySelectionState(region);
-        } else {
-          // Tiny click outside clears existing selection cleanly
-          applySelectionState(null);
-        }
+      if (isExplicitRelease) {
+        const localEnd = getCanvasLocalScreenPoint(clientX, clientY);
+        commitSelectDraft(localEnd, shiftKey, true);
+      } else if (eventKind === 'lostpointercapture') {
+        commitSelectDraft(
+          state.selectLastValidScreen,
+          state.selectLastShiftKey,
+          false
+        );
+      } else {
+        setSelectionDraftScreenPoints(null);
       }
     } else if (state.mode === 'gradient-draft') {
       const startScreen = state.gradientStartScreen;
       const distScreen = startScreen
         ? Math.hypot(clientX - startScreen.x, clientY - startScreen.y)
         : 0;
-      if (!isExplicitRelease || distScreen < 6) {
+      const canFinalizeGradient =
+        isExplicitRelease || eventKind === 'lostpointercapture';
+      if (!canFinalizeGradient || distScreen < 6) {
         cancelActiveGradientDraft();
       } else {
         setActiveGradientDraft((prev) => {
@@ -7505,7 +7656,7 @@ export default function App({
   finalizeCanvasInteractionsRef.current = finalizeAllCanvasInteractions;
   finalizeSinglePointerRef.current = finalizeSinglePointer;
 
-  // Window-level pointerup / pointercancel safety net for releases outside viewport/iframe
+  // Window-level capture-phase pointerup / pointercancel safety net for releases outside viewport/PWA edges
   useEffect(() => {
     const onWindowPointerEnd = (ev: PointerEvent) => {
       if (
@@ -7523,11 +7674,12 @@ export default function App({
         ev.shiftKey
       );
     };
-    window.addEventListener('pointerup', onWindowPointerEnd);
-    window.addEventListener('pointercancel', onWindowPointerEnd);
+    window.addEventListener('pointerup', onWindowPointerEnd, true);
+    window.addEventListener('pointercancel', onWindowPointerEnd, true);
     return () => {
-      window.removeEventListener('pointerup', onWindowPointerEnd);
-      window.removeEventListener('pointercancel', onWindowPointerEnd);
+      window.removeEventListener('pointerup', onWindowPointerEnd, true);
+      window.removeEventListener('pointercancel', onWindowPointerEnd, true);
+      clearLostCaptureFallbackTimer();
     };
   }, []);
 
@@ -7545,14 +7697,46 @@ export default function App({
   const handleCanvasLostPointerCapture = (
     e: React.PointerEvent<HTMLCanvasElement>
   ) => {
-    finalizeSinglePointer(
-      e.pointerId,
-      e.pointerType,
-      'lostpointercapture',
-      e.clientX,
-      e.clientY,
-      e.shiftKey
-    );
+    const state = interactionRef.current;
+    if (
+      state.mode === 'idle' ||
+      (state.primaryPointerId !== e.pointerId &&
+        !activePointersRef.current.has(e.pointerId))
+    ) {
+      return;
+    }
+
+    // Defer lostpointercapture slightly so a real pointerup on window (e.g. macOS Chrome PWA
+    // where lostpointercapture can precede pointerup) wins cleanly without dropping the selection.
+    const capturedPointerId = e.pointerId;
+    const capturedPointerType = e.pointerType;
+    const capturedShiftKey = state.selectLastShiftKey || e.shiftKey;
+    const tracked = activePointersRef.current.get(capturedPointerId);
+    const fallbackX =
+      state.selectLastValidScreen?.x ?? tracked?.x ?? e.clientX;
+    const fallbackY =
+      state.selectLastValidScreen?.y ?? tracked?.y ?? e.clientY;
+
+    clearLostCaptureFallbackTimer();
+    lostCaptureFallbackTimerRef.current = window.setTimeout(() => {
+      lostCaptureFallbackTimerRef.current = null;
+      const live = interactionRef.current;
+      if (
+        live.mode === 'idle' ||
+        (live.primaryPointerId !== capturedPointerId &&
+          !activePointersRef.current.has(capturedPointerId))
+      ) {
+        return;
+      }
+      finalizeSinglePointerRef.current?.(
+        capturedPointerId,
+        capturedPointerType,
+        'lostpointercapture',
+        fallbackX,
+        fallbackY,
+        capturedShiftKey
+      );
+    }, 48);
   };
 
   // PC Mouse Wheel Zoom (cursor-anchored) & Shift+Wheel Rotation
@@ -7723,7 +7907,7 @@ export default function App({
         onLostPointerCapture={handleCanvasLostPointerCapture}
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
-        className={`block w-full h-full touch-canvas ${canvasCursorClass}`}
+        className={`relative z-0 block w-full h-full touch-canvas ${canvasCursorClass}`}
       />
 
       {/* Real-scale Brush Size Cursor Ring (outer ring only, zero center dot) */}

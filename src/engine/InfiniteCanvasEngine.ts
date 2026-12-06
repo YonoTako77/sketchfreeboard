@@ -5075,7 +5075,7 @@ export class InfiniteCanvasEngine {
 
     const ctx = this.getViewportContext(
       canvas,
-      options?.desynchronized ?? true
+      options?.desynchronized ?? false
     );
     if (!ctx) return;
 

@@ -85,7 +85,7 @@ export function createSelectionRegion(
   ) {
     return null;
   }
-  if (bounds.maxX - bounds.minX < 1 || bounds.maxY - bounds.minY < 1) {
+  if (bounds.maxX - bounds.minX <= 1e-4 || bounds.maxY - bounds.minY <= 1e-4) {
     return null;
   }
   return {

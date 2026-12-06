@@ -371,7 +371,8 @@ export function createDefaultGlobalPressureSettings(): GlobalPressureSettings {
     cp2: {...PRESSURE_CURVE_PRESETS.standard.cp2},
     lowLatencyPreview: true,
     responsePriority: 'low-latency',
-    desynchronizedCanvas: true,
+    desynchronizedCanvas: false,
+    desynchronizedCanvasOptIn: false,
   };
 }
 
@@ -415,6 +416,8 @@ export function resolveGlobalPressureSettings(
     raw.responsePriority === 'balanced'
       ? raw.responsePriority
       : def.responsePriority;
+  const optedInDesync =
+    raw.desynchronizedCanvasOptIn === true && raw.desynchronizedCanvas === true;
   return {
     preset,
     points,
@@ -425,10 +428,8 @@ export function resolveGlobalPressureSettings(
         ? raw.lowLatencyPreview
         : def.lowLatencyPreview,
     responsePriority,
-    desynchronizedCanvas:
-      typeof raw.desynchronizedCanvas === 'boolean'
-        ? raw.desynchronizedCanvas
-        : def.desynchronizedCanvas,
+    desynchronizedCanvas: optedInDesync,
+    desynchronizedCanvasOptIn: optedInDesync,
   };
 }
 

@@ -1637,22 +1637,24 @@ export const PressureCurveModal: React.FC<PressureCurveModalProps> = ({
             <div className="flex items-center justify-between gap-3">
               <div>
                 <div className="text-xs font-medium text-zinc-800">
-                  低遅延キャンバス直接描画
+                  低遅延キャンバス直接描画（実験的）
                 </div>
                 <p className="text-[11px] text-zinc-500 mt-0.5 leading-snug">
-                  OS のフレーム待機を抑えて液タブ遅延を最小化します（表示が乱れる環境では OFF）
+                  標準OFF（UI表示の安定性優先）。ONにすると液タブ遅延を抑えますが、macOS Chrome/PWA等でオーバーレイ表示が乱れる場合があります
                 </p>
               </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={globalPressure.desynchronizedCanvas}
-                onClick={() =>
+                onClick={() => {
+                  const nextVal = !globalPressure.desynchronizedCanvas;
                   onChangeGlobalPressure({
                     ...globalPressure,
-                    desynchronizedCanvas: !globalPressure.desynchronizedCanvas,
-                  })
-                }
+                    desynchronizedCanvas: nextVal,
+                    desynchronizedCanvasOptIn: nextVal,
+                  });
+                }}
                 className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
                   globalPressure.desynchronizedCanvas
                     ? 'bg-zinc-900'
