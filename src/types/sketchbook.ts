@@ -678,3 +678,22 @@ export function detectAppModeFromLocation(): AppMode {
   }
   return 'board';
 }
+
+/**
+ * Resolves the optional external standalone ShiroBook URL configured via VITE_SHIROBOOK_URL.
+ * Strictly allows only http: and https: schemes to avoid unsafe navigation targets.
+ */
+export function resolveExternalShiroBookUrl(): string | null {
+  const raw = (import.meta.env?.VITE_SHIROBOOK_URL ?? '').toString().trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+

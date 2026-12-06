@@ -14,6 +14,7 @@ import {
   Download,
   Droplets,
   Eraser,
+  ExternalLink,
   FileArchive,
   FlipHorizontal2,
   FolderOpen,
@@ -126,6 +127,8 @@ interface UnifiedEdgeDockProps {
   onOpenBoardResolutionModal?: () => void;
   onMergeLayerDown?: (id: LayerId) => void;
   onSwitchAppMode?: (mode: AppMode) => void;
+  externalShiroBookUrl?: string | null;
+  onOpenShiroBookMigrationGuide?: () => void;
   dockPosition: DockPosition;
   isCollapsed: boolean;
   isActivelyDrawing: boolean;
@@ -443,6 +446,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onOpenBoardResolutionModal,
   onMergeLayerDown,
   onSwitchAppMode,
+  externalShiroBookUrl,
+  onOpenShiroBookMigrationGuide,
   dockPosition,
   isCollapsed,
   isActivelyDrawing,
@@ -2909,6 +2914,36 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </button>
                 )}
 
+                {appMode === 'sketchbook' && onOpenShiroBookMigrationGuide && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetActivePopover(null);
+                      onOpenShiroBookMigrationGuide();
+                    }}
+                    className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                  >
+                    <Download className="w-4 h-4 text-zinc-600 shrink-0" />
+                    <span>独立版への移行ガイド</span>
+                  </button>
+                )}
+
+                {externalShiroBookUrl && (
+                  <a
+                    href={externalShiroBookUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => onSetActivePopover(null)}
+                    className="w-full min-h-[38px] px-3 flex items-center justify-between gap-2 rounded-xl border border-zinc-200/80 bg-zinc-900 text-white hover:bg-zinc-800 text-xs font-medium transition-colors"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <BookOpen className="w-4 h-4 shrink-0" />
+                      <span className="truncate">独立版 ShiroBook を開く</span>
+                    </span>
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                  </a>
+                )}
+
                 {onSwitchAppMode && (
                   <button
                     type="button"
@@ -2928,7 +2963,11 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     ) : (
                       <>
                         <BookOpen className="w-4 h-4 text-zinc-600 shrink-0" />
-                        <span>スケッチブック版（ShiroBook）を開く</span>
+                        <span>
+                          {externalShiroBookUrl
+                            ? '旧 ShiroBook（データ移行用）を開く'
+                            : 'スケッチブック版（ShiroBook）を開く'}
+                        </span>
                       </>
                     )}
                   </button>

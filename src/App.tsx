@@ -6,7 +6,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import {EyeOff, ImagePlus, Lock} from 'lucide-react';
+import {ExternalLink, EyeOff, ImagePlus, Lock, X} from 'lucide-react';
 import {
   BoardGridSettings,
   BoardRecord,
@@ -178,8 +178,13 @@ import {
 import {ShortcutSettingsModal} from './components/ShortcutSettingsModal';
 import {UnifiedEdgeDock} from './components/UnifiedEdgeDock';
 import {PageOverviewModal} from './components/PageOverviewModal';
+import {ShiroBookMigrationModal} from './components/ShiroBookMigrationModal';
 import {SketchbookDrawer} from './components/SketchbookDrawer';
 import {SketchbookResizeModal} from './components/SketchbookResizeModal';
+import {
+  buildShirobrushFilename,
+  exportCustomBrushesToShirobrushBlob,
+} from './engine/brushImporters';
 import {
   AppMode,
   MAX_SKETCHBOOK_LAYERS,
@@ -197,6 +202,7 @@ import {
   createNewSketchbookPage,
   generatePageId,
   resolveBookDpi,
+  resolveExternalShiroBookUrl,
 } from './types/sketchbook';
 import {
   InitializedSketchbookStorage,
@@ -601,6 +607,13 @@ export default function App({
   const [showShortcutModal, setShowShortcutModal] = useState(false);
   const [showPressureCurveModal, setShowPressureCurveModal] = useState(false);
   const [showDataTransferModal, setShowDataTransferModal] = useState(false);
+  const [showShiroBookMigrationModal, setShowShiroBookMigrationModal] =
+    useState(false);
+  const [isExportingMigrationBrushes, setIsExportingMigrationBrushes] =
+    useState(false);
+  const [migrationBannerDismissed, setMigrationBannerDismissed] =
+    useState(false);
+  const externalShiroBookUrl = useMemo(() => resolveExternalShiroBookUrl(), []);
   const [showBrushStudioModal, setShowBrushStudioModal] = useState(false);
   const [brushStudioInitialMode, setBrushStudioInitialMode] = useState<
     'editor' | 'organize' | 'import'
@@ -777,6 +790,7 @@ export default function App({
     showShortcutModal ||
     showPressureCurveModal ||
     showDataTransferModal ||
+    showShiroBookMigrationModal ||
     showBrushStudioModal ||
     showImageTrimModal;
 
@@ -800,6 +814,8 @@ export default function App({
   brushSettingsRef.current = brushSettings;
   const customBrushesRef = useRef(customBrushes);
   customBrushesRef.current = customBrushes;
+  const customBrushFoldersRef = useRef(customBrushFolders);
+  customBrushFoldersRef.current = customBrushFolders;
   const activeCustomBrushIdRef = useRef(activeCustomBrushId);
   activeCustomBrushIdRef.current = activeCustomBrushId;
   const lastCreativeCustomBrushIdRef = useRef(lastCreativeCustomBrushId);
@@ -825,6 +841,8 @@ export default function App({
   showShortcutModalRef.current = showShortcutModal;
   const showDataTransferModalRef = useRef(showDataTransferModal);
   showDataTransferModalRef.current = showDataTransferModal;
+  const showShiroBookMigrationModalRef = useRef(showShiroBookMigrationModal);
+  showShiroBookMigrationModalRef.current = showShiroBookMigrationModal;
   const showImageTrimModalRef = useRef(showImageTrimModal);
   showImageTrimModalRef.current = showImageTrimModal;
   const showBrushStudioModalRef = useRef(showBrushStudioModal);
@@ -3257,20 +3275,55 @@ export default function App({
     showToast('ブラウザ高速保存 (OPFS) に切り替えました');
   }, [reloadWorkspaceFromAdapter, showToast]);
 
-  const handleExportBookArchive = useCallback(async () => {
-    const adapter = storageAdapterRef.current;
-    const book = activeBookRef.current;
-    if (!adapter || !book) return;
-    try {
-      setStorageBusyMessage('冊子アーカイブを生成中...');
-      await engineRef.current?.flushDirtyTiles();
-      if (activeBoardRef.current) {
-        persistBoardMetadata(activeBoardRef.current, true);
+  const handleExportBookArchive = useCallback(
+    async (targetBookId?: string) => {
+      const adapter = storageAdapterRef.current;
+      const book = targetBookId
+        ? sketchbooksRef.current.find((b) => b.id === targetBookId) ?? null
+        : activeBookRef.current;
+      if (!adapter || !book) return;
+      try {
+        setStorageBusyMessage(`「${book.title}」を書き出し中...`);
+        if (book.id === activeBookRef.current?.id) {
+          await engineRef.current?.flushDirtyTiles();
+          if (activeBoardRef.current) {
+            persistBoardMetadata(activeBoardRef.current, true);
+          }
+        }
+        const {blob, fileName, pageCount} = await exportSketchbookArchive(
+          adapter,
+          book
+        );
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+        showToast(`「${book.title}」(${pageCount}ページ) を出力しました`);
+      } catch {
+        showToast('冊子ファイルの出力に失敗しました');
+      } finally {
+        setStorageBusyMessage(null);
       }
-      const {blob, fileName, pageCount} = await exportSketchbookArchive(
-        adapter,
-        book
-      );
+    },
+    [persistBoardMetadata, showToast]
+  );
+
+  const handleExportAllCustomBrushesForMigration = useCallback(async () => {
+    const brushes = customBrushesRef.current;
+    if (brushes.length === 0) {
+      showToast('書き出すカスタムブラシがありません');
+      return;
+    }
+    setIsExportingMigrationBrushes(true);
+    try {
+      const blob = await exportCustomBrushesToShirobrushBlob(brushes, {
+        folders: customBrushFoldersRef.current,
+      });
+      const fileName = buildShirobrushFilename(brushes);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -3279,13 +3332,13 @@ export default function App({
       a.click();
       document.body.removeChild(a);
       window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-      showToast(`「${book.title}」(${pageCount}ページ) を出力しました`);
+      showToast(`カスタムブラシ ${brushes.length} 本を出力しました`);
     } catch {
-      showToast('冊子ファイルの出力に失敗しました');
+      showToast('カスタムブラシの書き出しに失敗しました');
     } finally {
-      setStorageBusyMessage(null);
+      setIsExportingMigrationBrushes(false);
     }
-  }, [persistBoardMetadata, showToast]);
+  }, [showToast]);
 
   const handleImportBookArchive = useCallback(
     async (file: File) => {
@@ -5861,6 +5914,7 @@ export default function App({
       if (
         showShortcutModalRef.current ||
         showDataTransferModalRef.current ||
+        showShiroBookMigrationModalRef.current ||
         showBrushStudioModalRef.current ||
         showImageTrimModalRef.current
       ) {
@@ -8164,6 +8218,12 @@ export default function App({
           }
           onMergeLayerDown={handleMergeLayerDown}
           onSwitchAppMode={onSwitchAppMode}
+          externalShiroBookUrl={externalShiroBookUrl}
+          onOpenShiroBookMigrationGuide={
+            isSketchbook
+              ? () => setShowShiroBookMigrationModal(true)
+              : undefined
+          }
           dockPosition={dockPosition}
           isCollapsed={isDockCollapsed}
           isActivelyDrawing={isActivelyDrawing}
@@ -8269,6 +8329,49 @@ export default function App({
         />
       )}
 
+      {/* Transition-period banner when external standalone ShiroBook URL is active */}
+      {isSketchbook &&
+        externalShiroBookUrl &&
+        !migrationBannerDismissed &&
+        !isSelectingCrop && (
+          <div
+            className={`fixed left-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-24px)] ${
+              dockPosition === 'top' ? 'bottom-3' : 'top-3'
+            }`}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2 rounded-xl border border-zinc-200 bg-white/95 backdrop-blur-md px-3 py-1.5 shadow-lg text-xs text-zinc-700">
+              <span className="truncate font-medium text-zinc-900">
+                ShiroBook は独立版へ移行しました
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowShiroBookMigrationModal(true)}
+                className="min-h-[32px] px-2.5 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] font-medium text-zinc-800 whitespace-nowrap shrink-0 transition-colors"
+              >
+                移行ガイド
+              </button>
+              <a
+                href={externalShiroBookUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[32px] px-2.5 inline-flex items-center gap-1 rounded-lg bg-zinc-900 text-white hover:bg-zinc-800 text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors"
+              >
+                <span>開く</span>
+                <ExternalLink className="w-3 h-3 shrink-0" />
+              </a>
+              <button
+                type="button"
+                onClick={() => setMigrationBannerDismissed(true)}
+                aria-label="移行案内を閉じる"
+                className="w-7 h-7 flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 shrink-0 transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
       {/* Multi-Board Drawer (ShiroBoard) OR Multi-Book Drawer + OS Storage (ShiroBook) */}
       {isSketchbook ? (
         <>
@@ -8293,6 +8396,30 @@ export default function App({
             onImportBookArchive={(file) => void handleImportBookArchive(file)}
             onPrintBookPdf={() => void handlePrintBookPdf()}
             onSwitchToInfiniteBoard={() => onSwitchAppMode?.('board')}
+            externalShiroBookUrl={externalShiroBookUrl}
+            onOpenMigrationGuide={() => setShowShiroBookMigrationModal(true)}
+          />
+
+          <ShiroBookMigrationModal
+            isOpen={showShiroBookMigrationModal}
+            externalUrl={externalShiroBookUrl}
+            books={sketchbooks}
+            activeBookId={activeBook?.id ?? ''}
+            storageStatus={storageStatus}
+            storageBusyMessage={storageBusyMessage}
+            customBrushesCount={customBrushes.length}
+            isExportingBrushes={isExportingMigrationBrushes}
+            onClose={() => setShowShiroBookMigrationModal(false)}
+            onExportBookArchive={(bookId) =>
+              void handleExportBookArchive(bookId)
+            }
+            onExportAllCustomBrushes={() =>
+              void handleExportAllCustomBrushesForMigration()
+            }
+            onOpenBackupModal={() => {
+              setPendingImportFile(null);
+              setShowDataTransferModal(true);
+            }}
           />
 
           <SketchbookResizeModal

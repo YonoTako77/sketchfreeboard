@@ -3,6 +3,7 @@ import {
   BookOpen,
   Check,
   Download,
+  ExternalLink,
   FolderOpen,
   FolderSync,
   HardDrive,
@@ -59,6 +60,8 @@ interface SketchbookDrawerProps {
   onImportBookArchive: (file: File) => void;
   onPrintBookPdf: () => void;
   onSwitchToInfiniteBoard: () => void;
+  externalShiroBookUrl?: string | null;
+  onOpenMigrationGuide?: () => void;
 }
 
 export const SketchbookDrawer: React.FC<SketchbookDrawerProps> = ({
@@ -82,6 +85,8 @@ export const SketchbookDrawer: React.FC<SketchbookDrawerProps> = ({
   onImportBookArchive,
   onPrintBookPdf,
   onSwitchToInfiniteBoard,
+  externalShiroBookUrl,
+  onOpenMigrationGuide,
 }) => {
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newTitle, setNewTitle] = useState('');
@@ -541,8 +546,45 @@ export const SketchbookDrawer: React.FC<SketchbookDrawerProps> = ({
           </section>
         </div>
 
-        {/* Footer Mode Switch */}
-        <div className="p-3 border-t border-zinc-200/80 bg-zinc-50/70 shrink-0">
+        {/* Footer Migration & Mode Switch */}
+        <div className="p-3 border-t border-zinc-200/80 bg-zinc-50/70 space-y-2 shrink-0">
+          {(onOpenMigrationGuide || externalShiroBookUrl) && (
+            <div className="p-2.5 rounded-xl border border-zinc-200/90 bg-white space-y-2">
+              <div className="text-[11px] font-medium text-zinc-700 leading-snug">
+                {externalShiroBookUrl
+                  ? 'ShiroBook は専用URL・独立PWAへ移行しました'
+                  : '別URL・独立PWAへの移行準備（データ書き出し）'}
+              </div>
+              <div className="flex flex-col gap-1.5">
+                {externalShiroBookUrl && (
+                  <a
+                    href={externalShiroBookUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full min-h-[40px] px-3 flex items-center justify-center gap-1.5 rounded-lg bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 transition-colors"
+                  >
+                    <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                    <span>独立版 ShiroBook を開く</span>
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                  </a>
+                )}
+                {onOpenMigrationGuide && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenMigrationGuide();
+                    }}
+                    className="w-full min-h-[40px] px-3 flex items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5 shrink-0 text-zinc-600" />
+                    <span>データ移行ガイドを開く</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => {
